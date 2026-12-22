@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77.0.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gepa-prompt-studio-ru"
+version = "0.1.0"
+description = "Русскоязычный ИИ-промпт-инженер на основе фреймворка GEPA"
+readme = "README.md"
+requires-python = ">=3.12, <3.13"
+license = { text = "MIT" }
+authors = [
+    { name = "Pavel Novopol'tsev" }
+]
+keywords = ["gepa", "prompt-optimization", "llm", "russian", "ai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "gepa==0.1.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0.0",
+]
+# ЭТАП 2: раскомментировать при подключении облачных моделей
+# cloud = [
+#     "litellm>=1.83.0",
+#     "tenacity>=8.0.0",
+# ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "-v --tb=short"
+
+[tool.setuptools]
+packages = []
