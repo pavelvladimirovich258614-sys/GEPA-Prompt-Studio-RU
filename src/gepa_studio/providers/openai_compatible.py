@@ -125,6 +125,57 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
     # ------------------------------------------------------------------
+    # Model listing (OpenAI-compatible GET /models)
+    # ------------------------------------------------------------------
+
+    def list_models(self) -> list[str]:
+        """Return model ids available to this API key (GET /models).
+
+        Works for Mistral and other OpenAI-compatible providers.
+        Read-only call; standard metering does not apply (no tokens),
+        but the call is recorded with zero tokens for auditability.
+        """
+        client = self._get_sync_client()
+        start = self._now()
+        try:
+            response = client.models.list()
+        except Exception as exc:
+            mapped = self._map_error(exc, self.model)
+            self._record_usage(
+                model=self.model, prompt_tokens=0, completion_tokens=0,
+                latency=self._now() - start, success=False,
+                error_kind=type(mapped).__name__,
+            )
+            raise mapped from exc
+        ids = sorted(m.id for m in response.data)
+        self._record_usage(
+            model=self.model, prompt_tokens=0, completion_tokens=0,
+            latency=self._now() - start, success=True,
+        )
+        return ids
+
+    async def alist_models(self) -> list[str]:
+        """Async variant of list_models."""
+        client = self._get_async_client()
+        start = self._now()
+        try:
+            response = await client.models.list()
+        except Exception as exc:
+            mapped = self._map_error(exc, self.model)
+            self._record_usage(
+                model=self.model, prompt_tokens=0, completion_tokens=0,
+                latency=self._now() - start, success=False,
+                error_kind=type(mapped).__name__,
+            )
+            raise mapped from exc
+        ids = sorted(m.id for m in response.data)
+        self._record_usage(
+            model=self.model, prompt_tokens=0, completion_tokens=0,
+            latency=self._now() - start, success=True,
+        )
+        return ids
+
+    # ------------------------------------------------------------------
     # Completion
     # ------------------------------------------------------------------
 

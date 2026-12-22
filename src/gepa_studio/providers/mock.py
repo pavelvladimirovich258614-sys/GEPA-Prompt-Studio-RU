@@ -42,6 +42,7 @@ class MockProvider(BaseProvider):
         completion_tokens: int = 5,
         fail_with: Optional[str] = None,
         fail_times: int = 10**9,
+        models: Optional[list[str]] = None,
     ):
         cfg = config or ProviderConfig(
             name="mock",
@@ -59,6 +60,18 @@ class MockProvider(BaseProvider):
         self.fail_with = fail_with
         self.fail_times = fail_times
         self.calls: list[list[ChatMessage]] = []
+        self._models = models or [model]
+
+    def list_models(self) -> list[str]:
+        """Mock model listing (no network)."""
+        self._record_usage(
+            model=self.model, prompt_tokens=0, completion_tokens=0,
+            latency=0.001, success=True,
+        )
+        return list(self._models)
+
+    async def alist_models(self) -> list[str]:
+        return self.list_models()
 
     def _maybe_fail(self) -> None:
         if self.fail_with and self.fail_times > 0:

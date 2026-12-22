@@ -81,9 +81,14 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         default_model="mistral-small-latest",
         api_key_env="GEPA_STUDIO_PROVIDER_MISTRAL_API_KEY",
         capabilities=TEXT_ONLY.with_declared(Modality.TOOL_CALLING, Modality.STRUCTURED_OUTPUT),
-        price_input_per_1m=None, price_output_per_1m=None,
+        # Declared from https://docs.mistral.ai/inference/pricing (2026-12):
+        # mistral-small-latest = $0.15/1M input, $0.60/1M output.
+        # Still UNVERIFIED by a live call; verified after first live test.
+        price_input_per_1m=0.15, price_output_per_1m=0.60,
         docs_url="https://docs.mistral.ai",
-        notes="OpenAI-compatible endpoint. Prices unknown — cost recorded as None.",
+        notes="OpenAI-compatible endpoint. Prices declared from official docs "
+              "(mistral-small-latest), unverified until live test. Rate limits are "
+              "per-organization and tier-dependent — see Admin Panel › API › Rate limits.",
     ),
     "qwen": ProviderSpec(
         name="qwen", protocol="openai_compatible",

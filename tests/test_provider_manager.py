@@ -149,6 +149,26 @@ class TestRoleAssignment:
         assert task.role is ModelRole.TASK
         assert reflection.role is ModelRole.REFLECTION
 
+    def test_same_provider_different_models_per_role_one_key(self):
+        """Owner requirement: one Mistral key, different models per role."""
+        reg = ProviderRegistry(env={
+            "GEPA_STUDIO_PROVIDER_MISTRAL_API_KEY": "one-key",
+            "GEPA_STUDIO_ROLE_TASK_MODEL": "mistral:mistral-small-latest",
+            "GEPA_STUDIO_ROLE_REFLECTION_MODEL": "mistral:mistral-medium-latest",
+            "GEPA_STUDIO_ROLE_EVALUATOR_MODEL": "mistral:mistral-small-latest",
+        })
+        task = reg.create_for_role(ModelRole.TASK)
+        reflection = reg.create_for_role(ModelRole.REFLECTION)
+        evaluator = reg.create_for_role(ModelRole.EVALUATOR)
+        assert task.model == "mistral-small-latest"
+        assert reflection.model == "mistral-medium-latest"
+        assert evaluator.model == "mistral-small-latest"
+        # All share the same single API key
+        assert task.api_key == reflection.api_key == evaluator.api_key == "one-key"
+        # Mistral declared prices enable cost enforcement
+        assert task.config.price_input_per_1m == 0.15
+        assert task.config.price_output_per_1m == 0.60
+
 
 # ============================================================================
 # Capabilities and modality checking
@@ -341,3 +361,35 @@ class TestAsyncInterface:
         result = asyncio.run(provider.achat([{"role": "user", "content": "hi"}]))
         assert result == "async response"
         assert provider.tracker.call_count == 1
+
+
+class TestListModels:
+    """Owner requirement: list models available to the API key."""
+
+    def test_mock_list_models(self):
+        provider = MockProvider(models=["mistral-small-latest", "mistral-medium-latest"])
+        ids = provider.list_models()
+        assert ids == ["mistral-small-latest", "mistral-medium-latest"]
+
+    def test_list_models_records_zero_cost_call(self):
+        provider = MockProvider(models=["a", "b"])
+        provider.list_models()
+        record = provider.tracker.records[0]
+        assert record.prompt_tokens == 0
+        assert record.completion_tokens == 0
+        assert record.cost_usd == 0.0
+        assert record.success is True
+
+    def test_list_models_not_configured_raises(self):
+        from gepa_studio.providers.openai_compatible import OpenAICompatibleProvider
+        from gepa_studio.registry import KNOWN_PROVIDERS
+
+        spec = KNOWN_PROVIDERS["mistral"]
+        config = ProviderConfig(
+            name=spec.name, base_url=spec.base_url,
+            default_model=spec.default_model, api_key_env=spec.api_key_env,
+            capabilities=spec.capabilities,
+        )
+        provider = OpenAICompatibleProvider(config, api_key=None)
+        with pytest.raises(AuthenticationError):
+            provider.list_models()
