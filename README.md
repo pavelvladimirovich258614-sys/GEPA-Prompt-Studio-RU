@@ -34,21 +34,25 @@ GEPA-Prompt-Studio-RU — универсальный сервис, которы�
 | Python 3.12.12 (virtenv) | ✅ Настроен |
 | Smoke-тесты ядра (43 шт.) | ✅ Проходят |
 
-### ЭТАП 2 (текущий)
+### ЭТАП 2 (текущий, rev. 2 — по требованиям владельца 2026-12-23)
 
 | Компонент | Статус |
 |-----------|--------|
-| Provider Manager (6 ролей, 10 провайдеров в каталоге) | ✅ Реализован |
-| OpenAI-compatible адаптер (base_url, model_id, env) | ✅ Реализован |
-| Учёт токенов/расходов + жесткие бюджеты | ✅ Реализован, покрыт тестами |
-| Retry/таймауты/обработка ошибок API | ✅ Реализован (tenacity) |
-| GEPA bridge (callable LM без litellm) | ✅ Реализован |
-| Сквозной mock-прогон GEPA через Provider Manager | ✅ Пройден (новый кандидат, рост score) |
-| Model Profile Registry (7 STUB-профилей) | ✅ Спроектирован |
-| Стратегии QUICK/PRO/DEEP | ✅ Спроектированы |
-| Тесты всего (99 шт.) | ✅ Проходят |
-| Живой тест с облачным провайдером | ⏳ Ожидает выбора провайдера владельцем и API-ключа |
-| Провайдеры (все) | ⏳ NOT CONFIGURED (ключи не заданы) |
+| Provider Manager (6 ролей, 9 модальностей) | ✅ Реализован |
+| Каталог из 13 провайдеров (предустановленные Base URL, auth-style) | ✅ Реализован (все NOT CONFIGURED — ключей нет) |
+| OpenAI-compatible адаптер + auth styles (bearer/x-api-key/custom/none) | ✅ Реализован |
+| ConnectionStore: независимые подключения, CRUD, unlimited | ✅ Реализован |
+| Custom API Provider (полный набор параметров) | ✅ Реализован |
+| Model Registry (модели, роли, primary/fallback, disable) | ✅ Реализован |
+| Запрет авто-переключения на платные fallback без одобрения | ✅ Реализован (FailoverPolicy) |
+| Safe secret storage (SecretStore, без localStorage) | ✅ Реализован (PARTIAL: файл без шифрования, DPAPI — следующим шагом) |
+| Бюджет: pre-flight оценка, резервирование, unknown-cost block, учёт retries | ✅ Реализован |
+| GEPA bridge + сквозной mock-прогон GEPA | ✅ Пройден |
+| Model Profile Registry (7 STUB-профилей) + стратегии QUICK/PRO/DEEP | ✅ Спроектированы |
+| Архитектура UI-раздела «ИИ-провайдеры и модели» | ✅ Задокументирована (UI_PROVIDERS_SECTION.md) |
+| Тесты всего | ✅ **155 passed** |
+| Живой тест с облачным провайдером | ⏳ PENDING — отложен владельцем до реализации UI |
+| Провайдеры (все 13) | ⏳ NOT CONFIGURED |
 
 ---
 
@@ -80,7 +84,7 @@ uv pip install --python .venv/scripts/python.exe gepa==0.1.4 pytest
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **99 passed** (43 теста ЭТАПА 1 + 56 тестов ЭТАПА 2).
+Ожидаемый результат: **155 passed** (43 теста ЭТАПА 1 + 112 тестов ЭТАПА 2).
 
 ### Проверка установки
 
@@ -103,21 +107,29 @@ D:\GEPA-Prompt-Studio-RU\
 │   ├── MULTIMODAL_RESEARCH.md # Исследование мультимодальных технологий и лицензий
 │   ├── PROVIDER_MATRIX.md     # Матрица провайдеров и ролей моделей
 │   ├── MODEL_PROFILES.md      # Реестр мультимодальных профилей
+│   ├── UI_PROVIDERS_SECTION.md# Архитектура UI-раздела «ИИ-провайдеры и модели»
 │   └── research\              # Сырые материалы исследований (3 файла)
 ├── src\gepa_studio\        # Исходный код студии
-│   ├── types.py            # Роли, модальности, статусы, бюджеты
+│   ├── types.py            # Роли, модальности, статусы, бюджеты, auth-типы
 │   ├── errors.py           # Иерархия ошибок провайдеров
-│   ├── pricing.py          # CostTracker, BudgetConfig
-│   ├── registry.py         # Каталог провайдеров, назначение ролей
+│   ├── pricing.py          # CostTracker: pre-flight, резервирование, unknown-cost
+│   ├── registry.py         # Каталог 13 провайдеров, runtime-регистрация, роли
+│   ├── connections.py      # ConnectionStore: CRUD независимых подключений
+│   ├── secrets.py          # SecretStore: хранение ключей (без localStorage)
+│   ├── factory.py          # build_provider: провайдер из сохранённого подключения
+│   ├── models.py           # ModelRegistry + FailoverPolicy (запрет авто-failover)
 │   ├── gepa_bridge.py      # Адаптеры callable LM для GEPA
 │   ├── strategies.py       # QUICK / PRO / DEEP
 │   ├── providers\          # base, openai_compatible, mock
 │   └── profiles\           # Model Profile Registry + STUB-профили
-├── tests\                  # Тесты (99 шт.)
+├── scripts\                # live_test_gepa.py (сохранён; запуск — позже через UI)
+├── tests\                  # Тесты (155 шт.)
 │   ├── test_smoke.py              # ЭТАП 1: ядро GEPA (43)
-│   ├── test_provider_manager.py   # ЭТАП 2: провайдеры, роли, бюджеты, ошибки
+│   ├── test_provider_manager.py   # провайдеры, роли, бюджеты, ошибки
 │   ├── test_profiles_and_strategies.py
-│   └── test_gepa_integration_mock.py  # Сквозной mock-прогон GEPA
+│   ├── test_gepa_integration_mock.py  # Сквозной mock-прогон GEPA
+│   ├── test_connections.py        # CRUD подключений, секреты, Custom API
+│   └── test_models_and_budget.py  # ModelRegistry, failover-lock, pre-flight бюджет
 ├── gepa-official\          # Клон официального репозитория GEPA (для изучения)
 ├── .env.example            # Шаблон файла переменных окружения
 ├── .gitignore              # Игнорируемые файлы Git

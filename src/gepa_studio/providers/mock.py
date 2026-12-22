@@ -99,6 +99,14 @@ class MockProvider(BaseProvider):
         )
         return self.response_text
 
+    def _preflight(self, messages: Sequence[ChatMessage]) -> Optional[float]:
+        from ..pricing import estimate_tokens
+        prompt_est, completion_est = estimate_tokens(messages, self._completion_tokens)
+        return self.tracker.preflight(
+            prompt_est, completion_est,
+            self.config.price_input_per_1m, self.config.price_output_per_1m,
+        )
+
     async def achat(
         self,
         messages: Sequence[ChatMessage],
@@ -108,16 +116,23 @@ class MockProvider(BaseProvider):
         temperature: Optional[float] = None,
         **kwargs,
     ) -> str:
-        self.tracker.check_before_call()
+        reservation = self._preflight(messages)
         await asyncio.sleep(0)  # yield like a real async call
         try:
-            return self._respond(messages)
+            result = self._respond(messages)
         except ProviderError as pe:
             self._record_usage(
                 model=self.model, prompt_tokens=0, completion_tokens=0,
                 latency=0.001, success=False, error_kind=type(pe).__name__,
+                reservation=reservation,
             )
             raise
+        except Exception:
+            self.tracker.release_reservation(reservation)
+            raise
+        # release reservation against the actual record
+        self.tracker.release_reservation(reservation)
+        return result
 
     def chat(
         self,
@@ -128,12 +143,18 @@ class MockProvider(BaseProvider):
         temperature: Optional[float] = None,
         **kwargs,
     ) -> str:
-        self.tracker.check_before_call()
+        reservation = self._preflight(messages)
         try:
-            return self._respond(messages)
+            result = self._respond(messages)
         except ProviderError as pe:
             self._record_usage(
                 model=self.model, prompt_tokens=0, completion_tokens=0,
                 latency=0.001, success=False, error_kind=type(pe).__name__,
+                reservation=reservation,
             )
             raise
+        except Exception:
+            self.tracker.release_reservation(reservation)
+            raise
+        self.tracker.release_reservation(reservation)
+        return result

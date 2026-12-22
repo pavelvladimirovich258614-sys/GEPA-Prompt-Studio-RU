@@ -193,6 +193,16 @@ GEPAConfig(
 
 **Модальности (9):** text, image_input, video_input, audio_input, structured_output, streaming, tool_calling, image_generation, video_generation — declared/verified раздельно.
 
+**Revision 2 (2026-12-23, требования владельца):** catalog расширен до 13 провайдеров (добавлены Anthropic Claude — OpenAI-compat layer с x-api-key, Google Gemini — OpenAI-compat endpoint, Groq); добавлены auth styles (bearer / x_api_key / custom_header / none) и extra headers. Новые модули:
+
+- `connections.py` — **ConnectionStore**: независимые подключения с полным CRUD (создание/редактирование/удаление/сохранение), unlimited штук, в т.ч. несколько соединений одного провайдера с разными ключами. Это НЕ env-переопределения. Параметры: название, Base URL, Model ID, тип авторизации, доп. HTTP-заголовки, temperature, max_tokens, context_window, timeout, retry policy, capabilities, лимиты расходов, declared-цены.
+- `secrets.py` — **SecretStore** (протокол) + FileSecretStore: ключи хранятся отдельно от конфигов (`.gepa_studio/secrets.json`, gitignored), никогда в localStorage/логах/Git/отчётах. Честный статус: PARTIAL (без шифрования at rest; DPAPI/keyring-backend подключается через тот же протокол).
+- `factory.py` — **build_provider()**: рантайм-провайдер из сохранённого подключения — механизм **Custom API Provider** (дополнение к готовым интеграциям, не замена).
+- `models.py` — **ModelRegistry**: модели привязаны к подключениям; ручное добавление Model ID, импорт через GET /models, enable/disable, primary, назначение на 6 ролей, per-model лимиты; доступность UNKNOWN до реальной проверки. **FailoverPolicy**: автоматическое переключение на платный резерв запрещено без явного одобрения пользователя (default deny).
+- `pricing.py` (усилен) — **pre-flight** оценка стоимости до отправки запроса с резервированием; unknown-cost по умолчанию **block** (неизвестная цена ≠ бесплатный вызов); учёт всех вызовов включая retry-попытки (`attempts`) и auxiliary. Честное ограничение: гарантированный жёсткий лимит при параллельных/уже отправленных запросах невозможен — резервирования лишь сужают окно превышения.
+
+Архитектура будущего UI-раздела «ИИ-провайдеры и модели» (карточки, подключение, проверка, модели, роли, Custom API, расходы, лимиты, русские ошибки) — в [UI_PROVIDERS_SECTION.md](UI_PROVIDERS_SECTION.md). Живой тест GEPA отложен владельцем до реализации этого раздела; скрипт `scripts/live_test_gepa.py` сохранён.
+
 ---
 
 ### 9. Prompt Storage (ЭТАП 3)

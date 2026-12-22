@@ -133,6 +133,8 @@ class BaseProvider(ABC):
         latency: float,
         success: bool,
         error_kind: Optional[str] = None,
+        attempts: int = 1,
+        reservation: Optional[float] = None,
     ) -> UsageRecord:
         cost = compute_cost_usd(
             prompt_tokens,
@@ -150,8 +152,9 @@ class BaseProvider(ABC):
             latency_seconds=latency,
             success=success,
             error_kind=error_kind,
+            attempts=attempts,
         )
-        self.tracker.record(record)
+        self.tracker.record(record, reservation=reservation)
         return record
 
     def _now(self) -> float:

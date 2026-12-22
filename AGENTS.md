@@ -41,11 +41,20 @@
 - Ключи провайдеров: `GEPA_STUDIO_PROVIDER_<NAME>_API_KEY` (см. `.env.example`)
 
 ### 6. Честность статусов (критично)
-- Провайдер без ключа — **NOT CONFIGURED**, с ключом но без живого вызова — **CONFIGURED**, и только реальный успешный вызов даёт **TESTED**. Никогда не выдавать CONFIGURED за работающий провайдер.
+- Провайдер без ключа — **NOT CONFIGURED**, с ключом но без живого вызова — **CONFIGURED**, и только реальный успешный вызов даёт **TESTED**. Никогда не выдавать CONFIGURED за работающий провайдер. Наличие провайдера в каталоге ≠ рабочая интеграция.
 - Модальности провайдера: declared ≠ verified. Не утверждать поддержку image/video/audio, пока не подтверждено живым вызовом.
 - Не утверждать, что промпт «улучшен экспериментально», если сравнивался только текст промпта (стратегия PRO). Утверждение об улучшении результата допустимо только для стратегии DEEP с реальной генерацией.
 - Генерация видео/изображений — только после явного подтверждения бюджета владельцем.
 - GigaChat/YandexGPT: проприетарные протоколы, своих адаптеров нет — статус всегда NOT CONFIGURED, не имитировать поддержку.
+
+### 6б. Бюджет и секреты (требования владельца 2026-12-23)
+- Проверять прогнозируемую стоимость ДО отправки запроса (`CostTracker.preflight`); неизвестная цена НЕ считается бесплатной (по умолчанию блокировка, `unknown_cost_policy="block"`).
+- Учёт ВСЕХ вызовов: генерация, рефлексия, оценка, retry-попытки (`attempts`), auxiliary (list_models).
+- Не заявлять «гарантированный жёсткий лимит»: при параллельных/уже отправленных запросах он невозможен; резервирования только сужают окно превышения.
+- Автоматическое переключение на платные резервные модели ЗАПРЕЩЕНО без явного одобрения пользователя (`FailoverPolicy`, default deny).
+- Ключи — только через `SecretStore` (`.gepa_studio/secrets.json`, gitignored). Никакого localStorage, никогда не логировать и не коммитить ключи. `FileSecretStore` — PARTIAL (без шифрования at rest); DPAPI/keyring — следующий шаг через тот же протокол.
+- Подключения пользователей — объекты `ConnectionStore` (CRUD), а НЕ env-переопределения. `.env` остаётся способом конфигурации для разработчиков/сервера.
+- Живой тест GEPA отложен владельцем до реализации UI-раздела; скрипт `scripts/live_test_gepa.py` сохранён. Платных вызовов без явного разрешения не делать.
 
 ### 7. Код и документация
 - Код, имена функций, внутренние модули — на английском
@@ -108,11 +117,15 @@ mock = MockProvider(response_text="...", fail_with="rate_limit")  # инъекц
 При исчерпании бюджета провайдера траты останавливаются (вызовов не больше лимита), но GEPA 0.1.4 **перехватывает** ошибку reflection LM и продолжает цикл без новых кандидатов. Исключение наружу не пробрасывается — это задокументировано тестом `test_gepa_run_respects_provider_budget`.
 
 ### Модули
-- `gepa_studio.types` — ModelRole (6 ролей), Modality (9 модальностей), ProviderStatus, BudgetConfig
-- `gepa_studio.registry` — KNOWN_PROVIDERS (10 провайдеров), ProviderRegistry
-- `gepa_studio.providers.openai_compatible` — универсальный адаптер (sync+async, tenacity retry, маппинг ошибок)
+- `gepa_studio.types` — ModelRole (6 ролей), Modality (9 модальностей), ProviderStatus, AuthType, BudgetConfig
+- `gepa_studio.registry` — KNOWN_PROVIDERS (13 провайдеров), ProviderRegistry (+ runtime register_provider)
+- `gepa_studio.connections` — ConnectionConfig / ConnectionStore (CRUD независимых подключений)
+- `gepa_studio.secrets` — SecretStore protocol + FileSecretStore (ключи отдельно от конфигов)
+- `gepa_studio.factory` — build_provider(): рантайм-провайдер из сохранённого подключения (Custom API)
+- `gepa_studio.models` — ModelRegistry (модели/роли/primary/fallback) + FailoverPolicy (deny paid auto-failover)
+- `gepa_studio.providers.openai_compatible` — универсальный адаптер (sync+async, auth styles, extra headers, tenacity retry, pre-flight, маппинг ошибок)
 - `gepa_studio.providers.mock` — MockProvider (детერმинированный, инъекция ошибок)
-- `gepa_studio.pricing` — CostTracker (RLock), compute_cost_usd (None при неизвестной цене)
+- `gepa_studio.pricing` — CostTracker (RLock, preflight+резервирование, unknown-cost block, attempts)
 - `gepa_studio.gepa_bridge` — GepaReflectionLM / GepaTaskLM (протоколы GEPA)
 - `gepa_studio.profiles` — ModelProfileRegistry + 7 STUB-профилей
 - `gepa_studio.strategies` — QUICK/PRO/DEEP с правилами заявлений об улучшении
@@ -221,7 +234,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **99 passed** (43 — ЭТАП 1, 56 — ЭТАП 2).
+Ожидаемый результат: **155 passed** (43 — ЭТАП 1, 112 — ЭТАП 2).
 
 ---
 

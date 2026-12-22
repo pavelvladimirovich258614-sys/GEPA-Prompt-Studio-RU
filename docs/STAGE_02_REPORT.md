@@ -182,3 +182,41 @@ Git:                       коммит «Stage 2: Provider Manager, multimodal 
 ```
 
 **ЭТАП 2 завершён в части реализации и автономной проверки. Живой тест — после выбора провайдера владельцем.**
+
+---
+
+# REVISION 2 (2026-12-23) — аудит и перестройка по новым требованиям владельца
+
+**Контекст:** владелец отложил живой тест до реализации UI-раздела, ключи сейчас не предоставляются; `.env` остаётся dev/server-конфигурацией. Проведён аудит Provider Manager / Model Registry / Custom API Provider и внесены архитектурные изменения.
+
+## Изменения rev. 2
+
+| # | Требование владельца | Реализация | Статус |
+|---|----------------------|------------|--------|
+| 1 | 13 готовых провайдеров с предустановленными Base URL и auth | Каталог расширен: + Anthropic (x-api-key + anthropic-version), + Gemini (OpenAI-compat endpoint), + Groq; auth styles bearer/x_api_key/custom_header/none; runtime `register_provider()` | PASS |
+| 2 | Custom API Provider — полноценный механизм, не env-overrides | `ConnectionStore` (CRUD, unlimited, независимые объекты) + `factory.build_provider()`; полный набор параметров (название, ключ, Base URL, Model ID, auth, заголовки, temperature, max_tokens, context_window, timeout, retry, capabilities, лимиты, declared-цены) | PASS |
+| 3 | Управление моделями | `ModelRegistry`: несколько провайдеров/ключей/моделей на ключ, ручной Model ID, импорт через GET /models, enable/disable, primary, роли, per-model лимиты, доступность UNKNOWN до проверки | PASS |
+| 4 | Запрет авто-переключения на платные резервные модели | `FailoverPolicy` (default deny; платный failover только с `approved_by_user=True`) | PASS |
+| 5 | Безопасное хранение ключей, без localStorage | `SecretStore` протокол + `FileSecretStore`; ключи отдельно от конфигов, gitignored, не в логах/отчётах; list-view без секретов (тест) | PARTIAL — файл без шифрования at rest; DPAPI/keyring backend следующим шагом через тот же протокол |
+| 6 | Бюджет: все вызовы, pre-check, unknown-cost не бесплатный, честность лимита | `preflight()` с резервированием до отправки; unknown-cost default **block**; учёт `attempts` (retries) и auxiliary; пер-вызов cap; задокументировано: гарантированный жёсткий лимит при in-flight/параллельных запросах невозможен | PASS (с задокументированным ограничением) |
+| 7 | UI-раздел «ИИ-провайдеры и модели» (архитектура) | `docs/UI_PROVIDERS_SECTION.md`: карточки, подключение, проверка, модели, роли, Custom API, расходы, лимиты, статусы, русские ошибки, правила безопасности ключей | PASS (документ); код UI — отдельный будущий этап |
+| 8 | Сохранение согласованных технологий | GEPA (ядро), TIDE, Qwen-VL, MiniMax, Wan, POML — сохранены в MULTIMODAL_RESEARCH.md; модульность не нарушена (новые модули подключаются через протоколы/реестры) | PASS |
+| 9 | Живые тесты сейчас не проводить | Не проводились; `scripts/live_test_gepa.py` сохранён для будущего запуска через UI | PASS |
+
+## Изменение семантики двух прежних тестов (честное раскрытие)
+
+По новым требованиям владельца бюджет стал строже, поэтому 2 теста rev. 1 изменены (остальные 102 прежних теста — без изменений):
+1. `test_unknown_price_cost_is_none` — теперь проверяет, что unknown-cost по умолчанию **блокируется** (UnknownCostError), а при явном `unknown_cost_policy="allow"` разрешён с cost=None.
+2. `test_budget_max_cost_enforced` — теперь проверяет **pre-flight** блокировку ДО отправки (раньше первый вызов проходил, блокировался второй); добавлен `test_budget_max_cost_enforced_after_spend` для накопленного spend.
+
+## Тесты после rev. 2
+
+**155 passed** (43 ЭТАПА 1 + 112 ЭТАПА 2), включая новые: CRUD подключений, изменение/удаление, несколько моделей на ключ, несколько подключений одного провайдера, безопасное хранение секретов, контроль бюджета (pre-flight/reservations/unknown-cost/attempts), регистрация новых провайдеров, failover-lock, Custom API factory.
+
+## Статусы на конец rev. 2 (по требованию владельца)
+
+- Автономное ядро GEPA — **PASS**
+- Mock-интеграция (сквозной прогон GEPA через Provider Manager) — **PASS**
+- Облачный тест — **PENDING** (отложен владельцем до UI)
+- Облачные провайдеры (все 13) — **NOT CONFIGURED**
+- SecretStore — **PARTIAL** (см. выше)

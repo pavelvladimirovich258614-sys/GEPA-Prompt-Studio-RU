@@ -25,6 +25,9 @@ Thumbs.db
 gepa-official/
 .pytest_cache/
 
+# Local connection store (configs + secrets) — NEVER commit
+.gepa_studio/
+
 # Environment variables and secrets
 .env
 .env.local

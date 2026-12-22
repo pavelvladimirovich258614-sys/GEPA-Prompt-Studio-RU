@@ -16,7 +16,7 @@ never report more than NOT CONFIGURED until an adapter is implemented.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .errors import UnknownModelError
@@ -49,6 +49,9 @@ class ProviderSpec:
     price_output_per_1m: Optional[float]
     docs_url: Optional[str]
     notes: str = ""
+    auth_style: str = "bearer"  # "bearer" | "x_api_key" | "custom_header" | "none"
+    default_headers: dict = field(default_factory=dict)  # e.g. anthropic-version
+    auth_header_name: Optional[str] = None  # for custom_header style
 
 
 KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
@@ -140,6 +143,45 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         docs_url="https://openrouter.ai/docs",
         notes="Multi-model gateway; per-model prices vary — cost recorded as None.",
     ),
+    "anthropic": ProviderSpec(
+        name="anthropic", protocol="openai_compatible",
+        base_url="https://api.anthropic.com/v1/",
+        default_model="claude-sonnet-4-5",
+        api_key_env="GEPA_STUDIO_PROVIDER_ANTHROPIC_API_KEY",
+        capabilities=TEXT_ONLY.with_declared(Modality.IMAGE_INPUT, Modality.TOOL_CALLING, Modality.STRUCTURED_OUTPUT),
+        price_input_per_1m=None, price_output_per_1m=None,
+        docs_url="https://docs.anthropic.com",
+        notes="Anthropic OpenAI-compatibility layer (x-api-key auth). Compat mode has "
+              "limitations vs native Messages API — unverified until live test. "
+              "Prices unknown — cost recorded as None (blocked by default policy).",
+        auth_style="x_api_key",
+        default_headers={"anthropic-version": "2023-06-01"},
+    ),
+    "gemini": ProviderSpec(
+        name="gemini", protocol="openai_compatible",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        default_model="gemini-2.0-flash",
+        api_key_env="GEPA_STUDIO_PROVIDER_GEMINI_API_KEY",
+        capabilities=TEXT_ONLY.with_declared(Modality.IMAGE_INPUT, Modality.VIDEO_INPUT, Modality.AUDIO_INPUT, Modality.TOOL_CALLING, Modality.STRUCTURED_OUTPUT),
+        price_input_per_1m=None, price_output_per_1m=None,
+        docs_url="https://ai.google.dev/gemini-api/docs/openai",
+        notes="Google Gemini OpenAI-compatibility endpoint (Bearer with Google API key). "
+              "Multimodal input declared by Google docs — unverified until live test. "
+              "Prices unknown — cost recorded as None (blocked by default policy).",
+        auth_style="bearer",
+    ),
+    "groq": ProviderSpec(
+        name="groq", protocol="openai_compatible",
+        base_url="https://api.groq.com/openai/v1",
+        default_model="llama-3.3-70b-versatile",
+        api_key_env="GEPA_STUDIO_PROVIDER_GROQ_API_KEY",
+        capabilities=TEXT_ONLY.with_declared(Modality.TOOL_CALLING, Modality.STRUCTURED_OUTPUT),
+        price_input_per_1m=None, price_output_per_1m=None,
+        docs_url="https://console.groq.com/docs",
+        notes="Groq OpenAI-compatible endpoint (Bearer). Prices unknown — "
+              "cost recorded as None (blocked by default policy).",
+        auth_style="bearer",
+    ),
     # --- Proprietary protocols: adapter NOT implemented at this stage ---
     "gigachat": ProviderSpec(
         name="gigachat", protocol="custom_required",
@@ -175,21 +217,37 @@ class ProviderRegistry:
     def __init__(self, env: Optional[dict[str, str]] = None):
         # env override exists for tests; production uses os.environ
         self._env = env if env is not None else os.environ
+        self._custom_specs: dict[str, ProviderSpec] = {}
 
     def _get(self, name: str) -> Optional[str]:
         value = self._env.get(name, "").strip()
         return value or None
 
     # ------------------------------------------------------------------
-    # Provider construction
+    # Runtime provider registration (owner requirement)
     # ------------------------------------------------------------------
 
+    def register_provider(self, spec: ProviderSpec) -> None:
+        """Register an additional provider at runtime (e.g. from UI/config).
+
+        Registered specs behave exactly like built-in ones. A spec whose
+        protocol is "custom_required" can never exceed NOT CONFIGURED.
+        """
+        if not spec.name or not spec.protocol:
+            raise ValueError("ProviderSpec requires name and protocol")
+        self._custom_specs[spec.name] = spec
+
     def spec(self, name: str) -> ProviderSpec:
+        if name in self._custom_specs:
+            return self._custom_specs[name]
         if name not in KNOWN_PROVIDERS:
             raise UnknownModelError(
                 f"Unknown provider '{name}'. Known: {sorted(KNOWN_PROVIDERS)}"
             )
         return KNOWN_PROVIDERS[name]
+
+    def all_specs(self) -> dict[str, ProviderSpec]:
+        return {**KNOWN_PROVIDERS, **self._custom_specs}
 
     def status_of(self, name: str) -> ProviderStatus:
         spec = self.spec(name)
@@ -202,7 +260,7 @@ class ProviderRegistry:
         )
 
     def all_statuses(self) -> dict[str, ProviderStatus]:
-        return {name: self.status_of(name) for name in KNOWN_PROVIDERS}
+        return {name: self.status_of(name) for name in self.all_specs()}
 
     def create(
         self,
@@ -236,6 +294,9 @@ class ProviderRegistry:
             price_output_per_1m=spec.price_output_per_1m,
             docs_url=spec.docs_url,
             notes=spec.notes,
+            auth_style=spec.auth_style,
+            default_headers=dict(spec.default_headers),
+            auth_header_name=spec.auth_header_name,
         )
         return OpenAICompatibleProvider(
             config,

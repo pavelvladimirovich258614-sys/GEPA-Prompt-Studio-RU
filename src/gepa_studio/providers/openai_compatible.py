@@ -48,6 +48,9 @@ class OpenAICompatibleProvider(BaseProvider):
         budget: Optional[BudgetConfig] = None,
         role: Optional[ModelRole] = None,
         tracker=None,
+        extra_headers: Optional[dict] = None,
+        default_temperature: Optional[float] = None,
+        default_max_tokens: Optional[int] = None,
     ):
         super().__init__(
             config,
@@ -64,8 +67,34 @@ class OpenAICompatibleProvider(BaseProvider):
                 provider=config.name,
             )
         self._base_url = base_url or config.base_url
+        self._extra_headers = dict(extra_headers or {})
+        self.default_temperature = default_temperature
+        self.default_max_tokens = default_max_tokens
         self._sync_client: Optional[OpenAI] = None
         self._async_client: Optional[AsyncOpenAI] = None
+
+    # ------------------------------------------------------------------
+    # Auth header construction (bearer / x_api_key / custom_header / none)
+    # ------------------------------------------------------------------
+
+    def _build_headers(self) -> tuple[str, dict]:
+        """Return (sdk_api_key_placeholder, default_headers) for the client."""
+        headers = dict(self.config.default_headers)
+        headers.update(self._extra_headers)
+        style = self.config.auth_style
+        if style == "bearer":
+            # OpenAI SDK sends Authorization: Bearer <api_key> itself
+            return self.api_key or "not-needed", headers
+        if style == "x_api_key":
+            headers["x-api-key"] = self.api_key or ""
+            return "not-needed", headers
+        if style == "custom_header":
+            name = self.config.auth_header_name or "x-api-key"
+            headers[name] = self.api_key or ""
+            return "not-needed", headers
+        if style == "none":
+            return "not-needed", headers
+        raise ProviderError(f"Unknown auth_style '{style}'", provider=self.config.name)
 
     # ------------------------------------------------------------------
     # Clients (lazy — created only when a key exists)
@@ -74,22 +103,26 @@ class OpenAICompatibleProvider(BaseProvider):
     def _get_sync_client(self) -> OpenAI:
         self.require_configured()
         if self._sync_client is None:
+            sdk_key, headers = self._build_headers()
             self._sync_client = OpenAI(
-                api_key=self.api_key,
+                api_key=sdk_key,
                 base_url=self._base_url,
                 timeout=self.budget.timeout_seconds,
                 max_retries=0,  # retries handled by tenacity below
+                default_headers=headers,
             )
         return self._sync_client
 
     def _get_async_client(self) -> AsyncOpenAI:
         self.require_configured()
         if self._async_client is None:
+            sdk_key, headers = self._build_headers()
             self._async_client = AsyncOpenAI(
-                api_key=self.api_key,
+                api_key=sdk_key,
                 base_url=self._base_url,
                 timeout=self.budget.timeout_seconds,
                 max_retries=0,
+                default_headers=headers,
             )
         return self._async_client
 
@@ -181,12 +214,26 @@ class OpenAICompatibleProvider(BaseProvider):
 
     def _build_kwargs(self, model: str, max_tokens, temperature, kwargs) -> dict:
         params = {"model": model}
-        if max_tokens is not None:
-            params["max_tokens"] = max_tokens
-        if temperature is not None:
-            params["temperature"] = temperature
+        eff_max_tokens = max_tokens if max_tokens is not None else self.default_max_tokens
+        eff_temperature = temperature if temperature is not None else self.default_temperature
+        if eff_max_tokens is not None:
+            params["max_tokens"] = eff_max_tokens
+        if eff_temperature is not None:
+            params["temperature"] = eff_temperature
         params.update(kwargs)
         return params
+
+    def _preflight(self, messages: Sequence[ChatMessage], max_tokens: Optional[int]):
+        """Estimate cost and reserve budget BEFORE sending (owner requirement)."""
+        from ..pricing import estimate_tokens
+        prompt_est, completion_est = estimate_tokens(
+            messages,
+            completion_estimate=max_tokens or self.default_max_tokens or 256,
+        )
+        return self.tracker.preflight(
+            prompt_est, completion_est,
+            self.config.price_input_per_1m, self.config.price_output_per_1m,
+        )
 
     async def achat(
         self,
@@ -205,10 +252,11 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
         model = model or self.model
-        self.tracker.check_before_call()
+        reservation = self._preflight(messages, max_tokens)
         client = self._get_async_client()
         params = self._build_kwargs(model, max_tokens, temperature, kwargs)
         start = self._now()
+        attempts = 0
 
         @retry(
             retry=retry_if_exception(lambda e: isinstance(e, ProviderError) and e.retryable),
@@ -217,6 +265,8 @@ class OpenAICompatibleProvider(BaseProvider):
             reraise=True,
         )
         async def _call():
+            nonlocal attempts
+            attempts += 1
             try:
                 response = await client.chat.completions.create(
                     messages=list(messages), **params
@@ -231,8 +281,12 @@ class OpenAICompatibleProvider(BaseProvider):
             self._record_usage(
                 model=model, prompt_tokens=0, completion_tokens=0,
                 latency=self._now() - start, success=False,
-                error_kind=type(pe).__name__,
+                error_kind=type(pe).__name__, attempts=attempts,
+                reservation=reservation,
             )
+            raise
+        except Exception:
+            self.tracker.release_reservation(reservation)
             raise
 
         usage = getattr(response, "usage", None)
@@ -244,8 +298,9 @@ class OpenAICompatibleProvider(BaseProvider):
             completion_tokens=completion_tokens,
             latency=self._now() - start,
             success=True,
+            attempts=attempts,
+            reservation=reservation,
         )
-        self.mark_verified()  # placeholder; real modality verification is explicit
         return response.choices[0].message.content or ""
 
     def chat(
@@ -265,10 +320,11 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
         model = model or self.model
-        self.tracker.check_before_call()
+        reservation = self._preflight(messages, max_tokens)
         client = self._get_sync_client()
         params = self._build_kwargs(model, max_tokens, temperature, kwargs)
         start = self._now()
+        attempts = 0
 
         @retry(
             retry=retry_if_exception(lambda e: isinstance(e, ProviderError) and e.retryable),
@@ -277,6 +333,8 @@ class OpenAICompatibleProvider(BaseProvider):
             reraise=True,
         )
         def _call():
+            nonlocal attempts
+            attempts += 1
             try:
                 response = client.chat.completions.create(
                     messages=list(messages), **params
@@ -291,8 +349,12 @@ class OpenAICompatibleProvider(BaseProvider):
             self._record_usage(
                 model=model, prompt_tokens=0, completion_tokens=0,
                 latency=self._now() - start, success=False,
-                error_kind=type(pe).__name__,
+                error_kind=type(pe).__name__, attempts=attempts,
+                reservation=reservation,
             )
+            raise
+        except Exception:
+            self.tracker.release_reservation(reservation)
             raise
 
         usage = getattr(response, "usage", None)
@@ -304,5 +366,7 @@ class OpenAICompatibleProvider(BaseProvider):
             completion_tokens=completion_tokens,
             latency=self._now() - start,
             success=True,
+            attempts=attempts,
+            reservation=reservation,
         )
         return response.choices[0].message.content or ""

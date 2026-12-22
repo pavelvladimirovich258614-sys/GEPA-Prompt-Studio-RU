@@ -230,10 +230,24 @@ class TestCostAccounting:
         )
 
     def test_unknown_price_cost_is_none(self):
+        """Unknown price is NEVER treated as free (owner requirement 2026-12-23).
+
+        Semantics changed vs earlier stage: default policy now BLOCKS unpriced
+        calls (UnknownCostError); explicit opt-in policy="allow" permits them
+        and records cost as None.
+        """
+        from gepa_studio.types import UnknownCostError
+
         config = ProviderConfig(name="mock", price_input_per_1m=None, price_output_per_1m=None)
+        # Default policy: block
         provider = MockProvider(config=config)
-        provider.chat([{"role": "user", "content": "hi"}])
-        assert provider.tracker.total_cost_usd is None
+        with pytest.raises(UnknownCostError):
+            provider.chat([{"role": "user", "content": "hi"}])
+        # Explicit opt-in: allow
+        budget = BudgetConfig(unknown_cost_policy="allow")
+        provider2 = MockProvider(config=config, budget=budget)
+        provider2.chat([{"role": "user", "content": "hi"}])
+        assert provider2.tracker.total_cost_usd is None
 
     def test_budget_max_calls_enforced(self):
         budget = BudgetConfig(max_calls=2)
@@ -244,11 +258,33 @@ class TestCostAccounting:
             provider.chat([{"role": "user", "content": "3"}])
 
     def test_budget_max_cost_enforced(self):
+        """Predicted cost is checked BEFORE sending (owner requirement 2026-12-23).
+
+        Semantics changed vs earlier stage: pre-flight estimation now blocks a
+        call whose projected spend exceeds the budget BEFORE any request is
+        sent (previously the first call succeeded and only the second failed).
+        """
         budget = BudgetConfig(max_cost_usd=0.0000001)
         provider = MockProvider(budget=budget, prompt_tokens=1000, completion_tokens=1000)
-        provider.chat([{"role": "user", "content": "1"}])
+        # First call is already blocked pre-flight: projected spend exceeds limit
         with pytest.raises(BudgetExceededError):
-            provider.chat([{"role": "user", "content": "2"}])
+            provider.chat([{"role": "user", "content": "1"}])
+        assert provider.tracker.call_count == 0  # nothing was sent
+
+    def test_budget_max_cost_enforced_after_spend(self):
+        """Accumulated spend blocks later calls via pre-flight projection.
+
+        Mock prices 1.0/2.0 per 1M; a tiny message estimates ~5e-6 USD and
+        records ~3e-6 USD actual. With a 6e-6 budget the first call fits
+        (projected 5e-6) but the second does not (3e-6 spent + 5e-6 estimate).
+        """
+        budget = BudgetConfig(max_cost_usd=0.000006)
+        provider = MockProvider(budget=budget, prompt_tokens=1, completion_tokens=1)
+        provider.chat([{"role": "user", "content": "a"}])
+        assert provider.tracker.call_count == 1
+        with pytest.raises(BudgetExceededError):
+            provider.chat([{"role": "user", "content": "b"}])
+        assert provider.tracker.call_count == 1  # second call never sent
 
     def test_failed_calls_are_recorded(self):
         provider = MockProvider(fail_with="auth")

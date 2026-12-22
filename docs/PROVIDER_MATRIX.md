@@ -18,20 +18,28 @@ Capabilities (модальности) делятся на **declared** (заде
 
 ---
 
-## Матрица провайдеров (состояние на конец ЭТАПА 2)
+## Матрица провайдеров (состояние на конец ЭТАПА 2, rev. 2026-12-23)
 
-| Провайдер | Протокол | Адаптер | Base URL | Статус | Модальности (declared) | Цена (declared) |
-|-----------|----------|---------|----------|--------|------------------------|-----------------|
-| OpenAI | OpenAI-compatible | ✅ реализован | api.openai.com/v1 | NOT CONFIGURED | text, image_input, structured_output, streaming, tool_calling | 0.15/0.60 $ per 1M (gpt-4o-mini) |
-| DeepSeek | OpenAI-compatible | ✅ реализован | api.deepseek.com/v1 | NOT CONFIGURED | text, streaming, structured_output, tool_calling | 0.27/1.10 $ per 1M |
-| Mistral | OpenAI-compatible | ✅ реализован | api.mistral.ai/v1 | NOT CONFIGURED | text, streaming, tool_calling, structured_output | 0.15/0.60 $ per 1M (mistral-small-latest, declared from docs.mistral.ai 2026-12) |
-| Qwen (DashScope) | OpenAI-compatible (compatible-mode) | ✅ реализован | dashscope-intl.aliyuncs.com/compatible-mode/v1 | NOT CONFIGURED | text, streaming, structured_output, tool_calling | неизвестна |
-| GLM (Zhipu) | OpenAI-compatible | ✅ реализован | open.bigmodel.cn/api/paas/v4 | NOT CONFIGURED | text, streaming | неизвестна |
-| Kimi (Moonshot) | OpenAI-compatible | ✅ реализован | api.moonshot.cn/v1 | NOT CONFIGURED | text, streaming | неизвестна |
-| MiniMax | OpenAI-compatible | ✅ реализован | api.minimax.chat/v1 | NOT CONFIGURED | text, streaming | неизвестна |
-| OpenRouter | OpenAI-compatible | ✅ реализован | openrouter.ai/api/v1 | NOT CONFIGURED | text, streaming, structured_output, tool_calling | varies per model |
-| **GigaChat** | проприетарный | ❌ требуется свой адаптер | — | **NOT CONFIGURED** (всегда, пока нет адаптера) | — | — |
-| **YandexGPT** | проприетарный (Yandex Cloud + folder_id) | ❌ требуется свой адаптер | — | **NOT CONFIGURED** (всегда, пока нет адаптера) | — | — |
+**В каталоге — 13 провайдеров. Наличие в каталоге НЕ означает рабочую интеграцию:** все они NOT CONFIGURED (ключи не заданы),Capabilities — declared, не verified. GigaChat/YandexGPT дополнительно требуют собственных адаптеров.
+
+| # | Провайдер | Протокол | Base URL (предустановлен) | Auth | Адаптер | Статус |
+|---|-----------|----------|---------------------------|------|---------|--------|
+| 1 | Mistral AI | OpenAI-compatible | api.mistral.ai/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 2 | OpenAI | OpenAI-compatible | api.openai.com/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 3 | OpenRouter | OpenAI-compatible | openrouter.ai/api/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 4 | Anthropic Claude | OpenAI-compat layer | api.anthropic.com/v1/ | x-api-key + anthropic-version | ✅ (с оговорками compat-режима) | NOT CONFIGURED |
+| 5 | Google Gemini | OpenAI-compat endpoint | generativelanguage.googleapis.com/v1beta/openai/ | Bearer (Google key) | ✅ | NOT CONFIGURED |
+| 6 | DeepSeek | OpenAI-compatible | api.deepseek.com/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 7 | Qwen / Alibaba | OpenAI-compatible (compatible-mode) | dashscope-intl.aliyuncs.com/compatible-mode/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 8 | MiniMax | OpenAI-compatible | api.minimax.chat/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 9 | Kimi / Moonshot | OpenAI-compatible | api.moonshot.cn/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 10 | GLM / Zhipu | OpenAI-compatible | open.bigmodel.cn/api/paas/v4 | Bearer | ✅ | NOT CONFIGURED |
+| 11 | Groq | OpenAI-compatible | api.groq.com/openai/v1 | Bearer | ✅ | NOT CONFIGURED |
+| 12 | GigaChat | проприетарный | — | — | ❌ нужен свой адаптер | NOT CONFIGURED (всегда, пока нет адаптера) |
+| 13 | YandexGPT | проприетарный (Cloud + folder_id) | — | — | ❌ нужен свой адаптер | NOT CONFIGURED (всегда, пока нет адаптера) |
+| + | **Custom API** | OpenAI-compatible (любой) | задаёт пользователь | Bearer / x-api-key / custom / none | ✅ через ConnectionStore | независимые подключения, unlimited |
+
+Пользователь **не ищет Base URL** для стандартных провайдеров — адреса предустановлены в каталоге (`KNOWN_PROVIDERS`). Runtime-регистрация новых провайдеров: `ProviderRegistry.register_provider(spec)` (покрыто тестами).
 
 **Важно:**
 - Все цены и модальности выше — **declared**, взяты из документации провайдеров и не проверены живыми вызовами. При неизвестной цене стоимость вызова записывается как `None` (мы не выдумываем цены).
@@ -43,7 +51,23 @@ Capabilities (модальности) делятся на **declared** (заде
 - **Rate limits:** зависят от организации и tier'а (Free/Pro/Max/Team/Enterprise) и модели; точные публичные цифры не публикуются. Просмотр: Mistral Admin Panel › API › Rate limits; при превышении API возвращает 429 (наш адаптер повторяет такие ошибки с backoff, число повторов задаётся `max_retries`). Priority Tier — по отдельному соглашению, наценка 1.75x.
 - **Список моделей ключа:** `provider.list_models()` (GET /models) — реализовано; живой тест сверяет доступность `mistral-small-latest` перед запуском и останавливается с отчётом, если модель недоступна (без переключения на другие модели).
 - **Один ключ — разные модели на роли:** поддерживается (`GEPA_STUDIO_ROLE_<ROLE>=mistral:<model>`), покрыто тестом `test_same_provider_different_models_per_role_one_key`.
-- **Подписка Le Chat и API (La Plateforme) — разные продукты с разной биллинг-системой;** использование «квоты подписки» через API-ключ зависит от типа ключа и плана владельца — проверяется в консоли Mistral владельцем.
+- **Подписка Le Chat и API (La Plateforme) — разные продукты с разной биллинг-системой;** использование «квоты подписки» через API-ключ зависит от типа ключа и плана владельца — проверяется в консоли Mistral владельцем. Подписка НЕ означает неограниченный доступ к API.
+
+---
+
+## Revision 2026-12-23 (требования владельца): подключения, Custom API, модели, бюджет
+
+### ConnectionStore — независимые подключения (CRUD)
+`src/gepa_studio/connections.py`. Подключение — самостоятельный объект (не env-переопределение): название, base_url, model_id, тип авторизации, доп. заголовки, temperature, max_tokens, context_window, timeout, retry policy, capabilities, лимиты расходов, declared-цены. Неограниченное число подключений, в т.ч. несколько соединений одного провайдера с разными ключами. Хранение: `.gepa_studio/connections.json` (БЕЗ секретов) + `.gepa_studio/secrets.json` (ключи, gitignored). CRUD покрыт тестами.
+
+### Custom API Provider
+`factory.build_provider(connection, store)` — создание рантайм-провайдера из сохранённого подключения с его ключом, заголовками, лимитами и учётом расходов. Custom API — дополнительный механизм рядом с готовыми интеграциями, не их замена.
+
+### ModelRegistry
+`src/gepa_studio/models.py`. Модели привязаны к подключениям: ручное добавление Model ID, импорт списка через GET /models, enable/disable, primary, назначение на 6 ролей, per-model лимиты. Доступность — UNKNOWN до реальной проверки. **FailoverPolicy: автоматическое переключение на платный резерв запрещено без явного одобрения пользователя** (по умолчанию deny, покрыто тестами).
+
+### Бюджет (усиленный)
+`pricing.py`: предоплатная оценка стоимости (`preflight`) с резервированием до отправки запроса; политика unknown-cost по умолчанию **block** (неизвестная цена ≠ бесплатный вызов); учёт ВСЕХ вызовов включая retries (`attempts`) и auxiliary (list_models); per-call cap. **Честное ограничение:** при параллельных/уже отправленных запросах гарантированный жёсткий лимит невозможен — резервирования сужают окно превышения, но не устраняют его. Это явно задокументировано в коде и не заявляется как гарантия.
 
 ---
 

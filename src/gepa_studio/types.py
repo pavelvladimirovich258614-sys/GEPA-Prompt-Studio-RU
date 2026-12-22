@@ -52,6 +52,15 @@ class ProviderStatus(str, Enum):
     TESTED = "TESTED"
 
 
+class AuthType(str, Enum):
+    """Authorization schemes for provider connections."""
+
+    BEARER = "bearer"            # Authorization: Bearer <key> (OpenAI SDK default)
+    X_API_KEY = "x_api_key"      # x-api-key: <key> (Anthropic-compatible)
+    CUSTOM_HEADER = "custom_header"  # arbitrary header name, set via extra_headers
+    NONE = "none"                # no auth (local/open gateways)
+
+
 @dataclass(frozen=True)
 class CapabilitySet:
     """Declared capabilities of one provider/model combination.
@@ -96,6 +105,9 @@ class ProviderConfig:
     price_output_per_1m: Optional[float] = None
     docs_url: Optional[str] = None
     notes: str = ""
+    auth_style: str = "bearer"
+    default_headers: dict = field(default_factory=dict)
+    auth_header_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -120,11 +132,21 @@ class UsageRecord:
     latency_seconds: float
     success: bool
     error_kind: Optional[str] = None
+    attempts: int = 1  # HTTP attempts incl. retries; retries may be billed by provider
 
 
 @dataclass
 class BudgetConfig:
-    """Spend limits for a run. All None = no limit (not recommended)."""
+    """Spend limits for a run. All None = no limit (not recommended).
+
+    Honesty notes (owner requirements 2026-12-23):
+    - unknown_cost_policy="block" (default): a call whose price is unknown is
+      NOT treated as free — it is blocked unless explicitly allowed.
+    - Cost checks happen BEFORE sending (pre-flight estimate) and AFTER
+      (actual usage). With concurrent/in-flight requests a hard guarantee is
+      impossible; reservations narrow the overshoot window but do not
+      eliminate it. Do not claim a guaranteed hard cap.
+    """
 
     max_cost_usd: Optional[float] = None
     max_calls: Optional[int] = None
@@ -132,7 +154,14 @@ class BudgetConfig:
     max_completion_tokens: Optional[int] = None
     timeout_seconds: float = 60.0
     max_retries: int = 3
+    unknown_cost_policy: str = "block"  # "block" | "allow"
+    # Maximum estimated cost of a single call; None = no per-call cap.
+    max_estimated_cost_per_call_usd: Optional[float] = None
 
 
 class BudgetExceededError(RuntimeError):
     """Raised when a configured budget limit would be exceeded."""
+
+
+class UnknownCostError(BudgetExceededError):
+    """Raised when cost is unknown and policy forbids unpriced calls."""
