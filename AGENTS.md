@@ -6,7 +6,7 @@
 
 **Владелец:** Павел Новопольцев
 **Рабочая директория:** `D:\GEPA-Prompt-Studio-RU`
-**Текущий этап:** ЭТАП 1 (аудит и развёртывание ядра GEPA) — ЗАВЕРШЁН
+**Текущий этап:** ЭТАП 2 (Provider Manager + мультимодальная архитектура)
 
 ---
 
@@ -38,8 +38,16 @@
 - API-ключи хранить в `.env` (файл в `.gitignore`)
 - Не выводить секреты в консоль, логи, отчёты
 - Использовать `.env.example` как шаблон
+- Ключи провайдеров: `GEPA_STUDIO_PROVIDER_<NAME>_API_KEY` (см. `.env.example`)
 
-### 6. Код и документация
+### 6. Честность статусов (критично)
+- Провайдер без ключа — **NOT CONFIGURED**, с ключом но без живого вызова — **CONFIGURED**, и только реальный успешный вызов даёт **TESTED**. Никогда не выдавать CONFIGURED за работающий провайдер.
+- Модальности провайдера: declared ≠ verified. Не утверждать поддержку image/video/audio, пока не подтверждено живым вызовом.
+- Не утверждать, что промпт «улучшен экспериментально», если сравнивался только текст промпта (стратегия PRO). Утверждение об улучшении результата допустимо только для стратегии DEEP с реальной генерацией.
+- Генерация видео/изображений — только после явного подтверждения бюджета владельцем.
+- GigaChat/YandexGPT: проприетарные протоколы, своих адаптеров нет — статус всегда NOT CONFIGURED, не имитировать поддержку.
+
+### 7. Код и документация
 - Код, имена функций, внутренние модули — на английском
 - Пользовательский интерфейс, документация — на русском
 - Не создавать фиктивные реализации будущих компонентов
@@ -51,9 +59,9 @@
 ```
 D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение (не коммитить)
-├── docs\                   # Документация
-├── tests\                  # Тесты (pytest)
-├── src\                    # Исходный код (ЭТАП 2+)
+├── docs\                   # Документация (вкл. research/ — сырые материалы)
+├── src\gepa_studio\        # Код студии: Provider Manager, профили, стратегии
+├── tests\                  # Тесты (pytest, 99 шт.)
 ├── gepa-official\          # Клон GEPA для изучения (не коммитить)
 ├── .env.example            # Шаблон переменных окружения
 ├── .gitignore
@@ -61,6 +69,53 @@ D:\GEPA-Prompt-Studio-RU\
 ├── pyproject.toml
 └── README.md
 ```
+
+---
+
+## Provider Manager — шпаргалка (ЭТАП 2)
+
+```python
+from gepa_studio.registry import ProviderRegistry
+from gepa_studio.types import ModelRole, BudgetConfig, Modality
+from gepa_studio.gepa_bridge import as_reflection_lm, as_task_lm
+
+reg = ProviderRegistry()  # читает os.environ
+
+# Статусы всех провайдеров (честные):
+reg.all_statuses()  # {'openai': NOT CONFIGURED, 'deepseek': NOT CONFIGURED, ...}
+
+# Создание провайдера (OpenAI-compatible: openai, deepseek, mistral,
+# qwen, glm, kimi, minimax, openrouter):
+provider = reg.create("deepseek", model="deepseek-chat",
+                      budget=BudgetConfig(max_cost_usd=1.0, max_calls=100))
+
+# Назначение ролей через env: GEPA_STUDIO_ROLE_<ROLE>=<provider>:<model>
+provider = reg.create_for_role(ModelRole.REFLECTION)
+
+# Интеграция с GEPA 0.1.4 (без litellm):
+from gepa.optimize_anything import optimize_anything, GEPAConfig, EngineConfig, ReflectionConfig
+config = GEPAConfig(
+    engine=EngineConfig(max_metric_calls=10),
+    reflection=ReflectionConfig(reflection_lm=as_reflection_lm(provider)),
+)
+
+# Mock для автономных тестов (без сети):
+from gepa_studio.providers.mock import MockProvider
+mock = MockProvider(response_text="...", fail_with="rate_limit")  # инъекция ошибок
+```
+
+### Поведение бюджетов при GEPA-прогонах (verified)
+При исчерпании бюджета провайдера траты останавливаются (вызовов не больше лимита), но GEPA 0.1.4 **перехватывает** ошибку reflection LM и продолжает цикл без новых кандидатов. Исключение наружу не пробрасывается — это задокументировано тестом `test_gepa_run_respects_provider_budget`.
+
+### Модули
+- `gepa_studio.types` — ModelRole (6 ролей), Modality (9 модальностей), ProviderStatus, BudgetConfig
+- `gepa_studio.registry` — KNOWN_PROVIDERS (10 провайдеров), ProviderRegistry
+- `gepa_studio.providers.openai_compatible` — универсальный адаптер (sync+async, tenacity retry, маппинг ошибок)
+- `gepa_studio.providers.mock` — MockProvider (детერმинированный, инъекция ошибок)
+- `gepa_studio.pricing` — CostTracker (RLock), compute_cost_usd (None при неизвестной цене)
+- `gepa_studio.gepa_bridge` — GepaReflectionLM / GepaTaskLM (протоколы GEPA)
+- `gepa_studio.profiles` — ModelProfileRegistry + 7 STUB-профилей
+- `gepa_studio.strategies` — QUICK/PRO/DEEP с правилами заявлений об улучшении
 
 ---
 
@@ -166,27 +221,29 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **43 passed**
+Ожидаемый результат: **99 passed** (43 — ЭТАП 1, 56 — ЭТАП 2).
 
 ---
 
 ## Что НЕ делать
 
-1. Не создавать Web UI, Telegram-бот, REST API, MCP-сервер на ЭТАПЕ 1
+1. Не создавать Web UI, Telegram-бот, REST API, MCP-сервер до ЭТАПА 4–5
 2. Не устанавливать `gepa[full]` (тянет mlflow, wandb, datasets — тяжёлые зависимости)
-3. Не делать платные API-вызовы на ЭТАПЕ 1
-4. Не использовать локальные языковые модели
-5. Не скачивать веса нейросетей
-6. Не запускать Docker
-7. Не изменять другие проекты на диске D:
-8. Не удалять пользовательские файлы
-9. Не коммитить `.env`, `.venv/`, `gepa-official/`
+3. Не устанавливать litellm без обоснования (не нужен: GEPA принимает callable LM)
+4. Не делать платные API-вызовы без явного согласования с владельцем
+5. Не генерировать видео/изображения без подтверждения бюджета
+6. Не использовать локальные языковые модели и не скачивать веса
+7. Не запускать Docker
+8. Не изменять другие проекты на диске D:
+9. Не удалять пользовательские файлы
+10. Не коммитить `.env`, `.venv/`, `gepa-official/`
+11. Не обновлять зависимости «до новейших» без проверки совместимости (openai держим на 2.54.0 из-за certifi/TLS-риска ветки 3.x)
 
 ---
 
-## Следующий этап (ЭТАП 2)
+## Следующий шаг (завершение ЭТАПА 2 → ЭТАП 3)
 
-1. Установить `litellm` и `tenacity` для подключения облачных моделей
-2. Настроить `.env` с API-ключами провайдеров
-3. Реализовать Provider Manager с ролями: `reflection_model`, `task_model`, `evaluator_model`
-4. Провести первый платный smoke-тест оптимизации
+1. Владелец выбирает первого облачного провайдера и сам добавляет ключ в `.env`
+2. Провести минимальный живой тест GEPA (max_metric_calls=10, лимиты стоимости/токенов/времени)
+3. Перевести выбранные профили моделей из STUB в DOCUMENTED (сверка с документацией)
+4. ЭТАП 3: Intent Analyzer, Task Classifier, Clarification Engine, Prompt Generator, Task Decomposer, Evaluation Engine, Prompt Storage

@@ -4,7 +4,7 @@
 
 **Владелец проекта:** Павел Новопольцев
 **Рабочая директория:** `D:\GEPA-Prompt-Studio-RU`
-**Текущий этап:** ЭТАП 1 — аудит, развёртывание и проверка ядра GEPA
+**Текущий этап:** ЭТАП 2 — подключение облачных моделей и мультимодальная архитектура
 
 ---
 
@@ -24,20 +24,31 @@ GEPA-Prompt-Studio-RU — универсальный сервис, которы�
 
 ---
 
-## Текущий статус (ЭТАП 1)
+## Текущий статус
+
+### ЭТАП 1 (завершён)
 
 | Компонент | Статус |
 |-----------|--------|
 | GEPA 0.1.4 (PyPI stable) | ✅ Установлен |
 | Python 3.12.12 (virtenv) | ✅ Настроен |
-| Импорт пакета `gepa` | ✅ Работает |
-| API `optimize_anything` | ✅ Доступен |
-| API `gepa.optimize` | ✅ Доступен |
-| Конфигурационные классы | ✅ Доступны |
-| Stop conditions (бюджет) | ✅ Доступны |
-| Сохранение результатов | ✅ Доступно |
-| Smoke-тесты (43 шт.) | ✅ Проходят |
-| Полный цикл оптимизации | ⏳ Требует cloud API (ЭТАП 2) |
+| Smoke-тесты ядра (43 шт.) | ✅ Проходят |
+
+### ЭТАП 2 (текущий)
+
+| Компонент | Статус |
+|-----------|--------|
+| Provider Manager (6 ролей, 10 провайдеров в каталоге) | ✅ Реализован |
+| OpenAI-compatible адаптер (base_url, model_id, env) | ✅ Реализован |
+| Учёт токенов/расходов + жесткие бюджеты | ✅ Реализован, покрыт тестами |
+| Retry/таймауты/обработка ошибок API | ✅ Реализован (tenacity) |
+| GEPA bridge (callable LM без litellm) | ✅ Реализован |
+| Сквозной mock-прогон GEPA через Provider Manager | ✅ Пройден (новый кандидат, рост score) |
+| Model Profile Registry (7 STUB-профилей) | ✅ Спроектирован |
+| Стратегии QUICK/PRO/DEEP | ✅ Спроектированы |
+| Тесты всего (99 шт.) | ✅ Проходят |
+| Живой тест с облачным провайдером | ⏳ Ожидает выбора провайдера владельцем и API-ключа |
+| Провайдеры (все) | ⏳ NOT CONFIGURED (ключи не заданы) |
 
 ---
 
@@ -69,6 +80,8 @@ uv pip install --python .venv/scripts/python.exe gepa==0.1.4 pytest
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
+Ожидаемый результат: **99 passed** (43 теста ЭТАПА 1 + 56 тестов ЭТАПА 2).
+
 ### Проверка установки
 
 ```bash
@@ -83,12 +96,28 @@ uv pip install --python .venv/scripts/python.exe gepa==0.1.4 pytest
 D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение Python 3.12
 ├── docs\                   # Документация проекта
-│   ├── PROJECT_ROADMAP.md  # Дорожная карта проекта
-│   ├── ARCHITECTURE.md     # Архитектура будущего сервиса
-│   └── STAGE_01_REPORT.md  # Отчёт по ЭТАПУ 1
-├── tests\                  # Тесты
-│   └── test_smoke.py       # Smoke-тесты ядра GEPA (43 теста)
-├── src\                    # Исходный код (зарезервировано для ЭТАПА 2+)
+│   ├── PROJECT_ROADMAP.md     # Дорожная карта проекта
+│   ├── ARCHITECTURE.md        # Архитектура будущего сервиса
+│   ├── STAGE_01_REPORT.md     # Отчёт по ЭТАПУ 1
+│   ├── STAGE_02_REPORT.md     # Отчёт по ЭТАПУ 2
+│   ├── MULTIMODAL_RESEARCH.md # Исследование мультимодальных технологий и лицензий
+│   ├── PROVIDER_MATRIX.md     # Матрица провайдеров и ролей моделей
+│   ├── MODEL_PROFILES.md      # Реестр мультимодальных профилей
+│   └── research\              # Сырые материалы исследований (3 файла)
+├── src\gepa_studio\        # Исходный код студии
+│   ├── types.py            # Роли, модальности, статусы, бюджеты
+│   ├── errors.py           # Иерархия ошибок провайдеров
+│   ├── pricing.py          # CostTracker, BudgetConfig
+│   ├── registry.py         # Каталог провайдеров, назначение ролей
+│   ├── gepa_bridge.py      # Адаптеры callable LM для GEPA
+│   ├── strategies.py       # QUICK / PRO / DEEP
+│   ├── providers\          # base, openai_compatible, mock
+│   └── profiles\           # Model Profile Registry + STUB-профили
+├── tests\                  # Тесты (99 шт.)
+│   ├── test_smoke.py              # ЭТАП 1: ядро GEPA (43)
+│   ├── test_provider_manager.py   # ЭТАП 2: провайдеры, роли, бюджеты, ошибки
+│   ├── test_profiles_and_strategies.py
+│   └── test_gepa_integration_mock.py  # Сквозной mock-прогон GEPA
 ├── gepa-official\          # Клон официального репозитория GEPA (для изучения)
 ├── .env.example            # Шаблон файла переменных окружения
 ├── .gitignore              # Игнорируемые файлы Git
@@ -104,14 +133,36 @@ D:\GEPA-Prompt-Studio-RU\
 | Пакет | Версия | Назначение |
 |-------|--------|------------|
 | gepa | 0.1.4 | Ядро фреймворка оптимизации (0 зависимостей) |
+| openai | 2.54.0 | Provider Manager: OpenAI-compatible адаптер (ветка 2.x выбрана осознанно: 3.x убрала certifi — риск TLS) |
+| tenacity | 9.2.1 | Управляемые повторные запросы (retry-only для 429/5xx/timeout) |
 | pytest | 9.2.0 | Тестирование |
-| colorama | 0.4.6 | Зависимость pytest (Windows) |
-| iniconfig | 2.3.1 | Зависимость pytest |
-| packaging | 26.4 | Зависимость pytest |
-| pluggy | 1.7.0 | Зависимость pytest |
-| pygments | 2.21.1 | Зависимость pytest |
+| +(транзитивные) | — | pydantic, httpx, certifi, anyio, distro, jiter, tqdm и др. |
 
-**Важно:** Ядро GEPA не имеет обязательных зависимостей. Для работы с облачными моделями (ЭТАП 2) потребуется установить `litellm` и `tenacity`.
+**litellm осознанно НЕ установлен:** GEPA 0.1.4 принимает callable-объекты LM (протоколы `LanguageModel` и `ChatCompletionCallable`), поэтому Provider Manager подключается к GEPA напрямую через `gepa_studio.gepa_bridge` — без тяжёлого дерева зависимостей litellm.
+
+## Provider Manager (краткий старт)
+
+```python
+import os
+from gepa_studio.registry import ProviderRegistry
+from gepa_studio.types import ModelRole, BudgetConfig
+from gepa_studio.gepa_bridge import as_reflection_lm, as_task_lm
+
+os.environ["GEPA_STUDIO_PROVIDER_DEEPSEEK_API_KEY"] = "..."  # или .env
+os.environ["GEPA_STUDIO_ROLE_REFLECTION_MODEL"] = "deepseek:deepseek-chat"
+
+reg = ProviderRegistry()
+provider = reg.create_for_role(ModelRole.REFLECTION, budget=BudgetConfig(max_cost_usd=1.00))
+print(provider.status)  # CONFIGURED (не TESTED — живых вызовов ещё не было)
+
+# Передача в GEPA:
+# reflection_lm = as_reflection_lm(provider)
+# task_lm       = as_task_lm(provider)
+```
+
+Статусы честные: NOT CONFIGURED → CONFIGURED → TESTED (только после реального живого вызова). GigaChat и YandexGPT требуют собственных адаптеров (проприетарные протоколы) и пока всегда NOT CONFIGURED.
+
+Подробности: [docs/PROVIDER_MATRIX.md](docs/PROVIDER_MATRIX.md), [docs/MODEL_PROFILES.md](docs/MODEL_PROFILES.md), [docs/MULTIMODAL_RESEARCH.md](docs/MULTIMODAL_RESEARCH.md).
 
 ---
 
@@ -159,9 +210,9 @@ result = gepa.optimize(
 
 Подробная дорожная карта находится в [docs/PROJECT_ROADMAP.md](docs/PROJECT_ROADMAP.md).
 
-**ЭТАП 1** (текущий): Аудит, развёртывание и проверка ядра GEPA — **ЗАВЕРШЁН**
-**ЭТАП 2**: Подключение облачных моделей (litellm, провайдеры)
-**ЭТАП 3**: Разработка компонентов Intent Analyzer, Task Classifier, Prompt Generator
+**ЭТАП 1** (завершён): Аудит, развёртывание и проверка ядра GEPA
+**ЭТАП 2** (текущий): Provider Manager, мультимодальная архитектура, исследования
+**ЭТАП 3**: Компоненты Intent Analyzer, Task Classifier, Prompt Generator, Evaluation Engine, Prompt Storage
 **ЭТАП 4**: REST API и MCP Server
 **ЭТАП 5**: Web UI и Telegram Bot
 

@@ -1,0 +1,257 @@
+"""Universal OpenAI-compatible provider adapter.
+
+Works with any provider exposing the OpenAI chat-completions API shape:
+OpenAI, DeepSeek, Mistral, Qwen (DashScope compatible mode), GLM, Kimi
+(Moonshot), MiniMax, OpenRouter, and any custom OpenAI-compatible gateway
+via `base_url`.
+
+Russian providers with a proprietary protocol (GigaChat, YandexGPT) need
+their own adapters — see registry.py notes; they are NOT implemented here.
+
+Retries: tenacity, exponential backoff, only on retryable errors
+(rate limit 429, 5xx, timeouts). Auth errors (401/403) are never retried.
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Sequence
+
+from ..errors import (
+    AuthenticationError,
+    ProviderError,
+    RateLimitError,
+    ServerError,
+    TimeoutError as ProviderTimeoutError,
+)
+from ..types import BudgetConfig, ModelRole, ProviderConfig
+from .base import BaseProvider, ChatMessage
+
+try:
+    from openai import APIError, APITimeoutError, OpenAI, AsyncOpenAI
+    from openai import AuthenticationError as OpenAIAuthError
+    from openai import RateLimitError as OpenAIRateLimitError
+    _OPENAI_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    _OPENAI_AVAILABLE = False
+
+
+class OpenAICompatibleProvider(BaseProvider):
+    """Provider speaking the OpenAI chat-completions protocol."""
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
+        role: Optional[ModelRole] = None,
+        tracker=None,
+    ):
+        super().__init__(
+            config,
+            api_key=api_key,
+            model=model,
+            budget=budget,
+            tracker=tracker,
+            role=role,
+        )
+        if not _OPENAI_AVAILABLE:
+            raise ProviderError(
+                "openai SDK is not installed. Install with: "
+                "uv pip install --python .venv/scripts/python.exe openai==2.54.0",
+                provider=config.name,
+            )
+        self._base_url = base_url or config.base_url
+        self._sync_client: Optional[OpenAI] = None
+        self._async_client: Optional[AsyncOpenAI] = None
+
+    # ------------------------------------------------------------------
+    # Clients (lazy — created only when a key exists)
+    # ------------------------------------------------------------------
+
+    def _get_sync_client(self) -> OpenAI:
+        self.require_configured()
+        if self._sync_client is None:
+            self._sync_client = OpenAI(
+                api_key=self.api_key,
+                base_url=self._base_url,
+                timeout=self.budget.timeout_seconds,
+                max_retries=0,  # retries handled by tenacity below
+            )
+        return self._sync_client
+
+    def _get_async_client(self) -> AsyncOpenAI:
+        self.require_configured()
+        if self._async_client is None:
+            self._async_client = AsyncOpenAI(
+                api_key=self.api_key,
+                base_url=self._base_url,
+                timeout=self.budget.timeout_seconds,
+                max_retries=0,
+            )
+        return self._async_client
+
+    # ------------------------------------------------------------------
+    # Error mapping
+    # ------------------------------------------------------------------
+
+    def _map_error(self, exc: Exception, model: str) -> ProviderError:
+        status = getattr(exc, "status_code", None)
+        if isinstance(exc, OpenAIAuthError) or status in (401, 403):
+            return AuthenticationError(
+                f"Authentication failed for '{self.config.name}': {exc}",
+                provider=self.config.name, model=model, status_code=status,
+            )
+        if isinstance(exc, OpenAIRateLimitError) or status == 429:
+            return RateLimitError(
+                f"Rate limit on '{self.config.name}': {exc}",
+                provider=self.config.name, model=model,
+            )
+        if isinstance(exc, APITimeoutError):
+            return ProviderTimeoutError(
+                f"Timeout calling '{self.config.name}': {exc}",
+                provider=self.config.name, model=model,
+            )
+        if isinstance(exc, APIError) or (status is not None and status >= 500):
+            return ServerError(
+                f"Server error on '{self.config.name}' (status={status}): {exc}",
+                provider=self.config.name, model=model, status_code=status,
+            )
+        return ProviderError(
+            f"Unexpected error on '{self.config.name}': {exc}",
+            provider=self.config.name, model=model, status_code=status,
+        )
+
+    # ------------------------------------------------------------------
+    # Completion
+    # ------------------------------------------------------------------
+
+    def _build_kwargs(self, model: str, max_tokens, temperature, kwargs) -> dict:
+        params = {"model": model}
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+        if temperature is not None:
+            params["temperature"] = temperature
+        params.update(kwargs)
+        return params
+
+    async def achat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        **kwargs,
+    ) -> str:
+        from tenacity import (
+            retry,
+            retry_if_exception,
+            stop_after_attempt,
+            wait_exponential,
+        )
+
+        model = model or self.model
+        self.tracker.check_before_call()
+        client = self._get_async_client()
+        params = self._build_kwargs(model, max_tokens, temperature, kwargs)
+        start = self._now()
+
+        @retry(
+            retry=retry_if_exception(lambda e: isinstance(e, ProviderError) and e.retryable),
+            wait=wait_exponential(multiplier=1, min=1, max=30),
+            stop=stop_after_attempt(self.budget.max_retries + 1),
+            reraise=True,
+        )
+        async def _call():
+            try:
+                response = await client.chat.completions.create(
+                    messages=list(messages), **params
+                )
+            except Exception as exc:
+                raise self._map_error(exc, model) from exc
+            return response
+
+        try:
+            response = await _call()
+        except ProviderError as pe:
+            self._record_usage(
+                model=model, prompt_tokens=0, completion_tokens=0,
+                latency=self._now() - start, success=False,
+                error_kind=type(pe).__name__,
+            )
+            raise
+
+        usage = getattr(response, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        self._record_usage(
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency=self._now() - start,
+            success=True,
+        )
+        self.mark_verified()  # placeholder; real modality verification is explicit
+        return response.choices[0].message.content or ""
+
+    def chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        **kwargs,
+    ) -> str:
+        from tenacity import (
+            retry,
+            retry_if_exception,
+            stop_after_attempt,
+            wait_exponential,
+        )
+
+        model = model or self.model
+        self.tracker.check_before_call()
+        client = self._get_sync_client()
+        params = self._build_kwargs(model, max_tokens, temperature, kwargs)
+        start = self._now()
+
+        @retry(
+            retry=retry_if_exception(lambda e: isinstance(e, ProviderError) and e.retryable),
+            wait=wait_exponential(multiplier=1, min=1, max=30),
+            stop=stop_after_attempt(self.budget.max_retries + 1),
+            reraise=True,
+        )
+        def _call():
+            try:
+                response = client.chat.completions.create(
+                    messages=list(messages), **params
+                )
+            except Exception as exc:
+                raise self._map_error(exc, model) from exc
+            return response
+
+        try:
+            response = _call()
+        except ProviderError as pe:
+            self._record_usage(
+                model=model, prompt_tokens=0, completion_tokens=0,
+                latency=self._now() - start, success=False,
+                error_kind=type(pe).__name__,
+            )
+            raise
+
+        usage = getattr(response, "usage", None)
+        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        self._record_usage(
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency=self._now() - start,
+            success=True,
+        )
+        return response.choices[0].message.content or ""

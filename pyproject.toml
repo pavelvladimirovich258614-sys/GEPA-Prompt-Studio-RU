@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gepa-prompt-studio-ru"
-version = "0.1.0"
+version = "0.2.0"
 description = "Русскоязычный ИИ-промпт-инженер на основе фреймворка GEPA"
 readme = "README.md"
 requires-python = ">=3.12, <3.13"
@@ -22,17 +22,22 @@ classifiers = [
 
 dependencies = [
     "gepa==0.1.4",
+    # Provider Manager (ЭТАП 2). Версии зафиксированы осознанно:
+    # - openai 2.54.0: последняя стабильная ветка 2.x; ветка 3.x убрала
+    #   certifi (риск TLS-проблем) — не используем до отдельного решения.
+    # - tenacity 9.2.1: GEPA требует >=8.0.0; Used for managed retries.
+    "openai==2.54.0",
+    "tenacity==9.2.1",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=9.0.0",
 ]
-# ЭТАП 2: раскомментировать при подключении облачных моделей
-# cloud = [
-#     "litellm>=1.83.0",
-#     "tenacity>=8.0.0",
-# ]
+# Будущие этапы (НЕ установлены на ЭТАПЕ 2):
+# litellm — не нужен: GEPA 0.1.4 принимает callable LM (протоколы
+# LanguageModel / ChatCompletionCallable), наш Provider Manager
+# подключается через gepa_studio.gepa_bridge без litellm.
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -41,4 +46,7 @@ python_functions = ["test_*"]
 addopts = "-v --tb=short"
 
 [tool.setuptools]
-packages = []
+packages = ["gepa_studio"]
+
+[tool.setuptools.package-dir]
+gepa_studio = "src/gepa_studio"

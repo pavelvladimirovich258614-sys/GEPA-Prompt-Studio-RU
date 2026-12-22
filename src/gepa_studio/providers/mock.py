@@ -1,0 +1,126 @@
+"""Mock provider for autonomous tests — never performs network calls.
+
+Simulates:
+- deterministic completions
+- token usage metering
+- rate limit / auth / server / timeout failures (via failure injection)
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Optional, Sequence
+
+from ..errors import (
+    AuthenticationError,
+    ProviderError,
+    RateLimitError,
+    ServerError,
+    TimeoutError as ProviderTimeoutError,
+)
+from ..types import BudgetConfig, ModelRole, ProviderConfig
+from .base import BaseProvider, ChatMessage
+
+# Failure kinds that can be injected for error-handling tests
+FAILURE_KINDS = ("rate_limit", "auth", "server", "timeout")
+
+
+class MockProvider(BaseProvider):
+    """Deterministic provider double. No network, no API key required."""
+
+    def __init__(
+        self,
+        config: Optional[ProviderConfig] = None,
+        *,
+        api_key: str = "mock-key",
+        model: str = "mock-model",
+        budget: Optional[BudgetConfig] = None,
+        role: Optional[ModelRole] = None,
+        tracker=None,
+        response_text: str = "mock response",
+        prompt_tokens: int = 10,
+        completion_tokens: int = 5,
+        fail_with: Optional[str] = None,
+        fail_times: int = 10**9,
+    ):
+        cfg = config or ProviderConfig(
+            name="mock",
+            default_model=model,
+            price_input_per_1m=1.0,
+            price_output_per_1m=2.0,
+        )
+        super().__init__(
+            cfg, api_key=api_key, model=model, budget=budget,
+            tracker=tracker, role=role,
+        )
+        self.response_text = response_text
+        self._prompt_tokens = prompt_tokens
+        self._completion_tokens = completion_tokens
+        self.fail_with = fail_with
+        self.fail_times = fail_times
+        self.calls: list[list[ChatMessage]] = []
+
+    def _maybe_fail(self) -> None:
+        if self.fail_with and self.fail_times > 0:
+            self.fail_times -= 1
+            kind = self.fail_with
+            if kind == "rate_limit":
+                raise RateLimitError("mock 429", provider="mock", model=self.model)
+            if kind == "auth":
+                raise AuthenticationError("mock 401", provider="mock", model=self.model)
+            if kind == "server":
+                raise ServerError("mock 500", provider="mock", model=self.model)
+            if kind == "timeout":
+                raise ProviderTimeoutError("mock timeout", provider="mock", model=self.model)
+            raise ProviderError(f"mock failure: {kind}", provider="mock", model=self.model)
+
+    def _respond(self, messages: Sequence[ChatMessage]) -> str:
+        self.calls.append(list(messages))
+        self._maybe_fail()
+        self._record_usage(
+            model=self.model,
+            prompt_tokens=self._prompt_tokens,
+            completion_tokens=self._completion_tokens,
+            latency=0.001,
+            success=True,
+        )
+        return self.response_text
+
+    async def achat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        **kwargs,
+    ) -> str:
+        self.tracker.check_before_call()
+        await asyncio.sleep(0)  # yield like a real async call
+        try:
+            return self._respond(messages)
+        except ProviderError as pe:
+            self._record_usage(
+                model=self.model, prompt_tokens=0, completion_tokens=0,
+                latency=0.001, success=False, error_kind=type(pe).__name__,
+            )
+            raise
+
+    def chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        **kwargs,
+    ) -> str:
+        self.tracker.check_before_call()
+        try:
+            return self._respond(messages)
+        except ProviderError as pe:
+            self._record_usage(
+                model=self.model, prompt_tokens=0, completion_tokens=0,
+                latency=0.001, success=False, error_kind=type(pe).__name__,
+            )
+            raise
