@@ -2563,7 +2563,7 @@
       return;
     }
     try {
-      const body = auto ? { task_id: taskId } : {};
+      const body = auto ? { task_id: taskId, autodecompose: true } : {};
       const chain = await api('api/chains', { method: 'POST', body });
       showToast('Цепочка создана.', 'success');
       openChainEditor(chain);
@@ -2666,9 +2666,27 @@
 
   async function saveChainDraft() {
     if (!chainDraft) return false;
+    // Send only the editable step contract fields: the stored chain also
+    // carries run-state (state / result_text / error / calls), which the
+    // PUT order rejects (extra="forbid") — see StepBody in chains_api.py.
+    const stepsPayload = (chainDraft.steps || []).map((step) => ({
+      step_id: step.step_id,
+      title: step.title || '',
+      goal: step.goal || '',
+      prompt_text: step.prompt_text || '',
+      prompt_version_id: step.prompt_version_id || null,
+      input_mode: step.input_mode || 'literal',
+      input_value: step.input_value === undefined ? null : step.input_value,
+      from_step: step.from_step || null,
+      expected_format: step.expected_format || '',
+      model_selector: step.model_selector ? {
+        connection_id: step.model_selector.connection_id,
+        model_id: step.model_selector.model_id,
+      } : null,
+    }));
     const payload = {
       title: $('#chain-title-input').value.trim() || 'Цепочка',
-      steps: chainDraft.steps || [],
+      steps: stepsPayload,
     };
     try {
       await api('api/chains/' + encodeURIComponent(chainDraft.chain_id), {

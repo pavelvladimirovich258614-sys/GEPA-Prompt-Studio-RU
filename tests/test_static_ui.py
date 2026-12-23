@@ -618,3 +618,19 @@ class TestNarrowScreenCss:
 
     def test_live_banner_style(self, css):
         assert ".banner-warn" in css
+
+
+class TestBrowserFoundRegressions:
+    """Баги, найденные живой браузерной проверкой (Playwright/Chromium)."""
+
+    def test_create_chain_by_task_sends_autodecompose(self, js):
+        # «Создать по задаче» без autodecompose=true backend отвечал 400.
+        assert "autodecompose: true" in js
+        assert "task_id: taskId, autodecompose: true" in js
+
+    def test_save_chain_draft_strips_run_state_fields(self, js):
+        # PUT /api/chains/{id} отвергает runtime-поля шага (extra=forbid):
+        # в payload идут только редактируемые поля контракта StepBody.
+        assert "stepsPayload" in js
+        assert "prompt_version_id: step.prompt_version_id || null" in js
+        assert "input_mode: step.input_mode || 'literal'" in js
