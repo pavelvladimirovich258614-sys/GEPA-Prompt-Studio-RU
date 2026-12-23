@@ -148,6 +148,7 @@ mock = MockProvider(response_text="...", fail_with="rate_limit")  # инъекц
 - `gepa_studio.prompt_gen` — большой блок: генератор исходных (seed) промптов (детерминированные русские шаблоны 5 артефактов, multi-artifact, честный generation_method; модельный вариант — через внедрённого провайдера)
 - `gepa_studio.experiments` — большой блок: ExperimentRunner (QUICK/PRO/DEEP; PRO/DEEP — настоящий gepa.optimize_anything; явные критерии; остановка stop_event/бюджет с фактическим учётом вызовов; UNSUPPORTED для медиа)
 - `gepa_studio.storage` — большой блок: SQLite-история (tasks/runs, WAL, атомарность), экспорт md/json/txt без секретов
+- `gepa_studio.app.models_api` — стабилизация: ручное управление моделями (POST/PATCH/роли/DELETE через существующий ModelRegistry, персистентность, demo read-only)
 - `gepa_studio.app` — большой блок: локальное FastAPI-приложение на 127.0.0.1 (`python -m gepa_studio.app [--demo]`), защита X-Studio-Request + Origin/Host, менеджер запусков (один активный, реальная остановка), деморежим на MockProvider, русский интерфейс в app/static (4 раздела, без localStorage/CDN)
 
 ---
@@ -254,7 +255,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **560 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2, 61 — ЭТАП 3.1, 19 — ЭТАП 3.1 rev. 1, 67 — prompt_gen/experiments, 83 — storage/app, 34 — интерфейс). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортиров отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
+Ожидаемый результат: **712 passed** (состав: 43 ЭТАП 1 + 296 ЭТАП 2 + 80 ЭТАП 3.1 + 184 большой блок + 144 стабилизация: host-безопасность, изоляция data_dir, CRUD подключений, ручное управление моделями, stop/judge экспериментов, статика). Сквозные проверки приложения: `scripts/e2e_check.py` — 51/51 (демо-сценарий, перезапуск истории, защита API, модели, CRUD). Набор выполняется с блокировкой внешней сети (conftest `_no_external_network`); живые проверки — только явно через scripts/live_test_gepa.py по решению владельца.
 
 Сквозные проверки приложения: `.venv/scripts/python.exe scripts/e2e_check.py` (42 проверки: демо-сценарий, перезапуск истории, защита API). Запуск интерфейса: `powershell -File scripts\start_studio.ps1 [-Demo] [-Port 8765]` → http://127.0.0.1:8765/
 
@@ -275,6 +276,10 @@ cd D:\GEPA-Prompt-Studio-RU
 11. Не обновлять зависимости «до новейших» без проверки совместимости (openai держим на 2.54.0 из-за certifi/TLS-риска ветки 3.x)
 
 ---
+
+## Стабилизация (2026-12-24, второй блок) — ЗАВЕРШЕНА
+
+Отчёт: docs/STAGE_STABILIZATION_REPORT.md. Host проверяется для ВСЕХ запросов (403 на чужой); data_dir изолированы (ConnectionStore directory=...); CRUD: auth_header_name, явный null снимает необязательные лимиты, extra=forbid, NaN/Infinity отклоняются; stop перед каждым вызовом провайдера; строгая валидация оценок (JudgeResult: NaN/Infinity/bool/строки/вне диапазона — ошибка оценщика, не 0/1); ручное управление моделями через ModelRegistry (API models_api.py + блок «Модели» в UI; availability остаётся unknown; demo read-only). 712 тестов, E2E 51/51, два независимых ревью закрыты.
 
 ## Большой автономный блок (поручение владельца 2026-12-24) — РЕАЛИЗОВАНО
 
