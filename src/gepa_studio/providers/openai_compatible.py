@@ -77,7 +77,7 @@ from ..types import (
     ModelRole,
     ProviderConfig,
 )
-from .base import BaseProvider, ChatMessage
+from .base import BaseProvider, ChatMessage, normalize_usage
 
 try:
     from openai import APIError, APITimeoutError, OpenAI, AsyncOpenAI
@@ -367,6 +367,66 @@ class OpenAICompatibleProvider(BaseProvider):
             provider=self.config.name, model=model,
         )
 
+    def _resolve_request_extras(self, model: str, max_tokens: Optional[int],
+                                kwargs: dict) -> tuple[str, Optional[int]]:
+        """Resolve the parameters the request will ACTUALLY carry (rev. 4.1).
+
+        The SDK merges `extra_body` OVER the typed parameters, so a request
+        could leave with a different model id / completion limit than the
+        ones the pre-send checks evaluated. Resolve the effective values
+        BEFORE preflight:
+
+        - a foreign Model ID in extra_body is REFUSED (the instance is bound
+          to one model; build a separate provider for another model);
+        - the effective completion limit is taken from whatever will hit the
+          wire — extra_body['max_tokens'] overrides the named max_tokens,
+          and max_completion_tokens (typed SDK param, another spelling of
+          the output limit) is honored too; the LARGEST present limit is
+          used so the budget/context checks stay conservative;
+        - harmless extra_body keys (seed, top_k, ...) pass through
+          untouched.
+        """
+        extra_body = kwargs.get("extra_body")
+        if extra_body is None:
+            # Still honor max_completion_tokens passed as a typed param.
+            mct = kwargs.get("max_completion_tokens")
+            if mct is not None:
+                self._validate_completion_limit(mct, model, "max_completion_tokens")
+                max_tokens = max(max_tokens or 0, mct)
+            return model, max_tokens
+        if not isinstance(extra_body, dict):
+            raise ProviderError(
+                f"extra_body must be a dict, got {type(extra_body).__name__}",
+                provider=self.config.name, model=model,
+            )
+        eb_model = extra_body.get("model")
+        if eb_model is not None and eb_model != model:
+            raise ProviderError(
+                f"extra_body must not override the Model ID: the request would "
+                f"target '{eb_model}' while this provider instance is bound to "
+                f"'{model}'. Model binding, price and budget resolution happen "
+                f"per concrete model — build a separate provider instance for "
+                f"another model.",
+                provider=self.config.name, model=eb_model,
+            )
+        eb_max_tokens = extra_body.get("max_tokens")
+        if eb_max_tokens is not None:
+            self._validate_completion_limit(eb_max_tokens, model, "extra_body['max_tokens']")
+            max_tokens = eb_max_tokens  # the wire value wins over the named one
+        for key in ("max_completion_tokens",):
+            value = kwargs.get(key) or extra_body.get(key)
+            if value is not None:
+                self._validate_completion_limit(value, model, key)
+                max_tokens = max(max_tokens or 0, value)
+        return model, max_tokens
+
+    def _validate_completion_limit(self, value, model: str, name: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ProviderError(
+                f"{name} must be a positive integer, got {value!r}",
+                provider=self.config.name, model=model,
+            )
+
     def _preflight(self, messages: Sequence[ChatMessage], max_tokens: Optional[int],
                    *, model: Optional[str] = None):
         """Estimate cost/context and reserve budget BEFORE sending.
@@ -402,13 +462,35 @@ class OpenAICompatibleProvider(BaseProvider):
 
     def _record_success(self, response, *, model: str, start: float,
                         reservation, logical_call_id: str) -> str:
-        usage = getattr(response, "usage", None)
-        usage_confirmed = usage is not None and (
-            getattr(usage, "prompt_tokens", None) is not None
-            or getattr(usage, "completion_tokens", None) is not None
-        )
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+        """Record a successful call. Revision 4.1:
+
+        - Content is extracted FIRST: any failure while reading the response
+          (missing/empty choices, ...) leaves a sent AUDIT record with
+          UNKNOWN cost, finalizes the reservation exactly once and raises a
+          sanitized ProviderError — the executed request is never lost and
+          never double-recorded (the success record is written only after
+          content extraction succeeded).
+        - Usage is normalized (normalize_usage): partial/missing/invalid
+          counters are UNCONFIRMED -> UNKNOWN cost, never None in numeric
+          aggregates, never a confirmed zero; explicit 0/0 stays CONFIRMED.
+        """
+        try:
+            content = response.choices[0].message.content or ""
+        except Exception as exc:
+            self._record_usage(
+                model=model, prompt_tokens=0, completion_tokens=0,
+                latency=self._now() - start, success=False,
+                error_kind=type(exc).__name__, attempts=1,
+                reservation=reservation, sent=True, usage_confirmed=False,
+                logical_call_id=logical_call_id,
+            )
+            raise ProviderError(
+                f"Malformed response from '{self.config.name}': "
+                f"{sanitize_exception(exc, self._secrets())}",
+                provider=self.config.name, model=model,
+            ) from None
+        prompt_tokens, completion_tokens, usage_confirmed = normalize_usage(
+            getattr(response, "usage", None))
         self._record_usage(
             model=model,
             prompt_tokens=prompt_tokens,
@@ -417,10 +499,10 @@ class OpenAICompatibleProvider(BaseProvider):
             success=True,
             attempts=1,  # one record per HTTP attempt (revision 4)
             reservation=reservation,
-            usage_confirmed=usage_confirmed,  # missing usage -> UNKNOWN, not $0
+            usage_confirmed=usage_confirmed,  # partial/missing usage -> UNKNOWN, not $0
             logical_call_id=logical_call_id,
         )
-        return response.choices[0].message.content or ""
+        return content
 
     def _record_failure(self, exc: Exception, *, model: str, start: float,
                         reservation, sent: bool,
@@ -462,6 +544,9 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
         model = self._resolve_model(model)  # refuse foreign model ids (rev. 4)
+        # Resolve what the request will ACTUALLY carry (extra_body may
+        # override model/max_tokens at the SDK level) BEFORE any checks.
+        model, max_tokens = self._resolve_request_extras(model, max_tokens, kwargs)
         self.require_configured()  # fail fast on config errors, before any reservation
         reservation = self._preflight(messages, max_tokens, model=model)  # call slot reserved
         start = self._now()
@@ -540,6 +625,9 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
         model = self._resolve_model(model)  # refuse foreign model ids (rev. 4)
+        # Resolve what the request will ACTUALLY carry (extra_body may
+        # override model/max_tokens at the SDK level) BEFORE any checks.
+        model, max_tokens = self._resolve_request_extras(model, max_tokens, kwargs)
         self.require_configured()
         reservation = self._preflight(messages, max_tokens, model=model)
         start = self._now()

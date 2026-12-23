@@ -29,6 +29,30 @@ from ..types import (
 ChatMessage = dict  # {"role": str, "content": str | list}
 
 
+def normalize_usage(usage) -> tuple[int, int, bool]:
+    """Normalize provider usage into (prompt_tokens, completion_tokens, confirmed).
+
+    Revision 4.1: usage is CONFIRMED only when BOTH counters are present and
+    valid non-negative integers — an explicit 0/0 IS a confirmed zero. A
+    missing, None, negative, boolean or non-integer counter makes the usage
+    UNCONFIRMED: the record gets 0/0 placeholders with cost UNKNOWN (never a
+    confirmed zero, never None in numeric aggregates). Partial usage (one
+    counter present, the other not) is unconfirmed as a whole: a partly
+    known token count must not imply a confirmed zero for the other part.
+    """
+    if usage is None:
+        return 0, 0, False
+
+    def _valid(v) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if _valid(prompt) and _valid(completion):
+        return prompt, completion, True
+    return 0, 0, False
+
+
 class BaseProvider(ABC):
     """Base class for all cloud model providers."""
 
