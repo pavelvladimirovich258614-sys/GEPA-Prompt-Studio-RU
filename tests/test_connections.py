@@ -25,7 +25,12 @@ from gepa_studio.types import AuthType, CapabilitySet, Modality, ProviderStatus
 
 
 def make_store(tmp_path: Path) -> ConnectionStore:
-    return ConnectionStore(root=tmp_path)
+    """Explicit plaintext backend for layout tests; DPAPI is tested separately."""
+    from gepa_studio.secrets import FileSecretStore
+    return ConnectionStore(
+        root=tmp_path,
+        secret_store=FileSecretStore(tmp_path / ".gepa_studio" / "secrets.json"),
+    )
 
 
 def make_cfg(name: str = "My API", **kw) -> ConnectionConfig:
@@ -109,8 +114,13 @@ class TestConnectionCRUD:
     def test_persistence_roundtrip(self, tmp_path):
         store = make_store(tmp_path)
         cfg = store.create(make_cfg(), api_key="sk-persist")
-        # New store instance over the same directory sees the same data
-        store2 = ConnectionStore(root=tmp_path)
+        # New store instance over the same directory sees the same data.
+        # Same explicit backend — mixing backends is refused by design.
+        from gepa_studio.secrets import FileSecretStore
+        store2 = ConnectionStore(
+            root=tmp_path,
+            secret_store=FileSecretStore(tmp_path / ".gepa_studio" / "secrets.json"),
+        )
         assert store2.get(cfg.id).name == "My API"
         assert store2.get_api_key(cfg.id) == "sk-persist"
 
@@ -206,6 +216,7 @@ class TestCustomAPIProvider:
             default_model="my-model-v2",
             auth_type=AuthType.X_API_KEY,
             extra_headers={"x-custom": "yes", "anthropic-version": "2023-06-01"},
+            safe_header_names=["x-custom", "anthropic-version"],
             temperature=0.3,
             max_tokens=1024,
             context_window=128000,
@@ -216,10 +227,13 @@ class TestCustomAPIProvider:
             max_calls=100,
             price_input_per_1m=0.5,
             price_output_per_1m=1.5,
-        ), api_key="sk-custom")
+        ), api_key="sk-custom",
+            secret_header_values={"x-tenant-token": "tenant-secret-123"})
         loaded = store.get(cfg.id)
         assert loaded.auth_type is AuthType.X_API_KEY
         assert loaded.extra_headers["x-custom"] == "yes"
+        assert "x-tenant-token" in loaded.secret_headers  # reference only
+        assert store.get_secret_headers(cfg.id)["x-tenant-token"] == "tenant-secret-123"
         assert loaded.temperature == 0.3
         assert loaded.max_tokens == 1024
         assert loaded.context_window == 128000
@@ -259,24 +273,56 @@ class TestCustomAPIProvider:
             build_provider(store.get(cfg.id), store)
 
     def test_build_provider_auth_styles(self, tmp_path):
+        """Verify ACTUAL HTTP headers via a substituted MockTransport.
+
+        Revision 3: header correctness is checked on the wire, not via a
+        helper method. No network is involved.
+        """
+        import httpx
+
         store = make_store(tmp_path)
-        for style, expected_header in [
-            (AuthType.BEARER, None),
-            (AuthType.X_API_KEY, "x-api-key"),
-            (AuthType.CUSTOM_HEADER, "x-my-auth"),
-            (AuthType.NONE, None),
-        ]:
+
+        def make_capturing_transport(captured: list) -> httpx.MockTransport:
+            def handler(request: httpx.Request) -> httpx.Response:
+                captured.append(request)
+                return httpx.Response(200, json={
+                    "id": "chatcmpl-mock", "object": "chat.completion",
+                    "created": 0, "model": "m",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                })
+            return httpx.MockTransport(handler)
+
+        cases = [
+            (AuthType.BEARER, "sk-auth", {"authorization": "Bearer sk-auth"}, {"x-api-key"}),
+            (AuthType.X_API_KEY, "sk-auth", {"x-api-key": "sk-auth"}, {"authorization"}),
+            (AuthType.CUSTOM_HEADER, "sk-auth", {"x-my-auth": "sk-auth"}, {"authorization"}),
+            (AuthType.NONE, None, {}, {"authorization", "x-api-key"}),
+        ]
+        for style, key, expected_present, expected_absent in cases:
+            captured: list = []
             cfg = store.create(make_cfg(
                 name=f"auth-{style.value}",
                 auth_type=style,
                 auth_header_name="x-my-auth" if style is AuthType.CUSTOM_HEADER else None,
-            ), api_key="sk-auth")
-            provider = build_provider(store.get(cfg.id), store)
-            sdk_key, headers = provider._build_headers()
-            if expected_header:
-                assert headers.get(expected_header) == "sk-auth"
-            if style is AuthType.BEARER:
-                assert sdk_key == "sk-auth"
+                price_input_per_1m=1.0, price_output_per_1m=2.0,
+            ), api_key=key)
+            provider = build_provider(
+                store.get(cfg.id), store,
+                transport=make_capturing_transport(captured),
+            )
+            if style is AuthType.NONE:
+                assert provider.status is ProviderStatus.CONFIGURED  # no key needed
+            result = provider.chat([{"role": "user", "content": "hi"}])
+            assert result == "ok"
+            assert len(captured) == 1
+            headers = {k.lower(): v for k, v in captured[0].headers.items()}
+            for name, value in expected_present.items():
+                assert headers.get(name) == value, f"{style}: expected {name}={value}, got {headers}"
+            for name in expected_absent:
+                assert name not in headers, f"{style}: unexpected header {name} in {headers}"
+            # The SDK placeholder key must never leak onto the wire
+            assert "sdk-placeholder" not in str(headers)
 
     def test_capability_set_from_connection(self, tmp_path):
         store = make_store(tmp_path)

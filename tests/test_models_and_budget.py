@@ -120,48 +120,88 @@ class TestModelRegistry:
 # ============================================================================
 
 class TestFailoverLock:
-    def make_registry_with_fallback(self) -> ModelRegistry:
-        reg = ModelRegistry()
+    """Revision 3 failover semantics (API changed vs rev.2 — disclosed).
+
+    request_failover() now selects the concrete target FIRST, then checks
+    that model's price via the injected lookup; approval must name the exact
+    target model (approved_model_id).
+    """
+
+    def make_registry(self, price_lookup=None) -> ModelRegistry:
+        reg = ModelRegistry(price_lookup=price_lookup)
         reg.add_model("conn-1", "primary")
         fb = reg.add_model("conn-1", "fallback")
         fb.is_fallback = True
         reg.set_primary("conn-1", "primary")
         return reg
 
-    def test_automatic_paid_failover_forbidden_by_default(self):
-        reg = self.make_registry_with_fallback()
+    def test_unknown_price_failover_forbidden_by_default(self):
+        """Unknown price is NOT free: default lookup returns None -> denied."""
+        reg = self.make_registry()  # default lookup: everything unknown
         with pytest.raises(FailoverNotAllowedError):
-            reg.request_failover("conn-1", "primary", fallback_is_paid=True)
+            reg.request_failover("conn-1", "primary")
 
-    def test_paid_failover_with_explicit_user_approval(self):
-        reg = self.make_registry_with_fallback()
-        entry = reg.request_failover(
-            "conn-1", "primary", fallback_is_paid=True, approved_by_user=True
-        )
+    def test_paid_failover_forbidden_without_approval(self):
+        reg = self.make_registry(price_lookup=lambda cid, mid: (0.15, 0.60))
+        with pytest.raises(FailoverNotAllowedError):
+            reg.request_failover("conn-1", "primary")
+
+    def test_paid_failover_with_approval_for_that_model(self):
+        reg = self.make_registry(price_lookup=lambda cid, mid: (0.15, 0.60))
+        entry = reg.request_failover("conn-1", "primary", approved_model_id="fallback")
         assert entry.model_id == "fallback"
 
+    def test_approval_for_other_model_does_not_apply(self):
+        """Approval must name the exact target model."""
+        reg = self.make_registry(price_lookup=lambda cid, mid: (0.15, 0.60))
+        with pytest.raises(FailoverNotAllowedError):
+            reg.request_failover("conn-1", "primary", approved_model_id="some-other-model")
+
     def test_free_failover_allowed_without_approval(self):
-        reg = self.make_registry_with_fallback()
-        entry = reg.request_failover("conn-1", "primary", fallback_is_paid=False)
+        reg = self.make_registry(price_lookup=lambda cid, mid: (0.0, 0.0))
+        entry = reg.request_failover("conn-1", "primary")
+        assert entry.model_id == "fallback"
+
+    def test_unknown_price_allowed_with_explicit_approval(self):
+        reg = self.make_registry()  # unknown price
+        entry = reg.request_failover("conn-1", "primary", approved_model_id="fallback")
         assert entry.model_id == "fallback"
 
     def test_no_fallback_configured_raises(self):
         reg = ModelRegistry()
         reg.add_model("conn-1", "only")
         with pytest.raises(RuntimeError):
-            reg.request_failover("conn-1", "only", fallback_is_paid=False)
+            reg.request_failover("conn-1", "only")
 
     def test_disabled_fallback_not_used(self):
-        reg = self.make_registry_with_fallback()
+        reg = self.make_registry(price_lookup=lambda cid, mid: (0.0, 0.0))
         reg.set_enabled("conn-1", "fallback", False)
         with pytest.raises(RuntimeError):
-            reg.request_failover("conn-1", "primary", fallback_is_paid=False)
+            reg.request_failover("conn-1", "primary")
+
+    def test_source_model_cannot_be_own_fallback(self):
+        reg = ModelRegistry(price_lookup=lambda cid, mid: (0.0, 0.0))
+        entry = reg.add_model("conn-1", "self-fb")
+        entry.is_fallback = True
+        with pytest.raises(RuntimeError):
+            reg.request_failover("conn-1", "self-fb")
+
+    def test_external_free_claim_not_trusted(self):
+        """rev.2 accepted fallback_is_paid=False from the caller; rev.3 looks
+        up the real price of the selected model instead."""
+        reg = self.make_registry(price_lookup=lambda cid, mid: (0.15, 0.60))
+        # Even if a caller wished the target were free, the lookup says paid.
+        with pytest.raises(FailoverNotAllowedError):
+            reg.request_failover("conn-1", "primary")
 
     def test_policy_object_default_denies(self):
         policy = FailoverPolicy()
         with pytest.raises(FailoverNotAllowedError):
-            policy.check(fallback_is_paid=True, approved_by_user=False)
-        policy.check(fallback_is_paid=True, approved_by_user=True)  # no raise
+            policy.check(target_price_known=False, target_is_paid=False, approved_for_model=False)
+        with pytest.raises(FailoverNotAllowedError):
+            policy.check(target_price_known=True, target_is_paid=True, approved_for_model=False)
+        policy.check(target_price_known=True, target_is_paid=True, approved_for_model=True)
+        policy.check(target_price_known=True, target_is_paid=False, approved_for_model=False)
 
 
 # ============================================================================
@@ -182,11 +222,11 @@ class TestEnhancedBudget:
         estimate = tracker.preflight(100, 100, 1.0, 2.0)
         assert estimate == pytest.approx(0.0003)
         assert tracker.reserved_cost_usd == pytest.approx(0.0003)
-        from gepa_studio.types import UsageRecord
+        from gepa_studio.types import CostState, UsageRecord
         tracker.record(UsageRecord(
             provider="p", model="m", role=None, prompt_tokens=100,
             completion_tokens=100, cost_usd=0.0003, latency_seconds=0.1,
-            success=True,
+            success=True, cost_state=CostState.CONFIRMED,
         ), reservation=estimate)
         assert tracker.reserved_cost_usd == 0.0
         assert tracker.total_cost_usd == pytest.approx(0.0003)

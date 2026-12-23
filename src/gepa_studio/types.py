@@ -61,6 +61,56 @@ class AuthType(str, Enum):
     NONE = "none"                # no auth (local/open gateways)
 
 
+class CostState(str, Enum):
+    """How the cost of a recorded call is known.
+
+    CONFIRMED  — provider returned usage AND a price exists for this exact
+                 model; cost computed from real tokens. Still not a billing
+                 guarantee (provider invoice is the final authority).
+    ESTIMATED  — cost is a pre-flight estimate, not a measured value.
+    UNKNOWN    — usage missing, price missing, or request outcome unknown.
+                 Never treated as free.
+    """
+
+    CONFIRMED = "confirmed"
+    ESTIMATED = "estimated"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    """Declared price for ONE specific model, with provenance.
+
+    source/date describe where the declaration came from. A declared price is
+    NOT verified billing: a live generation confirms token counts (usage),
+    never the price itself.
+    """
+
+    input_per_1m: float
+    output_per_1m: float
+    source: str          # e.g. "https://docs.mistral.ai/inference/pricing"
+    declared_at: str     # ISO date of the declaration check
+    notes: str = ""
+
+
+def validate_nonnegative_finite(value, name: str, *, allow_none: bool = True) -> None:
+    """Reject negative, NaN and infinite limit/price values.
+
+    These must never bypass budget checks.
+    """
+    if value is None:
+        if allow_none:
+            return
+        raise ValueError(f"{name} must not be None")
+    import math
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {type(value).__name__}")
+    if math.isnan(value) or math.isinf(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+
+
 @dataclass(frozen=True)
 class CapabilitySet:
     """Declared capabilities of one provider/model combination.
@@ -108,6 +158,10 @@ class ProviderConfig:
     auth_style: str = "bearer"
     default_headers: dict = field(default_factory=dict)
     auth_header_name: Optional[str] = None
+    context_window: Optional[int] = None
+    # Price provenance (declared, NOT verified billing)
+    price_source: Optional[str] = None
+    price_declared_at: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +187,10 @@ class UsageRecord:
     success: bool
     error_kind: Optional[str] = None
     attempts: int = 1  # HTTP attempts incl. retries; retries may be billed by provider
+    cost_state: CostState = CostState.UNKNOWN  # default: never assume confirmed
+    sent: bool = True  # False = request never left the process (pre-send failure)
+    billable: bool = True  # False = declared non-billable auxiliary (e.g. GET /models);
+                           # declared, not verified — provider invoice prevails
 
 
 @dataclass
@@ -157,6 +215,24 @@ class BudgetConfig:
     unknown_cost_policy: str = "block"  # "block" | "allow"
     # Maximum estimated cost of a single call; None = no per-call cap.
     max_estimated_cost_per_call_usd: Optional[float] = None
+    # Optional cap on HTTP attempts (retries included), counted separately
+    # from logical calls.
+    max_attempts: Optional[int] = None
+
+    def __post_init__(self):
+        for name in ("max_cost_usd", "max_estimated_cost_per_call_usd"):
+            validate_nonnegative_finite(getattr(self, name), name)
+        for name in ("max_calls", "max_prompt_tokens", "max_completion_tokens", "max_attempts"):
+            v = getattr(self, name)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+                raise ValueError(f"{name} must be a non-negative integer or None, got {v!r}")
+        validate_nonnegative_finite(self.timeout_seconds, "timeout_seconds", allow_none=False)
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
+        if not isinstance(self.max_retries, int) or self.max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
+        if self.unknown_cost_policy not in ("block", "allow"):
+            raise ValueError(f"unknown_cost_policy must be 'block' or 'allow', got {self.unknown_cost_policy!r}")
 
 
 class BudgetExceededError(RuntimeError):

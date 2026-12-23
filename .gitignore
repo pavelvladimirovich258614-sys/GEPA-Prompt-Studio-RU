@@ -49,3 +49,4 @@ test_output/
 
 # UV cache (external)
 # UV_CACHE_DIR is set to D:\AI\_cache\uv
+.test_tmp/

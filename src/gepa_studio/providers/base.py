@@ -15,8 +15,10 @@ from typing import Optional, Sequence
 from ..errors import ModalityNotSupportedError
 from ..pricing import CostTracker, compute_cost_usd
 from ..types import (
+    AuthType,
     BudgetConfig,
     CapabilitySet,
+    CostState,
     Modality,
     ModelRole,
     ProviderConfig,
@@ -54,6 +56,10 @@ class BaseProvider(ABC):
 
     @property
     def status(self) -> ProviderStatus:
+        if self.config.auth_style == AuthType.NONE.value:
+            # No credential required by design; still not TESTED until a
+            # real call succeeds.
+            return ProviderStatus.TESTED if self._verified else ProviderStatus.CONFIGURED
         if not self.api_key:
             return ProviderStatus.NOT_CONFIGURED
         if self._verified:
@@ -83,6 +89,8 @@ class BaseProvider(ABC):
         self._verified.update(modalities)
 
     def require_configured(self) -> None:
+        if self.config.auth_style == AuthType.NONE.value:
+            return  # no authorization required by design
         if self.status is ProviderStatus.NOT_CONFIGURED:
             from ..errors import AuthenticationError
             raise AuthenticationError(
@@ -135,13 +143,42 @@ class BaseProvider(ABC):
         error_kind: Optional[str] = None,
         attempts: int = 1,
         reservation: Optional[float] = None,
+        usage_confirmed: bool = True,
+        sent: bool = True,
+        cost_state: Optional[CostState] = None,
+        billable: bool = True,
     ) -> UsageRecord:
-        cost = compute_cost_usd(
-            prompt_tokens,
-            completion_tokens,
-            self.config.price_input_per_1m,
-            self.config.price_output_per_1m,
-        )
+        """Record one executed call.
+
+        Revision 3: a successful response WITHOUT provider usage is never
+        recorded as 0 tokens / $0. When usage is not confirmed, cost_state
+        is UNKNOWN and cost_usd is None (unknown, not free) — even when
+        prices are known, because the token counts themselves are unknown.
+        """
+        if cost_state is None:
+            if not sent:
+                cost_state = CostState.UNKNOWN
+            elif not usage_confirmed:
+                cost_state = CostState.UNKNOWN
+            else:
+                cost = compute_cost_usd(
+                    prompt_tokens,
+                    completion_tokens,
+                    self.config.price_input_per_1m,
+                    self.config.price_output_per_1m,
+                )
+                cost_state = CostState.CONFIRMED if cost is not None else CostState.UNKNOWN
+        if cost_state is CostState.UNKNOWN:
+            cost = None
+        else:
+            cost = compute_cost_usd(
+                prompt_tokens,
+                completion_tokens,
+                self.config.price_input_per_1m,
+                self.config.price_output_per_1m,
+            )
+            if cost is None:
+                cost_state = CostState.UNKNOWN
         record = UsageRecord(
             provider=self.config.name,
             model=model,
@@ -153,6 +190,34 @@ class BaseProvider(ABC):
             success=success,
             error_kind=error_kind,
             attempts=attempts,
+            cost_state=cost_state,
+            sent=sent,
+            billable=billable,
+        )
+        self.tracker.record(record, reservation=reservation)
+        return record
+
+    def _record_not_sent(self, *, model: str, latency: float, error_kind: str,
+                         reservation: Optional[float] = None) -> UsageRecord:
+        """Audit entry for a request that never left the process.
+
+        Kept separate from executed calls: sent=False, cost UNKNOWN, and it
+        does not count as a billed call. The reservation is released.
+        """
+        record = UsageRecord(
+            provider=self.config.name,
+            model=model,
+            role=self.role,
+            prompt_tokens=0,
+            completion_tokens=0,
+            cost_usd=None,
+            latency_seconds=latency,
+            success=False,
+            error_kind=error_kind,
+            attempts=0,
+            cost_state=CostState.UNKNOWN,
+            sent=False,
+            billable=False,  # nothing was sent; never billable
         )
         self.tracker.record(record, reservation=reservation)
         return record

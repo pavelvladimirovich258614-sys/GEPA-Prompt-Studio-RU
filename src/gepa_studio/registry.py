@@ -23,6 +23,7 @@ from .errors import UnknownModelError
 from .types import (
     CapabilitySet,
     Modality,
+    ModelPrice,
     ModelRole,
     ProviderConfig,
     ProviderStatus,
@@ -52,6 +53,49 @@ class ProviderSpec:
     auth_style: str = "bearer"  # "bearer" | "x_api_key" | "custom_header" | "none"
     default_headers: dict = field(default_factory=dict)  # e.g. anthropic-version
     auth_header_name: Optional[str] = None  # for custom_header style
+
+
+# ---------------------------------------------------------------------------
+# Per-MODEL declared prices (revision 3).
+#
+# A price belongs to ONE specific model id — never inherited by another model.
+# create(provider, model="X") resolves the price for X only; if X has no
+# entry, the price is UNKNOWN and paid calls are blocked by default until the
+# user explicitly provides one. Provenance (source + declaration date) is
+# stored and surfaced; a declared price is NOT verified billing — a live
+# generation confirms token counts (usage), never the price.
+# ---------------------------------------------------------------------------
+MODEL_PRICES: dict[str, dict[str, ModelPrice]] = {
+    "openai": {
+        "gpt-4o-mini": ModelPrice(
+            0.15, 0.60,
+            source="https://openai.com/api/pricing",
+            declared_at="2026-12-23",
+            notes="Declared from public pricing page; unverified by invoice.",
+        ),
+    },
+    "deepseek": {
+        "deepseek-chat": ModelPrice(
+            0.27, 1.10,
+            source="https://api-docs.deepseek.com/quick_start/pricing",
+            declared_at="2026-12-23",
+            notes="Declared; unverified by invoice.",
+        ),
+    },
+    "mistral": {
+        "mistral-small-latest": ModelPrice(
+            0.15, 0.60,
+            source="https://docs.mistral.ai/inference/pricing",
+            declared_at="2026-12-23",
+            notes="Declared from official docs; unverified by invoice.",
+        ),
+    },
+}
+
+
+def price_for_model(provider: str, model: str) -> Optional[ModelPrice]:
+    """Resolve the declared price for ONE specific model; None = unknown."""
+    return MODEL_PRICES.get(provider, {}).get(model)
 
 
 KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
@@ -284,14 +328,30 @@ class ProviderRegistry:
             or self._get(f"GEPA_STUDIO_PROVIDER_{name.upper()}_MODEL")
             or spec.default_model
         )
+        # Revision 3: price is resolved for the SPECIFIC model id only.
+        # Changing Model ID never inherits another model's price; without a
+        # matching entry the price is UNKNOWN (paid calls blocked by default).
+        price = price_for_model(spec.name, model_id) if model_id else None
+        if price is None and model_id == spec.default_model:
+            # Fall back to the spec-level declared price only when it belongs
+            # to the default model itself (kept for catalog compatibility).
+            if spec.price_input_per_1m is not None and spec.price_output_per_1m is not None:
+                price = ModelPrice(
+                    spec.price_input_per_1m, spec.price_output_per_1m,
+                    source=spec.docs_url or "catalog",
+                    declared_at="2026-12-23",
+                    notes="Spec-level declared price for the default model.",
+                )
         config = ProviderConfig(
             name=spec.name,
             base_url=base_url,
             default_model=model_id,
             api_key_env=spec.api_key_env,
             capabilities=spec.capabilities,
-            price_input_per_1m=spec.price_input_per_1m,
-            price_output_per_1m=spec.price_output_per_1m,
+            price_input_per_1m=price.input_per_1m if price else None,
+            price_output_per_1m=price.output_per_1m if price else None,
+            price_source=price.source if price else None,
+            price_declared_at=price.declared_at if price else None,
             docs_url=spec.docs_url,
             notes=spec.notes,
             auth_style=spec.auth_style,

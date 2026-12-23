@@ -408,12 +408,21 @@ class TestListModels:
         assert ids == ["mistral-small-latest", "mistral-medium-latest"]
 
     def test_list_models_records_zero_cost_call(self):
+        """Revision 3 semantics: auxiliary calls are NOT recorded as free.
+
+        Changed vs rev.2 (which expected cost_usd == 0.0): GET /models returns
+        no usage, so the record keeps cost UNKNOWN (None) and is marked
+        declared non-billable — zero cost is never invented.
+        """
+        from gepa_studio.types import CostState
         provider = MockProvider(models=["a", "b"])
         provider.list_models()
         record = provider.tracker.records[0]
         assert record.prompt_tokens == 0
         assert record.completion_tokens == 0
-        assert record.cost_usd == 0.0
+        assert record.cost_usd is None  # unknown, not free
+        assert record.cost_state is CostState.UNKNOWN
+        assert record.billable is False  # declared non-billable auxiliary
         assert record.success is True
 
     def test_list_models_not_configured_raises(self):

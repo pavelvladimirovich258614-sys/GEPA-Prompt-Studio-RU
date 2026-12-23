@@ -52,7 +52,9 @@
 - Учёт ВСЕХ вызовов: генерация, рефлексия, оценка, retry-попытки (`attempts`), auxiliary (list_models).
 - Не заявлять «гарантированный жёсткий лимит»: при параллельных/уже отправленных запросах он невозможен; резервирования только сужают окно превышения.
 - Автоматическое переключение на платные резервные модели ЗАПРЕЩЕНО без явного одобрения пользователя (`FailoverPolicy`, default deny).
-- Ключи — только через `SecretStore` (`.gepa_studio/secrets.json`, gitignored). Никакого localStorage, никогда не логировать и не коммитить ключи. `FileSecretStore` — PARTIAL (без шифрования at rest); DPAPI/keyring — следующий шаг через тот же протокол.
+- Ключи — только через `SecretStore` (`.gepa_studio/secrets.json`, gitignored). На Windows default — **DpapiSecretStore** (шифрование ОС, без silent fallback); `FileSecretStore` (plaintext) — только явный opt-in для dev/test. Никакого localStorage, никогда не логировать и не коммитить ключи. Секретные HTTP-заголовки — тоже через SecretStore (в конфиге только ссылки); неизвестные заголовки не считаются безопасными без явной отметки `safe_header_names`.
+- Цены привязаны к КОНКРЕТНОЙ модели (`MODEL_PRICES` + provenance source/date); смена Model ID не наследует цену; неизвестная цена блокирует платный вызов по умолчанию. Declared-цена ≠ verified billing.
+- Бюджеты применяются одновременно: run + connection + model (`CostTracker.extra_budgets`); внешний tracker не отменяет ни один. Missing usage никогда не записывается как $0 (CostState.UNKNOWN).
 - Подключения пользователей — объекты `ConnectionStore` (CRUD), а НЕ env-переопределения. `.env` остаётся способом конфигурации для разработчиков/сервера.
 - Живой тест GEPA отложен владельцем до реализации UI-раздела; скрипт `scripts/live_test_gepa.py` сохранён. Платных вызовов без явного разрешения не делать.
 
@@ -234,7 +236,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **155 passed** (43 — ЭТАП 1, 112 — ЭТАП 2).
+Ожидаемый результат: **208 passed** (43 — ЭТАП 1, 165 — ЭТАП 2 incl. 48 регрессионных тестов rev. 3).
 
 ---
 

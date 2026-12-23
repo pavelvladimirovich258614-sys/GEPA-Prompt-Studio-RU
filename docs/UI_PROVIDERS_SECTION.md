@@ -37,7 +37,7 @@
 1. **Никакого localStorage** для ключей. Браузер/UI передаёт ключ один раз по локальному HTTPS/API на backend; backend кладёт его в `SecretStore` (сейчас — `FileSecretStore` в `.gepa_studio/secrets.json`, gitignored; далее — DPAPI/keyring backend через тот же протокол).
 2. Ключи никогда не попадают в логи, отчёты, Git, аналитику и тексты ошибок. `ConnectionInfo` и все list-view гарантированно не содержат секретов (покрыто тестом `test_list_view_has_no_secrets`).
 3. Отображение ключа в UI — только маска вида `sk-…abcd` (последние 4 символа), и только по явному действию пользователя.
-4. Текущий `FileSecretStore` — **PARTIAL** по безопасности: защита «в покое» = права учётной записи ОС + gitignore, это **не шифрование**. Для серверного/multi-user развёртывания обязателен DPAPI/keyring-backend (интерфейс `SecretStore` уже позволяет подмену без изменения вызывающего кода).
+4. **Rev. 3:** на Windows по умолчанию используется **DpapiSecretStore** (шифрование ОС через CryptProtectData, scope CurrentUser; без молчаливого fallback на открытый JSON; смешение backend'ов запрещено). `FileSecretStore` (plaintext) — только явный opt-in для локальной dev/test. Для серверного/multi-user режима — явный выбор backend через протокол `SecretStore` (OS keyring / secrets manager); DPAPI привязан к пользователю Windows и не подходит для multi-user сервера. Секретные HTTP-заголовки хранятся через тот же SecretStore; в конфигурации только ссылки.
 
 ## 4. Форма Custom API Provider (полный набор полей)
 

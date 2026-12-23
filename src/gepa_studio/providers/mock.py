@@ -63,10 +63,15 @@ class MockProvider(BaseProvider):
         self._models = models or [model]
 
     def list_models(self) -> list[str]:
-        """Mock model listing (no network)."""
+        """Mock model listing (no network). Unified pre-send control applies."""
+        reservation = self.tracker.preflight(
+            0, 0,
+            self.config.price_input_per_1m, self.config.price_output_per_1m,
+        )
         self._record_usage(
             model=self.model, prompt_tokens=0, completion_tokens=0,
-            latency=0.001, success=True,
+            latency=0.001, success=True, reservation=reservation,
+            usage_confirmed=False, billable=False,
         )
         return list(self._models)
 
@@ -124,7 +129,7 @@ class MockProvider(BaseProvider):
             self._record_usage(
                 model=self.model, prompt_tokens=0, completion_tokens=0,
                 latency=0.001, success=False, error_kind=type(pe).__name__,
-                reservation=reservation,
+                reservation=reservation, usage_confirmed=False,
             )
             raise
         except Exception:
@@ -150,7 +155,7 @@ class MockProvider(BaseProvider):
             self._record_usage(
                 model=self.model, prompt_tokens=0, completion_tokens=0,
                 latency=0.001, success=False, error_kind=type(pe).__name__,
-                reservation=reservation,
+                reservation=reservation, usage_confirmed=False,
             )
             raise
         except Exception:

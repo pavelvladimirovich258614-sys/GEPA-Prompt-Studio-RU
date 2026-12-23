@@ -220,3 +220,61 @@ Git:                       коммит «Stage 2: Provider Manager, multimodal 
 - Облачный тест — **PENDING** (отложен владельцем до UI)
 - Облачные провайдеры (все 13) — **NOT CONFIGURED**
 - SecretStore — **PARTIAL** (см. выше)
+
+---
+
+# REVISION 3 (2026-12-23) — исправления по независимой проверке
+
+**Контекст:** независимая проверка выявила случаи, не покрытые 155 зелёными тестами rev. 2. Все исправления проверены автономно (фиктивные ключи, подменённый HTTP-транспорт httpx.MockTransport, проектный temp-каталог на D:). Живых API-вызовов не было; UI и следующий этап не начинались; ключи не запрашивались.
+
+## Таблица: замечание → исправление → проверка → статус
+
+| # | Замечание | Исправление | Проверка | Статус |
+|---|-----------|-------------|----------|--------|
+| S1.1 | record() выбрасывал ДО сохранения — оплаченный запрос пропадал | record() сохраняет UsageRecord ПЕРВЫМ, затем выбрасывает | test_record_preserved_when_completion_limit_breached | PASS |
+| S1.2 | Успех без usage записывался как 0 токенов/$0 | CostState CONFIRMED/ESTIMATED/UNKNOWN; missing usage → UNKNOWN, cost=None; UNKNOWN блокирует следующие платные вызовы | test_missing_usage_not_recorded_as_free, test_unknown_cost_blocks_following_paid_calls | PASS |
+| S2.1 | list_models отправлял запрос при max_calls=0 | Единый preflight для генерации и auxiliary; max_calls считает только sent-вызовы | test_list_models_blocked_when_max_calls_zero | PASS |
+| S2.2 | Внешний tracker отменял бюджет подключения | CostTracker.extra_budgets: run+connection+model применяются ОДНОВРЕМЕННО | test_combined_budgets_apply_simultaneously, test_external_tracker_does_not_cancel_connection_budget | PASS |
+| S2.3 | policy="allow" обходил проверки токенов | Проверки calls/attempts/tokens идут ДО cost-check | test_allow_policy_does_not_bypass_token_limits | PASS |
+| S2.4 | Не было preflight-проверки max_completion_tokens | Добавлена (по estimate) | test_preflight_checks_completion_tokens | PASS |
+| S2.5 | Retry-попытки не проверялись | check_attempt() перед КАЖДОЙ попыткой; max_attempts | test_retry_attempts_checked_per_attempt | PASS |
+| S2.6 | Гонки счётчиков при параллелизме | Единый RLock для records/reservations/attempts | test_parallel_calls_do_not_race_counters (4 потока × 20 вызовов) | PASS |
+| S2.7 | NaN/negative/inf обходили проверки | Валидация в BudgetConfig.__post_init__, ConnectionConfig.validate, compute_cost_usd | test_invalid_limits_rejected, test_invalid_prices_yield_unknown_not_bypass | PASS |
+| S3.1 | Ошибка _get_sync_client оставляла резерв занятым | require_configured fail-fast ДО preflight; все выходы после preflight освобождают резерв ровно один раз | test_reservation_released_on_client_creation_error, test_reservation_released_on_http_error | PASS |
+| S3.2 | Двойное освобождение | release идемпотентен по сумме (max(0,...)); каждая ветка вызывает ровно один record/release | test_no_double_release | PASS |
+| S3.3 | not-sent ≠ sent-unknown | UsageRecord.sent; not-sent → audit billable=False; sent-unknown → cost UNKNOWN (не бесплатно) | test_not_sent_vs_sent_unknown_distinguished, test_reservation_released_on_http_error | PASS |
+| S3.4 | Отмена async-задачи | CancelledError перехватывается: резерв освобождается, sent-запрос записывается UNKNOWN | test_async_cancellation_releases_reservation | PASS |
+| S4.1 | Произвольный Model ID наследовал цену модели по умолчанию | MODEL_PRICES: цена привязана к конкретному model_id; неизвестная → None → блок по умолчанию | test_arbitrary_model_does_not_inherit_default_price, test_unknown_price_model_blocked_by_default | PASS |
+| S4.2 | Нет provenance цены | ModelPrice.source/declared_at; ProviderConfig.price_source/price_declared_at; declared ≠ verified billing | test_default_model_keeps_its_own_price_with_provenance, test_declared_price_is_not_verified_billing | PASS |
+| S5.1 | ModelEntry.max_cost_usd не применялся | factory attaches model budget как extra_budget | test_model_budget_applied | PASS |
+| S5.2 | Отключённая модель могла выполняться | build_provider(model_entry=...) запрещает disabled | test_disabled_model_execution_forbidden | PASS |
+| S5.3 | context_window не использовался | Приблизительная pre-send проверка (~4 chars/token, явно помечена) | test_context_window_approximate_check | PASS (approximate, задокументировано) |
+| S5.4 | Реестр не сохранялся между перезапусками | ModelRegistry.save/load (atomic; corrupted → raise) | test_registry_persistence_across_reopen, test_corrupted_registry_file_raises | PASS |
+| S5.5 | Импорт GET /models подтверждал генерацию | Импорт оставляет availability=UNKNOWN | test_models_import_does_not_confirm_generation | PASS |
+| S6.1 | Failover доверял внешнему fallback_is_paid | Сначала выбор конкретной модели, затем lookup её цены; unknown ≠ free; approval привязан к approved_model_id; source/disabled исключены | TestFailoverLock (11 тестов, API изменён — раскрыто) | PASS |
+| S7.1 | auth=none без ключа блокировался | require_configured пропускает none; статус CONFIGURED без ключа | test_auth_none_works_without_any_key | PASS |
+| S7.2 | Заголовки проверялись только через _build_headers | Auth-rewriting httpx transport; проверка НА ПРОВОДЕ через MockTransport для всех 4 стилей; placeholder ключа не утекает | test_build_provider_auth_styles (переписан), TestS7AuthNone | PASS |
+| S8.1 | extra_headers с Authorization утекал в connections.json | Секретные заголовки → SecretStore (ссылки в конфиге); SECRET_HEADER_NAMES запрещены в extra_headers; неизвестные имена требуют явной отметки safe_header_names | test_secret_header_values_not_in_config_file, test_authorization_header_rejected_in_extra_headers, test_unknown_header_not_assumed_safe | PASS |
+| S8.2 | _map_error включал исходный текст с секретами | sanitize.py: redact_text + sanitize_exception с обходом __cause__/__context__ | test_error_messages_redact_secrets, test_error_chain_redaction | PASS |
+| S8.3 | FileSecretStore без шифрования | DpapiSecretStore (crypt32 через ctypes, CurrentUser); default на Windows; БЕЗ молчаливого fallback; смешение backend'ов запрещено | test_dpapi_roundtrip_with_fake_data, test_backend_mixing_refused | PASS (Windows); server mode — см. ограничения |
+| S8.4 | Неатомарные записи; повреждённый файл → молча пустое хранилище | _atomic_write_json (tmp+os.replace); _read_json_strict бросает StoreCorruptedError | test_corrupted_secrets_file_raises_not_empty, test_corrupted_connections_file_raises, test_atomic_write_leaves_no_tmp_file | PASS |
+
+## Изменение семантики прежних тестов (раскрыто)
+
+По требованиям rev. 3 изменены ожидания в 6 прежних тестах (ничего не ослаблено — только ужесточено или адаптировано к новому API):
+1. test_list_models_records_zero_cost_call — auxiliary-вызов теперь UNKNOWN/None, billable=False (было cost==0.0).
+2. test_preflight_reserves_and_record_releases — UsageRecord требует явного cost_state=CONFIRMED.
+3. test_secret_stored_separately / test_persistence_roundtrip — явный FileSecretStore (default на Windows теперь DPAPI; смешение backend'ов запрещено).
+4. test_full_parameter_set — safe_header_names + secret_header_values (новые правила заголовков).
+5. test_build_provider_auth_styles — переписан на проверку заголовков НА ПРОВОДЕ через MockTransport.
+6. TestFailoverLock (6 тестов) — переписан под новый API request_failover(approved_model_id=...) с price lookup.
+
+## Итог прогона
+
+**208 passed** (7.0 s): 43 (ЭТАП 1) + 117 (ЭТАП 2 rev.1–2, с disclosed-изменениями) + **48 новых регрессионных тестов rev. 3** (tests/test_revision3.py) + перестроенные failover/auth-тесты.
+
+## Оставшиеся ограничения (честно)
+
+1. **Бюджет:** гарантированный жёсткий денежный лимит невозможен при in-flight/параллельных запросах и из-за биллинга провайдера; резервирования сужают окно превышения. Declared-цены не являются verified-billing; инвойс провайдера — конечная инстанция. Context-window проверка приблизительная (~4 chars/token).
+2. **Секреты (server mode):** DPAPI привязан к Windows-пользователю; для серверного/multi-user развёртывания поддерживаемый способ — явно выбранный backend через протокол SecretStore (OS keyring / secrets manager). FileSecretStore — plaintext, только локальная dev/test. Миграция реальных ключей НЕ выполнялась; проверена только на фиктивных данных.
+3. Auxiliary-вызовы (GET /models) объявлены non-billable — это declaration, не verified; если провайдер их биллит, инвойс превалирует.

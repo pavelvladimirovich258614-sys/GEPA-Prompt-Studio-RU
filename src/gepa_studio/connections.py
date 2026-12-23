@@ -1,72 +1,90 @@
-"""Provider connections: independent, CRUD-able, secret-separated configs.
+"""Provider connections — revision 3: secret headers, atomic stores, corruption safety.
 
-A Connection is a fully independent configuration object — NOT an env-var
-override of a built-in provider. Unlimited connections can coexist,
-including several connections of the same provider with different keys.
-
-Owner parameter list (2026-12-23) mapped to ConnectionConfig fields:
-- Название провайдера      -> name
-- API Key                  -> stored via SecretStore (never in this dataclass)
-- Base URL                 -> base_url
-- Model ID                 -> default_model
-- Тип авторизации          -> auth_type (bearer/x_api_key/custom_header/none)
-- Дополнительные заголовки -> extra_headers
-- Temperature              -> temperature
-- Max Tokens               -> max_tokens
-- Context Window           -> context_window
-- Timeout                  -> timeout_seconds
-- Retry Policy             -> max_retries
-- Возможности модели       -> capabilities (declared Modality values)
-- Лимиты расходов          -> max_cost_usd / max_calls
+Revision 3 fixes (owner requirements 2026-12-23):
+- SECRET HEADERS: header values that are secrets (Authorization, x-api-key,
+  tokens, or ANY header not explicitly marked safe) are stored via the
+  SecretStore; the config keeps only references (header name -> reference).
+  `extra_headers` may contain only headers explicitly listed in
+  `safe_header_names`; anything else is rejected at validation. Unknown
+  header names are never assumed safe.
+- ATOMIC WRITES: connections.json is written via tmp + os.replace.
+- CORRUPTION: a corrupted connections.json RAISES StoreCorruptedError;
+  it never silently becomes an empty store that later overwrites data.
+- PRICE PROVENANCE: price_source / price_declared_at are stored per
+  connection (declared, not verified billing).
 
 Storage layout (all inside <root>/.gepa_studio/, gitignored):
-- connections.json  — configs WITHOUT secrets (safe to inspect)
-- secrets.json      — API keys via SecretStore (never committed, never logged)
+- connections.json  — configs WITHOUT secret values (references only)
+- secrets.json      — API keys and secret header values via SecretStore
 """
 
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from .secrets import FileSecretStore, SecretStore
+from .secrets import (
+    FileSecretStore,
+    SecretStore,
+    StoreCorruptedError,
+    _atomic_write_json,
+    _read_json_strict,
+    default_secret_store,
+)
 from .types import AuthType, CapabilitySet, Modality
+
+# Header names that are ALWAYS treated as secret (case-insensitive).
+SECRET_HEADER_NAMES = frozenset({
+    "authorization", "proxy-authorization", "x-api-key", "api-key",
+    "x-auth-token", "x-access-token", "token", "secret", "x-secret",
+    "cookie", "set-cookie", "x-amz-security-token",
+})
 
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _header_secret_ref(connection_id: str, header_name: str) -> str:
+    return f"{connection_id}:header:{header_name.lower()}"
+
+
 @dataclass
 class ConnectionConfig:
-    """A single independent provider connection (no secrets inside)."""
+    """A single independent provider connection (NO secret values inside)."""
 
     id: str
     name: str
     # "custom" for user-defined OpenAI-compatible APIs, or a catalog name
-    # (mistral, openai, ...) for preconfigured providers.
     provider: str = "custom"
     base_url: str = ""
     default_model: str = ""
     auth_type: AuthType = AuthType.BEARER
     auth_header_name: Optional[str] = None
+    # NON-secret headers only; every name must be listed in safe_header_names.
     extra_headers: dict = field(default_factory=dict)
+    # Headers explicitly marked safe to store in plaintext config.
+    safe_header_names: list[str] = field(default_factory=list)
+    # Secret headers: name -> reference id (values live in the SecretStore).
+    secret_headers: dict[str, str] = field(default_factory=dict)
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     context_window: Optional[int] = None
     timeout_seconds: float = 60.0
     max_retries: int = 3
-    capabilities: list[str] = field(default_factory=list)  # Modality values
+    capabilities: list[str] = field(default_factory=list)
     max_cost_usd: Optional[float] = None
     max_calls: Optional[int] = None
-    # Declared prices per 1M tokens (user-provided for custom APIs;
-    # prefilled from catalog for known providers). None = unknown.
+    # Declared prices per 1M tokens with provenance (NOT verified billing).
     price_input_per_1m: Optional[float] = None
     price_output_per_1m: Optional[float] = None
+    price_source: Optional[str] = None
+    price_declared_at: Optional[str] = None
     enabled: bool = True
     created_at: str = field(default_factory=_utcnow)
     updated_at: str = field(default_factory=_utcnow)
@@ -99,6 +117,32 @@ class ConnectionConfig:
                 Modality(c)
             except ValueError:
                 problems.append(f"unknown capability '{c}'")
+        # Header safety: unknown names are never assumed safe.
+        safe_lower = {n.lower() for n in self.safe_header_names}
+        for name in self.extra_headers:
+            lower = name.lower()
+            if lower in SECRET_HEADER_NAMES:
+                problems.append(
+                    f"header '{name}' is secret by name; store it via "
+                    f"secret_header_values, not extra_headers"
+                )
+            elif lower not in safe_lower:
+                problems.append(
+                    f"header '{name}' is not explicitly marked safe; add it to "
+                    f"safe_header_names or move it to secret headers"
+                )
+        for name in self.secret_headers:
+            if name.lower() in {n.lower() for n in self.extra_headers}:
+                problems.append(f"header '{name}' appears in both extra and secret headers")
+        for price, pname in ((self.price_input_per_1m, "price_input_per_1m"),
+                             (self.price_output_per_1m, "price_output_per_1m")):
+            if price is not None:
+                import math
+                if isinstance(price, bool) or not isinstance(price, (int, float)) \
+                        or math.isnan(price) or math.isinf(price) or price < 0:
+                    problems.append(f"{pname} must be a finite number >= 0")
+        if self.max_cost_usd is not None and self.max_cost_usd < 0:
+            problems.append("max_cost_usd must be >= 0")
         return problems
 
 
@@ -113,6 +157,7 @@ class ConnectionInfo:
     default_model: str
     enabled: bool
     has_api_key: bool
+    secret_header_names: list[str]
     created_at: str
     updated_at: str
 
@@ -124,24 +169,19 @@ class ConnectionStore:
         self.dir = root / ".gepa_studio"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.dir / "connections.json"
-        self.secrets: SecretStore = secret_store or FileSecretStore(self.dir / "secrets.json")
+        self.secrets: SecretStore = secret_store or default_secret_store(self.dir)
 
     # ------------------------------------------------------------------
-    # Persistence (configs only — secrets never touch this file)
+    # Persistence (atomic; corruption raises)
     # ------------------------------------------------------------------
 
     def _read_all(self) -> dict[str, dict]:
-        if not self.config_path.exists():
-            return {}
-        try:
-            return json.loads(self.config_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {}
+        data = _read_json_strict(self.config_path)
+        # strip store metadata keys if present
+        return {k: v for k, v in data.items() if isinstance(v, dict) and "name" in v}
 
     def _write_all(self, data: dict[str, dict]) -> None:
-        self.config_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        _atomic_write_json(self.config_path, data)
 
     def _to_dict(self, cfg: ConnectionConfig) -> dict:
         d = asdict(cfg)
@@ -151,23 +191,34 @@ class ConnectionStore:
     def _from_dict(self, d: dict) -> ConnectionConfig:
         d = dict(d)
         d["auth_type"] = AuthType(d.get("auth_type", "bearer"))
-        return ConnectionConfig(**d)
+        known = {f for f in ConnectionConfig.__dataclass_fields__}
+        return ConnectionConfig(**{k: v for k, v in d.items() if k in known})
 
     # ------------------------------------------------------------------
     # CRUD
     # ------------------------------------------------------------------
 
-    def create(self, cfg: ConnectionConfig, api_key: Optional[str] = None) -> ConnectionConfig:
+    def create(
+        self,
+        cfg: ConnectionConfig,
+        api_key: Optional[str] = None,
+        secret_header_values: Optional[dict[str, str]] = None,
+    ) -> ConnectionConfig:
+        if not cfg.id:
+            cfg.id = uuid.uuid4().hex[:12]
+        # Attach secret header references before validation.
+        for name in (secret_header_values or {}):
+            cfg.secret_headers[name] = _header_secret_ref(cfg.id, name)
         problems = cfg.validate()
         if problems:
             raise ValueError("Invalid connection: " + "; ".join(problems))
-        if not cfg.id:
-            cfg.id = uuid.uuid4().hex[:12]
         data = self._read_all()
         if cfg.id in data:
             raise ValueError(f"Connection '{cfg.id}' already exists")
         if api_key:
             self.secrets.set_secret(cfg.id, api_key)
+        for name, value in (secret_header_values or {}).items():
+            self.secrets.set_secret(_header_secret_ref(cfg.id, name), value)
         cfg.created_at = cfg.updated_at = _utcnow()
         data[cfg.id] = self._to_dict(cfg)
         self._write_all(data)
@@ -190,12 +241,19 @@ class ConnectionStore:
                 default_model=d.get("default_model", ""),
                 enabled=bool(d.get("enabled", True)),
                 has_api_key=self.secrets.get_secret(cid) is not None,
+                secret_header_names=sorted((d.get("secret_headers") or {}).keys()),
                 created_at=d.get("created_at", ""),
                 updated_at=d.get("updated_at", ""),
             ))
         return result
 
-    def update(self, connection_id: str, api_key: Optional[str] = None, **fields) -> ConnectionConfig:
+    def update(
+        self,
+        connection_id: str,
+        api_key: Optional[str] = None,
+        secret_header_values: Optional[dict[str, str]] = None,
+        **fields,
+    ) -> ConnectionConfig:
         cfg = self.get(connection_id)
         allowed = {f for f in ConnectionConfig.__dataclass_fields__} - {"id", "created_at"}
         unknown = set(fields) - allowed
@@ -205,11 +263,15 @@ class ConnectionStore:
             if k == "auth_type" and isinstance(v, str):
                 v = AuthType(v)
             setattr(cfg, k, v)
+        for name in (secret_header_values or {}):
+            cfg.secret_headers[name] = _header_secret_ref(connection_id, name)
         problems = cfg.validate()
         if problems:
             raise ValueError("Invalid update: " + "; ".join(problems))
         if api_key is not None:
             self.secrets.set_secret(connection_id, api_key)
+        for name, value in (secret_header_values or {}).items():
+            self.secrets.set_secret(_header_secret_ref(connection_id, name), value)
         cfg.updated_at = _utcnow()
         data = self._read_all()
         data[connection_id] = self._to_dict(cfg)
@@ -217,12 +279,13 @@ class ConnectionStore:
         return cfg
 
     def delete(self, connection_id: str) -> None:
+        cfg = self.get(connection_id)  # raises KeyError if unknown
         data = self._read_all()
-        if connection_id not in data:
-            raise KeyError(f"Unknown connection '{connection_id}'")
         del data[connection_id]
         self._write_all(data)
         self.secrets.delete_secret(connection_id)
+        for name in cfg.secret_headers:
+            self.secrets.delete_secret(_header_secret_ref(connection_id, name))
 
     # ------------------------------------------------------------------
     # Secrets (never logged, never returned in bulk)
@@ -232,5 +295,24 @@ class ConnectionStore:
         return self.secrets.get_secret(connection_id)
 
     def set_api_key(self, connection_id: str, api_key: str) -> None:
-        self.get(connection_id)  # validate existence
+        self.get(connection_id)
         self.secrets.set_secret(connection_id, api_key)
+
+    def get_secret_headers(self, connection_id: str) -> dict[str, str]:
+        """Resolve secret header values from the SecretStore (memory only)."""
+        cfg = self.get(connection_id)
+        result: dict[str, str] = {}
+        for name, ref in cfg.secret_headers.items():
+            value = self.secrets.get_secret(ref)
+            if value is not None:
+                result[name] = value
+        return result
+
+    def secrets_digest(self, connection_id: str) -> list[str]:
+        """All secret values of a connection (for error redaction only)."""
+        values = []
+        key = self.get_api_key(connection_id)
+        if key:
+            values.append(key)
+        values.extend(self.get_secret_headers(connection_id).values())
+        return values

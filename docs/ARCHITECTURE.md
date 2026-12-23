@@ -336,3 +336,21 @@ Prompt Storage (сохранение результатов и версий)
 2. **API-ключи:** Передаются через переменные окружения, не хардкодятся
 3. **Логирование:** Секреты маскируются в логах
 4. **Сетевая изоляция:** На ЭТАПЕ 1 — нет внешних вызовов; с ЭТАПА 2 — только HTTPS к провайдерам
+
+---
+
+## Revision 3 (2026-12-23) — hardening по независимой проверке
+
+Полная таблица замечание→исправление→проверка — в [STAGE_02_REPORT.md](STAGE_02_REPORT.md) (REVISION 3). Ключевые архитектурные изменения:
+
+- **CostState** (CONFIRMED/ESTIMATED/UNKNOWN) на каждом UsageRecord; missing usage никогда не записывается как $0; UNKNOWN блокирует следующие платные вызовы при default-политике.
+- **Combined budgets**: `CostTracker.extra_budgets` — run + connection + model бюджеты применяются одновременно; внешний tracker не отменяет ни один.
+- **Unified pre-send control**: генерация (sync/async) и auxiliary (list_models) проходят один `preflight`; `check_attempt()` перед каждой retry-попыткой; `max_attempts` отдельно от `max_calls`.
+- **Reservation lifecycle**: fail-fast `require_configured` до preflight; каждый выход после preflight освобождает резерв ровно один раз; `UsageRecord.sent` различает not-sent (audit, billable=False) и sent-unknown (cost UNKNOWN).
+- **Per-model prices**: `MODEL_PRICES` + `ModelPrice(source, declared_at)`; смена Model ID не наследует цену; неизвестная цена блокирует платный вызов по умолчанию.
+- **ModelRegistry → рабочая интеграция**: factory применяет model budget, запрещает disabled-модели, проверяет context_window (приблизительно); save/load с atomic-записью и защитой от повреждений.
+- **Failover**: выбор конкретной модели → lookup её цены → политика; unknown ≠ free; approval привязан к `approved_model_id`; source/disabled исключены; скрытого failover в адаптере нет.
+- **Auth на уровне транспорта**: auth-rewriting httpx transport гарантирует точные заголовки на проводе (bearer / x_api_key / custom_header / none); auth=none работает без ключа; проверяется через MockTransport.
+- **Секреты**: `DpapiSecretStore` (Windows DPAPI via ctypes, default на Windows, без silent fallback); секретные заголовки в SecretStore (в конфиге ссылки); `sanitize.py` очищает ошибки включая цепочки исключений; atomic-записи; повреждённые файлы бросают `StoreCorruptedError`, а не молча обнуляются.
+
+Тесты: **208 passed** (48 новых регрессионных в `tests/test_revision3.py`). Живых вызовов не было; UI и следующий этап не начинались.

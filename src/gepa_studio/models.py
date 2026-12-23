@@ -1,21 +1,31 @@
-"""Model registry: models per connection, roles, primary/fallback, safety locks.
+"""Model registry — revision 3: working integration, safe failover, persistence.
 
-Owner requirements (2026-12-23):
-- Multiple providers simultaneously, multiple keys, multiple models per key.
-- Manual Model ID addition; availability checking (live check is a separate
-  explicit action — status stays UNKNOWN until a real call verifies it).
-- Role assignment, primary model selection, fallback models, disable models.
-- Per-provider cost control (via each connection's own CostTracker/budget).
-- FORBIDDEN: automatic failover to paid fallback models without explicit
-  user approval. FailoverPolicy enforces this in code.
+Revision 3 fixes:
+- FAILOVER REWORK: request_failover() first selects the concrete fallback
+  model (enabled, not the source model), THEN evaluates that model's price
+  via the injected price lookup. External claims like fallback_is_paid=False
+  are no longer trusted. Unknown price is treated as NOT free: automatic
+  failover to a paid OR unknown-price model is denied by default. Explicit
+  approval must name the exact model being switched to
+  (approved_model_id), so approval applies to a specific switch only.
+- No hidden failover exists in the adapter or retry logic (verified by
+  design: the adapter never calls ModelRegistry).
+- PERSISTENCE: save()/load() persist models, roles, primary/fallback and
+  limits across restarts (atomic JSON write; corrupted file raises instead
+  of silently resetting).
+- GET /models import marks entries added_manually=False and leaves
+  availability UNKNOWN — importing a list never confirms generation.
 """
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 
 from .types import ModelRole
 
@@ -29,26 +39,37 @@ class Availability(str, Enum):
 
 
 class FailoverNotAllowedError(RuntimeError):
-    """Automatic failover to a paid fallback was attempted without approval."""
+    """Automatic failover to a paid/unknown-price fallback without approval."""
+
+
+# Price lookup signature: (connection_id, model_id) -> Optional[tuple[input_per_1m, output_per_1m]]
+# None = price unknown. Injected so the registry never guesses prices.
+PriceLookup = Callable[[str, str], Optional[tuple[float, float]]]
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)
 class FailoverPolicy:
-    """Failover safety policy.
-
-    allow_automatic_paid_failover=False (default): any automatic switch to a
-    fallback model that costs money raises FailoverNotAllowedError. An
-    explicit user approval (approved_by_user=True, set by the UI action)
-    is required per failover decision.
-    """
+    """Failover safety policy (default deny for paid/unknown-price targets)."""
 
     allow_automatic_paid_failover: bool = False
 
-    def check(self, *, fallback_is_paid: bool, approved_by_user: bool) -> None:
-        if fallback_is_paid and not self.allow_automatic_paid_failover and not approved_by_user:
+    def check(self, *, target_price_known: bool, target_is_paid: bool,
+              approved_for_model: bool) -> None:
+        if approved_for_model:
+            return  # explicit approval for THIS model switch
+        if not target_price_known:
             raise FailoverNotAllowedError(
-                "Automatic failover to a paid fallback model is forbidden without "
-                "explicit user approval (owner requirement 2026-12-23)."
+                "Failover target has UNKNOWN price; unknown is not free. "
+                "Automatic failover denied without explicit user approval."
+            )
+        if target_is_paid and not self.allow_automatic_paid_failover:
+            raise FailoverNotAllowedError(
+                "Automatic failover to a PAID model is forbidden without "
+                "explicit user approval (owner requirement)."
             )
 
 
@@ -64,7 +85,7 @@ class ModelEntry:
     roles: set[ModelRole] = field(default_factory=set)
     availability: Availability = Availability.UNKNOWN
     added_manually: bool = True
-    max_cost_usd: Optional[float] = None  # per-model spend limit
+    max_cost_usd: Optional[float] = None  # per-model spend limit (enforced via factory)
     last_checked_at: Optional[str] = None
 
     def public_dict(self) -> dict:
@@ -81,17 +102,85 @@ class ModelEntry:
             "last_checked_at": self.last_checked_at,
         }
 
+    def to_dict(self) -> dict:
+        d = self.public_dict()
+        d["roles"] = sorted(r.value for r in self.roles)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ModelEntry":
+        return cls(
+            connection_id=d["connection_id"],
+            model_id=d["model_id"],
+            enabled=bool(d.get("enabled", True)),
+            is_primary=bool(d.get("is_primary", False)),
+            is_fallback=bool(d.get("is_fallback", False)),
+            roles={ModelRole(r) for r in d.get("roles", [])},
+            availability=Availability(d.get("availability", "unknown")),
+            added_manually=bool(d.get("added_manually", True)),
+            max_cost_usd=d.get("max_cost_usd"),
+            last_checked_at=d.get("last_checked_at"),
+        )
+
 
 class ModelRegistry:
-    """In-memory model registry (persistence plugs in with the UI stage)."""
+    """Model registry with persistence and price-aware failover."""
 
-    def __init__(self, failover_policy: Optional[FailoverPolicy] = None):
+    def __init__(
+        self,
+        failover_policy: Optional[FailoverPolicy] = None,
+        price_lookup: Optional[PriceLookup] = None,
+        storage_path: Optional[Path] = None,
+    ):
         self._models: dict[tuple[str, str], ModelEntry] = {}
         self.failover_policy = failover_policy or FailoverPolicy()
+        # Injected price lookup; default = everything unknown (safe default).
+        self._price_lookup: PriceLookup = price_lookup or (lambda cid, mid: None)
+        self.storage_path = storage_path
+        if storage_path is not None and storage_path.exists():
+            self.load(storage_path)
 
     @staticmethod
     def _key(connection_id: str, model_id: str) -> tuple[str, str]:
         return (connection_id, model_id)
+
+    # ------------------------------------------------------------------
+    # Persistence (atomic; corrupted file raises, never silently resets)
+    # ------------------------------------------------------------------
+
+    def save(self, path: Optional[Path] = None) -> Path:
+        path = path or self.storage_path
+        if path is None:
+            raise ValueError("no storage path configured")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "version": 1,
+            "saved_at": _utcnow(),
+            "models": [e.to_dict() for e in self._models.values()],
+        }
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)  # atomic on POSIX and Windows
+        return path
+
+    def load(self, path: Optional[Path] = None) -> None:
+        path = path or self.storage_path
+        if path is None:
+            raise ValueError("no storage path configured")
+        raw = path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Model registry file '{path}' is corrupted: {exc}. "
+                f"Refusing to silently reset the registry."
+            ) from exc
+        if not isinstance(data, dict) or "models" not in data:
+            raise ValueError(f"Model registry file '{path}' has unexpected structure")
+        self._models = {}
+        for d in data["models"]:
+            entry = ModelEntry.from_dict(d)
+            self._models[self._key(entry.connection_id, entry.model_id)] = entry
 
     # ------------------------------------------------------------------
     # Model management
@@ -107,6 +196,8 @@ class ModelRegistry:
     ) -> ModelEntry:
         if not model_id.strip():
             raise ValueError("model_id is empty")
+        if max_cost_usd is not None and max_cost_usd < 0:
+            raise ValueError("max_cost_usd must be >= 0")
         key = self._key(connection_id, model_id)
         if key in self._models:
             raise ValueError(f"Model '{model_id}' already registered on connection '{connection_id}'")
@@ -118,7 +209,11 @@ class ModelRegistry:
         return entry
 
     def add_models_from_api(self, connection_id: str, model_ids: list[str]) -> list[ModelEntry]:
-        """Register models fetched via GET /models (added_manually=False)."""
+        """Register models fetched via GET /models.
+
+        Importing a list NEVER confirms generation: availability stays
+        UNKNOWN and added_manually=False.
+        """
         entries = []
         for mid in model_ids:
             key = self._key(connection_id, mid)
@@ -142,7 +237,6 @@ class ModelRegistry:
         self.get(connection_id, model_id).enabled = enabled
 
     def set_primary(self, connection_id: str, model_id: str) -> None:
-        """Set the primary model of a connection (clears other primaries)."""
         entry = self.get(connection_id, model_id)
         for (cid, _), e in self._models.items():
             if cid == connection_id:
@@ -177,10 +271,10 @@ class ModelRegistry:
     ) -> None:
         entry = self.get(connection_id, model_id)
         entry.availability = availability
-        entry.last_checked_at = datetime.now(timezone.utc).isoformat()
+        entry.last_checked_at = _utcnow()
 
     # ------------------------------------------------------------------
-    # Fallback with safety lock
+    # Failover — price-aware, approval bound to the specific target model
     # ------------------------------------------------------------------
 
     def request_failover(
@@ -188,25 +282,41 @@ class ModelRegistry:
         connection_id: str,
         from_model_id: str,
         *,
-        fallback_is_paid: bool,
-        approved_by_user: bool = False,
+        approved_model_id: Optional[str] = None,
     ) -> ModelEntry:
-        """Select a fallback model, enforcing the no-automatic-paid-failover lock.
+        """Select a fallback with price-aware policy enforcement.
 
-        Returns the enabled fallback entry or raises FailoverNotAllowedError /
-        RuntimeError. Never switches silently.
+        1. Select the concrete fallback FIRST: enabled, marked is_fallback,
+           and NOT the source model itself.
+        2. Look up THAT model's price via the injected price lookup.
+        3. Unknown price is treated as not-free: denied without approval.
+        4. Approval is valid only when approved_model_id names the exact
+           selected target model.
         """
-        self.failover_policy.check(
-            fallback_is_paid=fallback_is_paid, approved_by_user=approved_by_user
-        )
-        self.get(connection_id, from_model_id)  # validate source exists
-        fallbacks = [
+        source = self.get(connection_id, from_model_id)  # validate source exists
+        candidates = [
             e for (cid, _), e in self._models.items()
-            if cid == connection_id and e.is_fallback and e.enabled
+            if cid == connection_id
+            and e.is_fallback
+            and e.enabled
+            and e.model_id != from_model_id
         ]
-        if not fallbacks:
-            raise RuntimeError(f"No enabled fallback model on connection '{connection_id}'")
-        return fallbacks[0]
+        if not candidates:
+            raise RuntimeError(
+                f"No enabled fallback model on connection '{connection_id}' "
+                f"(source '{from_model_id}' cannot be its own fallback)"
+            )
+        target = candidates[0]
+        price = self._price_lookup(connection_id, target.model_id)
+        price_known = price is not None
+        target_is_paid = price_known and (price[0] > 0 or price[1] > 0)
+        approved = approved_model_id is not None and approved_model_id == target.model_id
+        self.failover_policy.check(
+            target_price_known=price_known,
+            target_is_paid=target_is_paid,
+            approved_for_model=approved,
+        )
+        return target
 
     # ------------------------------------------------------------------
     # Views
