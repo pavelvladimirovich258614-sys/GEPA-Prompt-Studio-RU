@@ -356,11 +356,20 @@ def load_or_create_fernet_key(key_path: Path) -> bytes:
                 f"Key file '{key_path}' does not contain a valid Fernet key"
             ) from exc
         return raw
-    # No key yet: create the directory (0700 when we create it) and the key.
+    # No key yet: create the directory chain (0700 on every level we create)
+    # and the key file (0600).
     parent = key_path.parent
     if not parent.exists():
+        missing: list[Path] = []
+        cur = parent
+        while not cur.exists():
+            missing.append(cur)
+            cur = cur.parent
         parent.mkdir(parents=True, exist_ok=True)
-        _chmod_if_posix(parent, 0o700)
+        # mkdir applies the process umask; chmod every created level so the
+        # key's directory chain is 0700 regardless of umask.
+        for directory in reversed(missing):
+            _chmod_if_posix(directory, 0o700)
     key = Fernet.generate_key()
     _atomic_write_bytes(key_path, key + b"\n", 0o600)
     return key

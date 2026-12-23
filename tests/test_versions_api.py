@@ -47,7 +47,14 @@ MARKETING_FULL = (
 
 def make_app_client(tmp_path):
     data_dir = tmp_path / ".gepa_studio"
-    app = create_app(data_dir=data_dir, demo_mode=True, port=PORT)
+    from gepa_studio.secrets import FileSecretStore
+
+    # Explicit test secret store: the default one is Windows-only DPAPI, so
+    # the tests must stay runnable on Linux (CI / server verification).
+    app = create_app(
+        data_dir=data_dir, demo_mode=True, port=PORT,
+        secret_store=FileSecretStore(data_dir / "secrets.json"),
+    )
     from gepa_studio.app.sessions_api import register
 
     register(app)
