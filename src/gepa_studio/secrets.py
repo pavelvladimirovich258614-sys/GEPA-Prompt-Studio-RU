@@ -22,6 +22,10 @@ Backends:
   Marked INSECURE in its docstring and in the file header. Never chosen
   automatically: on platforms without DPAPI, default_secret_store() RAISES
   and the caller must pick a backend explicitly (revision 4).
+- FernetFileSecretStore — encrypted JSON file (cryptography.fernet). The
+  explicit server backend (Linux VPS behind a reverse proxy); use
+  server_secret_store(directory) to build it. The key lives in a separate
+  0600 file and is never written into the store file or logged.
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ import json
 import os
 import stat
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Mapping, Optional, Protocol
 
 
 class SecretStoreError(RuntimeError):
@@ -267,6 +271,224 @@ class FileSecretStore:
             self._write(secrets)
 
 
+# ---------------------------------------------------------------------------
+# Fernet encrypted file backend — explicit server backend
+# ---------------------------------------------------------------------------
+
+def _fernet_module():
+    """Lazy import of cryptography.fernet (secrets.py must import without it)."""
+    try:
+        from cryptography.fernet import Fernet, InvalidToken
+    except ImportError as exc:  # pragma: no cover - cryptography is pinned
+        raise SecretStoreError(
+            "FernetFileSecretStore requires the 'cryptography' package "
+            "(not importable in this environment). No plaintext fallback "
+            "is performed."
+        ) from exc
+    return Fernet, InvalidToken
+
+
+def _chmod_if_posix(path: Path, mode: int) -> None:
+    if os.name == "posix":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int) -> None:
+    """Write a file atomically with the given POSIX mode (0600 for keys)."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _chmod_if_posix(tmp, mode)
+    os.replace(tmp, path)
+    _chmod_if_posix(path, mode)
+
+
+def load_or_create_fernet_key(key_path: Path) -> bytes:
+    """Load a Fernet key from ``key_path`` or create one atomically (0600).
+
+    POSIX rules:
+    - the key file must not be readable/writable by group or others
+      (mode & 0o077) — a too-open key file RAISES SecretStoreError;
+    - the freshly created key file is written with mode 0600 and the
+      created directory (if any) with mode 0700.
+    An invalid/corrupted key RAISES SecretStoreError. The key is never
+    logged and never written into the store file.
+    """
+    Fernet, _InvalidToken = _fernet_module()
+    key_path = Path(key_path)
+    if key_path.exists():
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(key_path.stat().st_mode)
+            except OSError as exc:
+                raise SecretStoreError(
+                    f"Failed to stat key file '{key_path}': {exc}"
+                ) from exc
+            if mode & 0o077:
+                raise SecretStoreError(
+                    f"Key file '{key_path}' has too-open permissions "
+                    f"(mode {oct(mode)}); group/others access is forbidden. "
+                    f"Run: chmod 600 {key_path}"
+                )
+        try:
+            raw = key_path.read_bytes().strip()
+        except OSError as exc:
+            raise SecretStoreError(
+                f"Failed to read key file '{key_path}': {exc}"
+            ) from exc
+        if not raw:
+            raise SecretStoreError(f"Key file '{key_path}' is empty")
+        try:
+            Fernet(raw)  # validation only; the key itself is never logged
+        except Exception as exc:
+            raise SecretStoreError(
+                f"Key file '{key_path}' does not contain a valid Fernet key"
+            ) from exc
+        return raw
+    # No key yet: create the directory (0700 when we create it) and the key.
+    parent = key_path.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+        _chmod_if_posix(parent, 0o700)
+    key = Fernet.generate_key()
+    _atomic_write_bytes(key_path, key + b"\n", 0o600)
+    return key
+
+
+class FernetFileSecretStore:
+    """Encrypted JSON file backend (cryptography.fernet), for server mode.
+
+    File format::
+
+        {"backend": "fernet", "secrets": {"<key_id>": "<fernet token>"}}
+
+    Every value is encrypted separately with the Fernet key loaded from
+    ``key_path`` (or passed explicitly as ``key``). The key is NEVER stored
+    in the store file and never logged. Writes are atomic; on POSIX the
+    store file is written with mode 0600. A corrupted store RAISES
+    StoreCorruptedError; a store written by another backend RAISES
+    SecretStoreError; a failed decryption (wrong key / damaged token)
+    RAISES SecretStoreError instead of silently returning None.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        key_path: Optional[Path] = None,
+        *,
+        key: Optional[bytes] = None,
+    ):
+        if key is None and key_path is None:
+            raise SecretStoreError(
+                "FernetFileSecretStore requires a key file path or an "
+                "explicit key"
+            )
+        Fernet, InvalidToken = _fernet_module()
+        self._InvalidToken = InvalidToken
+        if key is None:
+            key = load_or_create_fernet_key(Path(key_path))
+        self.path = Path(path)
+        self.key_path = Path(key_path) if key_path is not None else None
+        self._key = key
+        try:
+            self._fernet = Fernet(key)
+        except Exception as exc:
+            raise SecretStoreError(
+                "Invalid Fernet key supplied to FernetFileSecretStore"
+            ) from exc
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _read(self) -> dict:
+        data = _read_json_strict(self.path)
+        if data and data.get("backend") != "fernet":
+            raise SecretStoreError(
+                f"Store file '{self.path}' was not written by "
+                f"FernetFileSecretStore (backend={data.get('backend')!r}). "
+                f"Refusing to mix backends."
+            )
+        secrets_map = data.get("secrets", {})
+        if not isinstance(secrets_map, dict):
+            raise StoreCorruptedError(
+                f"Store file '{self.path}' has unexpected secrets structure"
+            )
+        return data
+
+    def _write(self, secrets: dict[str, str]) -> None:
+        _atomic_write_json(self.path, {
+            "backend": "fernet",
+            "secrets": secrets,
+        })
+        _chmod_if_posix(self.path, 0o600)
+
+    def set_secret(self, key_id: str, secret: str) -> None:
+        if not secret:
+            raise ValueError("Refusing to store an empty secret")
+        data = self._read()
+        token = self._fernet.encrypt(secret.encode("utf-8")).decode("ascii")
+        secrets = dict(data.get("secrets", {}))
+        secrets[key_id] = token
+        self._write(secrets)
+
+    def get_secret(self, key_id: str) -> Optional[str]:
+        data = self._read()
+        token = data.get("secrets", {}).get(key_id)
+        if token is None:
+            return None
+        if not isinstance(token, str):
+            raise StoreCorruptedError(
+                f"Secret '{key_id}' in store '{self.path}' is not a string token"
+            )
+        try:
+            return self._fernet.decrypt(token.encode("ascii")).decode("utf-8")
+        except self._InvalidToken as exc:
+            raise SecretStoreError(
+                f"Failed to decrypt secret '{key_id}' in '{self.path}': "
+                f"wrong key or corrupted token."
+            ) from exc
+        except SecretStoreError:
+            raise
+        except Exception as exc:
+            raise SecretStoreError(
+                f"Failed to decode secret '{key_id}' in '{self.path}': {exc}"
+            ) from exc
+
+    def delete_secret(self, key_id: str) -> None:
+        data = self._read()
+        secrets = dict(data.get("secrets", {}))
+        if key_id in secrets:
+            del secrets[key_id]
+            self._write(secrets)
+
+
+def server_secret_store(
+    directory: Path, *, env: Optional[Mapping[str, str]] = None
+) -> SecretStore:
+    """Explicit SERVER backend: encrypted Fernet file store.
+
+    Key file: ``GEPA_STUDIO_SECRET_KEY_FILE`` when set, otherwise
+    ``directory / "secrets.key"``; the key is created when missing (0600).
+    Returns ``FernetFileSecretStore(directory / "secrets.json", key_path)``.
+    There is NO plaintext fallback under any condition.
+    """
+    environ = os.environ if env is None else env
+    directory = Path(directory)
+    raw_key_file = str(environ.get("GEPA_STUDIO_SECRET_KEY_FILE", "")).strip()
+    key_path = Path(raw_key_file) if raw_key_file else directory / "secrets.key"
+    key = load_or_create_fernet_key(key_path)
+    return FernetFileSecretStore(directory / "secrets.json", key_path, key=key)
+
+
 def default_secret_store(directory: Path) -> SecretStore:
     """Default backend: DPAPI on Windows; EXPLICIT choice elsewhere.
 
@@ -276,9 +498,10 @@ def default_secret_store(directory: Path) -> SecretStore:
     On other platforms NO backend is enabled automatically (revision 4):
     silently returning FileSecretStore would enable INSECURE plaintext
     without the caller's decision. This function RAISES instead; the caller
-    must choose a backend explicitly — FileSecretStore only as an explicit
-    dev/test opt-in, or a keyring/secrets-manager implementation of the
-    SecretStore protocol for server deployments.
+    must choose a backend explicitly — use server_secret_store(directory)
+    for the encrypted server backend (Fernet file store), FileSecretStore
+    only as an explicit dev/test opt-in, or a keyring/secrets-manager
+    implementation of the SecretStore protocol.
     """
     path = directory / "secrets.json"
     if _dpapi_available():
@@ -286,8 +509,9 @@ def default_secret_store(directory: Path) -> SecretStore:
     raise SecretStoreError(
         "No protected secret store is available on this platform: DPAPI "
         "requires Windows. Choose a SecretStore backend explicitly — "
-        "FileSecretStore is INSECURE plaintext and only allowed as an "
-        "explicit dev/test opt-in; for servers implement the SecretStore "
-        "protocol over an OS keyring or a secrets manager. No automatic "
-        "plaintext fallback is performed."
+        "server_secret_store(directory) provides the encrypted Fernet file "
+        "backend for server deployments; FileSecretStore is INSECURE "
+        "plaintext and only allowed as an explicit dev/test opt-in; a "
+        "keyring/secrets-manager implementation of the SecretStore protocol "
+        "is another option. No automatic plaintext fallback is performed."
     )
