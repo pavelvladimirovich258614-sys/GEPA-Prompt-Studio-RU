@@ -350,9 +350,12 @@ class TestS3ReservationLifecycle:
         provider, _, _ = make_provider(tmp_path, lambda req: chat_response())
         provider.chat([{"role": "user", "content": "hi"}])
         assert provider.tracker.reserved_cost_usd == 0.0
-        # Explicit extra release must not drive the counter negative
-        provider.tracker.release_reservation(999.0)
+        # Revision 4: reservations are identity-based (unique ids). Releasing
+        # an unknown or already finalized id is a no-op — it can never drive
+        # the counter negative or touch another request's reservation.
+        provider.tracker.release_reservation("unknown-or-finalized-id")
         assert provider.tracker.reserved_cost_usd == 0.0
+        assert provider.tracker.in_flight_calls == 0
 
     def test_async_cancellation_releases_reservation(self, tmp_path):
         started = asyncio.Event()

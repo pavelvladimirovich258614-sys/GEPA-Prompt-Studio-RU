@@ -27,14 +27,36 @@ Revision 3 fixes (independent review 2026-12-23):
 - MISSING USAGE: a success without provider usage is recorded with
   usage_confirmed=False → cost_state=UNKNOWN, cost_usd=None (not $0).
 - ERROR SANITIZATION: mapped errors are redacted of the API key and secret
-  header values, including exception chains.
+  header values, including exception chains. Revision 4: the mapped error is
+  raised WITHOUT chaining the unsanitized original (`raise ... from None`) —
+  the standard traceback and logging.exception never leak secrets through
+  __cause__/__context__; the mapped message already carries the redacted
+  chain summary (types, HTTP status, diagnostics).
 - CONTEXT WINDOW: optional approximate check of estimated prompt+completion
   tokens against config.context_window (clearly approximate).
+
+Revision 4 (independent review 2026-12-24):
+- MODEL BINDING: the instance is bound to ONE model; chat(model=...)/
+  achat(model=...) with a mismatching id are REFUSED instead of silently
+  reusing the bound model's price/limit (prices, budgets and limits are
+  resolved per concrete model at build time).
+- PER-ATTEMPT ACCOUNTING: every sent HTTP attempt is recorded individually
+  (sent attempts keep UNKNOWN billing; success of the last attempt never
+  erases it). check_attempt() re-checks attempt limits AND the unknown-cost
+  policy before EVERY attempt, so a retry after an unknown-billing failure
+  is refused under the default 'block' policy.
+- SCOPED RESERVATIONS: preflight reserves a call slot + tokens + estimated
+  cost scoped to (connection_id, model_id); parallel requests observe the
+  in-flight reservation (max_calls=1 lets only one request reach transport).
+- CANCELLATION: async cancellation records the in-flight request as
+  sent-UNKNOWN exactly once; repeated release is a no-op (unique
+  reservation ids).
 """
 
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import Optional, Sequence
 
 import httpx
@@ -47,7 +69,14 @@ from ..errors import (
     TimeoutError as ProviderTimeoutError,
 )
 from ..sanitize import sanitize_exception
-from ..types import AuthType, BudgetConfig, CostState, ModelRole, ProviderConfig
+from ..types import (
+    AuthType,
+    BudgetConfig,
+    BudgetExceededError,
+    CostState,
+    ModelRole,
+    ProviderConfig,
+)
 from .base import BaseProvider, ChatMessage
 
 try:
@@ -171,6 +200,7 @@ class OpenAICompatibleProvider(BaseProvider):
         context_window: Optional[int] = None,
         transport: Optional[httpx.BaseTransport] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
+        connection_id: Optional[str] = None,
     ):
         super().__init__(
             config,
@@ -179,6 +209,7 @@ class OpenAICompatibleProvider(BaseProvider):
             budget=budget,
             tracker=tracker,
             role=role,
+            connection_id=connection_id,
         )
         if not _OPENAI_AVAILABLE:
             raise ProviderError(
@@ -281,6 +312,15 @@ class OpenAICompatibleProvider(BaseProvider):
                 f"Timeout calling '{self.config.name}': {safe_message}",
                 provider=self.config.name, model=model,
             )
+        if status is not None and 400 <= status < 500:
+            # Client error (4xx other than 401/403/429): a deterministic
+            # rejection — retrying it would only spend more attempts on a
+            # doomed request. Not retryable.
+            return ProviderError(
+                f"Request rejected by '{self.config.name}' (status={status}): {safe_message}",
+                provider=self.config.name, model=model, status_code=status,
+                retryable=False,
+            )
         if isinstance(exc, APIError) or (status is not None and status >= 500):
             return ServerError(
                 f"Server error on '{self.config.name}' (status={status}): {safe_message}",
@@ -306,9 +346,37 @@ class OpenAICompatibleProvider(BaseProvider):
         params.update(kwargs)
         return params
 
-    def _preflight(self, messages: Sequence[ChatMessage], max_tokens: Optional[int]):
-        """Estimate cost/context and reserve budget BEFORE sending."""
+    def _resolve_model(self, model: Optional[str]) -> str:
+        """Resolve the model for this call (revision 4).
+
+        The provider instance is bound to ONE model: its price, spend limit
+        and status are resolved for that exact model at build time. A
+        mismatching model override is REFUSED instead of silently reusing
+        the bound model's tariff or bypassing the model's budget/disabled
+        state. To use another model, build a separate provider instance
+        (build_provider(..., model=...) / registry.create(..., model=...)).
+        """
+        if model is None or model == self.model:
+            return self.model
+        raise ProviderError(
+            f"Provider instance '{self.config.name}' is bound to model "
+            f"'{self.model}'; a call with model='{model}' is refused: prices, "
+            f"budgets and limits are resolved per concrete model, and an "
+            f"override must not inherit another model's tariff. Build a "
+            f"separate provider instance for the other model.",
+            provider=self.config.name, model=model,
+        )
+
+    def _preflight(self, messages: Sequence[ChatMessage], max_tokens: Optional[int],
+                   *, model: Optional[str] = None):
+        """Estimate cost/context and reserve budget BEFORE sending.
+
+        The reservation covers a call slot, token headroom and the estimated
+        cost (when the price of THIS model is known), scoped to this
+        connection and model — parallel calls observe it while in flight.
+        """
         from ..pricing import estimate_tokens
+        model = model or self.model
         completion_est = max_tokens or self.default_max_tokens or 256
         prompt_est, completion_est = estimate_tokens(messages, completion_est)
         if self.context_window is not None:
@@ -320,11 +388,12 @@ class OpenAICompatibleProvider(BaseProvider):
                     f"Approximate context check failed: estimated "
                     f"{prompt_est + completion_est} tokens > context_window "
                     f"{self.context_window} (estimate ~4 chars/token, approximate)",
-                    provider=self.config.name, model=self.model,
+                    provider=self.config.name, model=model,
                 )
         return self.tracker.preflight(
             prompt_est, completion_est,
             self.config.price_input_per_1m, self.config.price_output_per_1m,
+            connection_id=self.connection_id, model_id=model,
         )
 
     # ------------------------------------------------------------------
@@ -332,7 +401,7 @@ class OpenAICompatibleProvider(BaseProvider):
     # ------------------------------------------------------------------
 
     def _record_success(self, response, *, model: str, start: float,
-                        attempts: int, reservation) -> str:
+                        reservation, logical_call_id: str) -> str:
         usage = getattr(response, "usage", None)
         usage_confirmed = usage is not None and (
             getattr(usage, "prompt_tokens", None) is not None
@@ -346,26 +415,30 @@ class OpenAICompatibleProvider(BaseProvider):
             completion_tokens=completion_tokens,
             latency=self._now() - start,
             success=True,
-            attempts=attempts,
+            attempts=1,  # one record per HTTP attempt (revision 4)
             reservation=reservation,
             usage_confirmed=usage_confirmed,  # missing usage -> UNKNOWN, not $0
+            logical_call_id=logical_call_id,
         )
         return response.choices[0].message.content or ""
 
     def _record_failure(self, exc: Exception, *, model: str, start: float,
-                        attempts: int, reservation, sent: bool) -> None:
+                        reservation, sent: bool,
+                        logical_call_id: Optional[str] = None) -> None:
         """Record a failed call; sent requests get UNKNOWN cost (not free)."""
         if sent:
             self._record_usage(
                 model=model, prompt_tokens=0, completion_tokens=0,
                 latency=self._now() - start, success=False,
-                error_kind=type(exc).__name__, attempts=attempts,
+                error_kind=type(exc).__name__, attempts=1,
                 reservation=reservation, sent=True, usage_confirmed=False,
+                logical_call_id=logical_call_id,
             )
         else:
             self._record_not_sent(
                 model=model, latency=self._now() - start,
                 error_kind=type(exc).__name__, reservation=reservation,
+                logical_call_id=logical_call_id,
             )
 
     # ------------------------------------------------------------------
@@ -388,12 +461,12 @@ class OpenAICompatibleProvider(BaseProvider):
             wait_exponential,
         )
 
-        model = model or self.model
+        model = self._resolve_model(model)  # refuse foreign model ids (rev. 4)
         self.require_configured()  # fail fast on config errors, before any reservation
-        reservation = self._preflight(messages, max_tokens)  # raises before reserving
+        reservation = self._preflight(messages, max_tokens, model=model)  # call slot reserved
         start = self._now()
-        attempts = 0
-        sent = False
+        call_id = uuid.uuid4().hex  # groups this logical call's HTTP attempts
+        recorded = False  # a per-attempt record exists for this logical call
         try:
             client = self._get_sync_client()
             params = self._build_kwargs(model, max_tokens, temperature, kwargs)
@@ -405,24 +478,46 @@ class OpenAICompatibleProvider(BaseProvider):
                 reraise=True,
             )
             def _call():
-                nonlocal attempts, sent
-                self.tracker.check_attempt()  # per-attempt limits, incl. first
-                attempts += 1
-                sent = True
+                nonlocal recorded
+                # Per-attempt control BEFORE every attempt (incl. the first):
+                # attempt limits AND the unknown-cost policy (a sent-failed
+                # previous attempt stops the call under the default policy).
+                self.tracker.check_attempt(
+                    connection_id=self.connection_id, model_id=model,
+                )
                 try:
                     return client.chat.completions.create(
                         messages=list(messages), **params
                     )
                 except Exception as exc:
-                    raise self._map_error(exc, model) from exc
+                    mapped = self._map_error(exc, model)
+                    recorded = True
+                    # Record THIS sent attempt individually (revision 4):
+                    # its billing stays UNKNOWN — success of a later attempt
+                    # never erases it. `from None` keeps the unsanitized
+                    # original out of the visible traceback; the mapped
+                    # message already carries the redacted chain summary.
+                    self._record_usage(
+                        model=model, prompt_tokens=0, completion_tokens=0,
+                        latency=self._now() - start, success=False,
+                        error_kind=type(mapped).__name__, attempts=1,
+                        reservation=reservation, sent=True,
+                        usage_confirmed=False, logical_call_id=call_id,
+                    )
+                    raise mapped from None
 
             response = _call()
         except Exception as exc:
-            self._record_failure(exc, model=model, start=start,
-                                 attempts=attempts, reservation=reservation, sent=sent)
+            if not recorded:
+                # Nothing was sent for this logical call (client creation,
+                # parameter preparation or first-attempt budget refusal):
+                # not-sent audit entry; the reservation is finalized by it.
+                self._record_failure(exc, model=model, start=start,
+                                     reservation=reservation, sent=False,
+                                     logical_call_id=call_id)
             raise
         return self._record_success(response, model=model, start=start,
-                                    attempts=attempts, reservation=reservation)
+                                    reservation=reservation, logical_call_id=call_id)
 
     # ------------------------------------------------------------------
     # Async completion
@@ -444,12 +539,13 @@ class OpenAICompatibleProvider(BaseProvider):
             wait_exponential,
         )
 
-        model = model or self.model
+        model = self._resolve_model(model)  # refuse foreign model ids (rev. 4)
         self.require_configured()
-        reservation = self._preflight(messages, max_tokens)
+        reservation = self._preflight(messages, max_tokens, model=model)
         start = self._now()
-        attempts = 0
-        sent = False
+        call_id = uuid.uuid4().hex
+        recorded = False  # a per-attempt record exists for this logical call
+        sent = False  # an HTTP request may be in flight (cancellation window)
         try:
             client = self._get_async_client()
             params = self._build_kwargs(model, max_tokens, temperature, kwargs)
@@ -461,32 +557,52 @@ class OpenAICompatibleProvider(BaseProvider):
                 reraise=True,
             )
             async def _call():
-                nonlocal attempts, sent
-                self.tracker.check_attempt()
-                attempts += 1
+                nonlocal recorded, sent
+                self.tracker.check_attempt(
+                    connection_id=self.connection_id, model_id=model,
+                )
                 sent = True
                 try:
                     return await client.chat.completions.create(
                         messages=list(messages), **params
                     )
                 except Exception as exc:
-                    raise self._map_error(exc, model) from exc
+                    mapped = self._map_error(exc, model)
+                    recorded = True
+                    # Per-attempt record; unknown billing is never erased by
+                    # a later attempt (revision 4).
+                    self._record_usage(
+                        model=model, prompt_tokens=0, completion_tokens=0,
+                        latency=self._now() - start, success=False,
+                        error_kind=type(mapped).__name__, attempts=1,
+                        reservation=reservation, sent=True,
+                        usage_confirmed=False, logical_call_id=call_id,
+                    )
+                    raise mapped from None
 
             response = await _call()
         except asyncio.CancelledError:
-            # Cancellation: release/record exactly once, then propagate.
-            self._record_failure(
-                ProviderError("cancelled", provider=self.config.name, model=model),
-                model=model, start=start, attempts=attempts,
-                reservation=reservation, sent=sent,
-            )
+            # Cancellation: if a request was in flight, its outcome (and
+            # billing) is unknown — recorded as UNKNOWN, never free. If
+            # nothing was sent, a not-sent audit entry. Either way the
+            # reservation is finalized exactly once; no double record when a
+            # previous attempt already recorded itself.
+            if not recorded:
+                self._record_failure(
+                    ProviderError("cancelled", provider=self.config.name, model=model),
+                    model=model, start=start,
+                    reservation=reservation, sent=sent,
+                    logical_call_id=call_id,
+                )
             raise
         except Exception as exc:
-            self._record_failure(exc, model=model, start=start,
-                                 attempts=attempts, reservation=reservation, sent=sent)
+            if not recorded:
+                self._record_failure(exc, model=model, start=start,
+                                     reservation=reservation, sent=False,
+                                     logical_call_id=call_id)
             raise
         return self._record_success(response, model=model, start=start,
-                                    attempts=attempts, reservation=reservation)
+                                    reservation=reservation, logical_call_id=call_id)
 
     # ------------------------------------------------------------------
     # Model listing — same unified pre-send control as generation
@@ -503,26 +619,45 @@ class OpenAICompatibleProvider(BaseProvider):
         reservation = self.tracker.preflight(
             0, 0,
             self.config.price_input_per_1m, self.config.price_output_per_1m,
+            connection_id=self.connection_id, model_id=self.model,
         )
         start = self._now()
+        call_id = uuid.uuid4().hex
         sent = False
         try:
             client = self._get_sync_client()
-            self.tracker.check_attempt()
+            self.tracker.check_attempt(
+                connection_id=self.connection_id, model_id=self.model,
+            )
             sent = True
             response = client.models.list()
         except Exception as exc:
-            mapped = exc if isinstance(exc, ProviderError) else self._map_error(exc, self.model)
-            self._record_failure(mapped, model=self.model, start=start,
-                                 attempts=1 if sent else 0,
-                                 reservation=reservation, sent=sent)
-            raise mapped from exc
+            if isinstance(exc, BudgetExceededError):
+                mapped = exc  # budget/policy errors keep their type
+            else:
+                mapped = self._map_error(exc, self.model)
+            if sent:
+                self._record_usage(
+                    model=self.model, prompt_tokens=0, completion_tokens=0,
+                    latency=self._now() - start, success=False,
+                    error_kind=type(mapped).__name__, attempts=1,
+                    reservation=reservation, sent=True, usage_confirmed=False,
+                    logical_call_id=call_id,
+                )
+            else:
+                self._record_not_sent(
+                    model=self.model, latency=self._now() - start,
+                    error_kind=type(mapped).__name__,
+                    reservation=reservation, logical_call_id=call_id,
+                )
+            raise mapped from None  # no unsanitized chain in the traceback
         ids = sorted(m.id for m in response.data)
         self._record_usage(
             model=self.model, prompt_tokens=0, completion_tokens=0,
             latency=self._now() - start, success=True, attempts=1,
             reservation=reservation, usage_confirmed=False,
             billable=False,  # declared non-billable metadata call (not verified)
+            logical_call_id=call_id,
         )
         return ids
 
@@ -531,32 +666,51 @@ class OpenAICompatibleProvider(BaseProvider):
         reservation = self.tracker.preflight(
             0, 0,
             self.config.price_input_per_1m, self.config.price_output_per_1m,
+            connection_id=self.connection_id, model_id=self.model,
         )
         start = self._now()
+        call_id = uuid.uuid4().hex
         sent = False
         try:
             client = self._get_async_client()
-            self.tracker.check_attempt()
+            self.tracker.check_attempt(
+                connection_id=self.connection_id, model_id=self.model,
+            )
             sent = True
             response = await client.models.list()
         except asyncio.CancelledError:
             self._record_failure(
                 ProviderError("cancelled", provider=self.config.name, model=self.model),
-                model=self.model, start=start, attempts=1 if sent else 0,
-                reservation=reservation, sent=sent,
+                model=self.model, start=start,
+                reservation=reservation, sent=sent, logical_call_id=call_id,
             )
             raise
         except Exception as exc:
-            mapped = exc if isinstance(exc, ProviderError) else self._map_error(exc, self.model)
-            self._record_failure(mapped, model=self.model, start=start,
-                                 attempts=1 if sent else 0,
-                                 reservation=reservation, sent=sent)
-            raise mapped from exc
+            if isinstance(exc, BudgetExceededError):
+                mapped = exc  # budget/policy errors keep their type
+            else:
+                mapped = self._map_error(exc, self.model)
+            if sent:
+                self._record_usage(
+                    model=self.model, prompt_tokens=0, completion_tokens=0,
+                    latency=self._now() - start, success=False,
+                    error_kind=type(mapped).__name__, attempts=1,
+                    reservation=reservation, sent=True, usage_confirmed=False,
+                    logical_call_id=call_id,
+                )
+            else:
+                self._record_not_sent(
+                    model=self.model, latency=self._now() - start,
+                    error_kind=type(mapped).__name__,
+                    reservation=reservation, logical_call_id=call_id,
+                )
+            raise mapped from None  # no unsanitized chain in the traceback
         ids = sorted(m.id for m in response.data)
         self._record_usage(
             model=self.model, prompt_tokens=0, completion_tokens=0,
             latency=self._now() - start, success=True, attempts=1,
             reservation=reservation, usage_confirmed=False,
             billable=False,  # declared non-billable metadata call (not verified)
+            logical_call_id=call_id,
         )
         return ids

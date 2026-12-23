@@ -219,15 +219,17 @@ class TestEnhancedBudget:
 
     def test_preflight_reserves_and_record_releases(self):
         tracker = CostTracker(budget=BudgetConfig(max_cost_usd=1.0))
-        estimate = tracker.preflight(100, 100, 1.0, 2.0)
-        assert estimate == pytest.approx(0.0003)
+        # Revision 4: preflight returns a unique Reservation (identity-based,
+        # exactly-once release), not a float amount.
+        reservation = tracker.preflight(100, 100, 1.0, 2.0)
+        assert reservation.cost_usd == pytest.approx(0.0003)
         assert tracker.reserved_cost_usd == pytest.approx(0.0003)
         from gepa_studio.types import CostState, UsageRecord
         tracker.record(UsageRecord(
             provider="p", model="m", role=None, prompt_tokens=100,
             completion_tokens=100, cost_usd=0.0003, latency_seconds=0.1,
             success=True, cost_state=CostState.CONFIRMED,
-        ), reservation=estimate)
+        ), reservation=reservation)
         assert tracker.reserved_cost_usd == 0.0
         assert tracker.total_cost_usd == pytest.approx(0.0003)
 
@@ -239,7 +241,10 @@ class TestEnhancedBudget:
     def test_unknown_cost_allow_policy(self):
         tracker = CostTracker(budget=BudgetConfig(unknown_cost_policy="allow"))
         result = tracker.preflight(100, 100, None, None)
-        assert result is None  # proceeds, but cost will be recorded as None
+        # Revision 4: every allowed call reserves a call slot; an unknown
+        # price yields a reservation with cost_usd=None (unknown, not free).
+        assert result.cost_usd is None
+        assert tracker.in_flight_calls == 1
 
     def test_per_call_cap(self):
         tracker = CostTracker(budget=BudgetConfig(

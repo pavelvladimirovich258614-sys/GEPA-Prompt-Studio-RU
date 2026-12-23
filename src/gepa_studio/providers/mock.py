@@ -43,6 +43,7 @@ class MockProvider(BaseProvider):
         fail_with: Optional[str] = None,
         fail_times: int = 10**9,
         models: Optional[list[str]] = None,
+        connection_id: Optional[str] = None,
     ):
         cfg = config or ProviderConfig(
             name="mock",
@@ -52,7 +53,7 @@ class MockProvider(BaseProvider):
         )
         super().__init__(
             cfg, api_key=api_key, model=model, budget=budget,
-            tracker=tracker, role=role,
+            tracker=tracker, role=role, connection_id=connection_id,
         )
         self.response_text = response_text
         self._prompt_tokens = prompt_tokens
@@ -67,6 +68,7 @@ class MockProvider(BaseProvider):
         reservation = self.tracker.preflight(
             0, 0,
             self.config.price_input_per_1m, self.config.price_output_per_1m,
+            connection_id=self.connection_id, model_id=self.model,
         )
         self._record_usage(
             model=self.model, prompt_tokens=0, completion_tokens=0,
@@ -104,12 +106,13 @@ class MockProvider(BaseProvider):
         )
         return self.response_text
 
-    def _preflight(self, messages: Sequence[ChatMessage]) -> Optional[float]:
+    def _preflight(self, messages: Sequence[ChatMessage]):
         from ..pricing import estimate_tokens
         prompt_est, completion_est = estimate_tokens(messages, self._completion_tokens)
         return self.tracker.preflight(
             prompt_est, completion_est,
             self.config.price_input_per_1m, self.config.price_output_per_1m,
+            connection_id=self.connection_id, model_id=self.model,
         )
 
     async def achat(

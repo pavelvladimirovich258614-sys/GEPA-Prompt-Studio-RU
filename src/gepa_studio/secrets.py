@@ -18,8 +18,10 @@ Owner requirements (2026-12-23):
 
 Backends:
 - DpapiSecretStore  — Windows DPAPI (CurrentUser scope). Default on Windows.
-- FileSecretStore   — plaintext JSON. Explicit opt-in only (tests, non-Windows
-  dev). Marked INSECURE in its docstring and in the file header.
+- FileSecretStore   — plaintext JSON. Explicit opt-in only (tests, local dev).
+  Marked INSECURE in its docstring and in the file header. Never chosen
+  automatically: on platforms without DPAPI, default_secret_store() RAISES
+  and the caller must pick a backend explicitly (revision 4).
 """
 
 from __future__ import annotations
@@ -266,14 +268,26 @@ class FileSecretStore:
 
 
 def default_secret_store(directory: Path) -> SecretStore:
-    """Default backend: DPAPI on Windows; explicit plaintext elsewhere.
+    """Default backend: DPAPI on Windows; EXPLICIT choice elsewhere.
 
-    On Windows a DPAPI failure RAISES — there is no silent plaintext
-    fallback. On non-Windows the caller must choose a backend explicitly;
-    this function returns FileSecretStore only when DPAPI is unavailable
-    AND the caller accepted the plaintext default by calling this function.
+    On Windows the default is DpapiSecretStore (OS-encrypted, CurrentUser
+    scope); a DPAPI failure RAISES — there is no silent plaintext fallback.
+
+    On other platforms NO backend is enabled automatically (revision 4):
+    silently returning FileSecretStore would enable INSECURE plaintext
+    without the caller's decision. This function RAISES instead; the caller
+    must choose a backend explicitly — FileSecretStore only as an explicit
+    dev/test opt-in, or a keyring/secrets-manager implementation of the
+    SecretStore protocol for server deployments.
     """
     path = directory / "secrets.json"
     if _dpapi_available():
         return DpapiSecretStore(path)
-    return FileSecretStore(path)
+    raise SecretStoreError(
+        "No protected secret store is available on this platform: DPAPI "
+        "requires Windows. Choose a SecretStore backend explicitly — "
+        "FileSecretStore is INSECURE plaintext and only allowed as an "
+        "explicit dev/test opt-in; for servers implement the SecretStore "
+        "protocol over an OS keyring or a secrets manager. No automatic "
+        "plaintext fallback is performed."
+    )

@@ -41,6 +41,7 @@ class BaseProvider(ABC):
         budget: Optional[BudgetConfig] = None,
         tracker: Optional[CostTracker] = None,
         role: Optional[ModelRole] = None,
+        connection_id: Optional[str] = None,
     ):
         self.config = config
         self.api_key = api_key
@@ -48,6 +49,10 @@ class BaseProvider(ABC):
         self.budget = budget or BudgetConfig()
         self.tracker = tracker or CostTracker(budget=self.budget)
         self.role = role
+        # Owning connection id (set by the factory for saved connections).
+        # Records carry it so scoped budgets (connection/model) can count
+        # only their own usage.
+        self.connection_id = connection_id
         self._verified: set[Modality] = set()
 
     # ------------------------------------------------------------------
@@ -142,18 +147,22 @@ class BaseProvider(ABC):
         success: bool,
         error_kind: Optional[str] = None,
         attempts: int = 1,
-        reservation: Optional[float] = None,
+        reservation=None,
         usage_confirmed: bool = True,
         sent: bool = True,
         cost_state: Optional[CostState] = None,
         billable: bool = True,
+        logical_call_id: Optional[str] = None,
     ) -> UsageRecord:
-        """Record one executed call.
+        """Record one metered record (one HTTP attempt since revision 4).
 
         Revision 3: a successful response WITHOUT provider usage is never
         recorded as 0 tokens / $0. When usage is not confirmed, cost_state
         is UNKNOWN and cost_usd is None (unknown, not free) — even when
         prices are known, because the token counts themselves are unknown.
+        Revision 4: records carry connection_id and logical_call_id so
+        scoped budgets can count only their own usage and max_calls counts
+        logical calls, not HTTP attempts.
         """
         if cost_state is None:
             if not sent:
@@ -193,12 +202,14 @@ class BaseProvider(ABC):
             cost_state=cost_state,
             sent=sent,
             billable=billable,
+            connection_id=self.connection_id,
+            logical_call_id=logical_call_id,
         )
         self.tracker.record(record, reservation=reservation)
         return record
 
     def _record_not_sent(self, *, model: str, latency: float, error_kind: str,
-                         reservation: Optional[float] = None) -> UsageRecord:
+                         reservation=None, logical_call_id: Optional[str] = None) -> UsageRecord:
         """Audit entry for a request that never left the process.
 
         Kept separate from executed calls: sent=False, cost UNKNOWN, and it
@@ -218,6 +229,8 @@ class BaseProvider(ABC):
             cost_state=CostState.UNKNOWN,
             sent=False,
             billable=False,  # nothing was sent; never billable
+            connection_id=self.connection_id,
+            logical_call_id=logical_call_id,
         )
         self.tracker.record(record, reservation=reservation)
         return record

@@ -176,9 +176,62 @@ class ConnectionStore:
     # ------------------------------------------------------------------
 
     def _read_all(self) -> dict[str, dict]:
+        """Read ALL records with STRICT structural validation (revision 4).
+
+        Every entry must be a complete, valid connection record: a record
+        that is not an object, has an id mismatch, unknown fields, wrong
+        types or fails ConnectionConfig.validate() is CORRUPTION — it raises
+        StoreCorruptedError. Records are never silently dropped by a filter
+        (a dropped record would let the next write overwrite it: data loss).
+        """
         data = _read_json_strict(self.config_path)
-        # strip store metadata keys if present
-        return {k: v for k, v in data.items() if isinstance(v, dict) and "name" in v}
+        if not isinstance(data, dict):
+            raise StoreCorruptedError(
+                f"Store file '{self.config_path}' has unexpected structure"
+            )
+        for cid, d in data.items():
+            self._validate_stored_record(cid, d)
+        return data
+
+    def _validate_stored_record(self, cid: str, d) -> None:
+        if not isinstance(d, dict):
+            raise StoreCorruptedError(
+                f"Connection record '{cid}' is not an object; the store is "
+                f"structurally corrupted. Refusing to drop it (a later write "
+                f"would silently overwrite the data)."
+            )
+        known = set(ConnectionConfig.__dataclass_fields__)
+        unknown = set(d) - known
+        if unknown:
+            raise StoreCorruptedError(
+                f"Connection record '{cid}' has unknown fields {sorted(unknown)}; "
+                f"the store is structurally corrupted or was written by an "
+                f"incompatible version."
+            )
+        if d.get("id") != cid:
+            raise StoreCorruptedError(
+                f"Connection record key '{cid}' does not match its id "
+                f"{d.get('id')!r}"
+            )
+        if not isinstance(d.get("name"), str) or not d["name"].strip():
+            raise StoreCorruptedError(
+                f"Connection record '{cid}' has an empty or non-string name"
+            )
+        if not isinstance(d.get("base_url"), str):
+            raise StoreCorruptedError(
+                f"Connection record '{cid}' has a non-string base_url"
+            )
+        try:
+            cfg = self._from_dict(d)
+            problems = cfg.validate()
+        except (TypeError, ValueError, KeyError) as exc:
+            raise StoreCorruptedError(
+                f"Connection record '{cid}' is invalid: {exc}"
+            ) from exc
+        if problems:
+            raise StoreCorruptedError(
+                f"Connection record '{cid}' is invalid: {'; '.join(problems)}"
+            )
 
     def _write_all(self, data: dict[str, dict]) -> None:
         _atomic_write_json(self.config_path, data)

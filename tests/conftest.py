@@ -1,14 +1,19 @@
 """Pytest configuration: make src/ importable without installation.
 
-Revision 3: tmp_path is overridden to allocate under the PROJECT directory
-(D:\\GEPA-Prompt-Studio-RU\\.test_tmp) because the reviewing environment had
-Windows rights issues with the system temp directory. This changes TEST
-INFRSTRUCTURE ONLY — application logic is untouched. The directory is
-gitignored.
+Revision 4: tmp_path is allocated DIRECTLY under the project directory
+(D:\\GEPA-Prompt-Studio-RU\\.test_tmp) — the system temp directory is never
+touched (the reviewing environment had Windows rights issues there). This
+changes TEST INFRASTRUCTURE ONLY — application logic is untouched.
+
+Uniqueness: each directory combines the sanitized test name, a per-session
+counter and a random suffix; no directory of another run is ever deleted
+(.test_tmp is gitignored and cleaned manually).
 """
 
-import shutil
+import itertools
+import re
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -20,15 +25,18 @@ if str(SRC) not in sys.path:
 PROJECT_ROOT = Path(__file__).parent.parent
 TEST_TMP_ROOT = PROJECT_ROOT / ".test_tmp"
 
+_case_counter = itertools.count(1)
+
 
 @pytest.fixture
-def tmp_path(tmp_path_factory) -> Path:
-    """Project-local temporary directory (D: drive, no C: rights needed)."""
+def tmp_path(request) -> Path:
+    """Project-local temporary directory, created directly on D:.
+
+    No tmp_path_factory.mktemp() call — the system temp directory is not
+    used at all. Never deletes anything outside this very directory.
+    """
     TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
-    base = tmp_path_factory.mktemp("case", numbered=True)
-    # tmp_path_factory still uses system temp; relocate under the project.
-    target = TEST_TMP_ROOT / base.name
-    if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
-    shutil.move(str(base), str(target))
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", request.node.name)[:60]
+    target = TEST_TMP_ROOT / f"{slug}-{next(_case_counter):04d}-{uuid.uuid4().hex[:8]}"
+    target.mkdir(parents=True)
     return target

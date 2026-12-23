@@ -175,7 +175,14 @@ class RoleAssignment:
 
 @dataclass
 class UsageRecord:
-    """One metered API call."""
+    """One metered record.
+
+    Since revision 4 a record represents ONE HTTP attempt (retry attempts
+    are recorded individually — success of the last attempt does not erase
+    the billing uncertainty of earlier sent attempts). Logical calls are
+    grouped by `logical_call_id`; limit semantics (max_calls) count logical
+    calls, not HTTP attempts.
+    """
 
     provider: str
     model: str
@@ -186,11 +193,13 @@ class UsageRecord:
     latency_seconds: float
     success: bool
     error_kind: Optional[str] = None
-    attempts: int = 1  # HTTP attempts incl. retries; retries may be billed by provider
+    attempts: int = 1  # HTTP attempts represented by this record (1 = one attempt)
     cost_state: CostState = CostState.UNKNOWN  # default: never assume confirmed
     sent: bool = True  # False = request never left the process (pre-send failure)
     billable: bool = True  # False = declared non-billable auxiliary (e.g. GET /models);
                            # declared, not verified — provider invoice prevails
+    connection_id: Optional[str] = None  # owning connection (for scoped budgets)
+    logical_call_id: Optional[str] = None  # groups HTTP attempts of one logical call
 
 
 @dataclass
@@ -218,6 +227,17 @@ class BudgetConfig:
     # Optional cap on HTTP attempts (retries included), counted separately
     # from logical calls.
     max_attempts: Optional[int] = None
+    # Budget SCOPE (revision 4). Both None = run scope (counts everything the
+    # tracker sees). scope_connection_id restricts counting to records of one
+    # connection; scope_model_id further restricts to one model of that
+    # connection. Scoped budgets are enforced SIMULTANEOUSLY with the run
+    # budget; a connection/model limit can never be consumed by another
+    # connection/model.
+    scope_connection_id: Optional[str] = None
+    scope_model_id: Optional[str] = None
+
+    def scope_key(self) -> tuple[Optional[str], Optional[str]]:
+        return (self.scope_connection_id, self.scope_model_id)
 
     def __post_init__(self):
         for name in ("max_cost_usd", "max_estimated_cost_per_call_usd"):

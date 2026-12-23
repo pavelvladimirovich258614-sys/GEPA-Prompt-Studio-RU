@@ -164,6 +164,13 @@ class ModelRegistry:
         return path
 
     def load(self, path: Optional[Path] = None) -> None:
+        """Load the registry from disk (revision 4: validate-then-swap).
+
+        The new data is FULLY validated into a separate dict first; the
+        current in-memory state is replaced only after every entry parsed
+        successfully. A corrupted entry raises and leaves the existing
+        registry untouched (no partially cleared state).
+        """
         path = path or self.storage_path
         if path is None:
             raise ValueError("no storage path configured")
@@ -177,10 +184,32 @@ class ModelRegistry:
             ) from exc
         if not isinstance(data, dict) or "models" not in data:
             raise ValueError(f"Model registry file '{path}' has unexpected structure")
-        self._models = {}
-        for d in data["models"]:
-            entry = ModelEntry.from_dict(d)
-            self._models[self._key(entry.connection_id, entry.model_id)] = entry
+        models_raw = data["models"]
+        if not isinstance(models_raw, list):
+            raise ValueError(
+                f"Model registry file '{path}': 'models' must be a list, "
+                f"got {type(models_raw).__name__}"
+            )
+        new_models: dict[tuple[str, str], ModelEntry] = {}
+        for i, d in enumerate(models_raw):
+            if not isinstance(d, dict):
+                raise ValueError(
+                    f"Model registry file '{path}': entry #{i} is not an object"
+                )
+            try:
+                entry = ModelEntry.from_dict(d)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Model registry file '{path}': entry #{i} is invalid: {exc}"
+                ) from exc
+            key = self._key(entry.connection_id, entry.model_id)
+            if key in new_models:
+                raise ValueError(
+                    f"Model registry file '{path}': duplicate entry for {key}"
+                )
+            new_models[key] = entry
+        # Full validation succeeded — only now replace the state.
+        self._models = new_models
 
     # ------------------------------------------------------------------
     # Model management

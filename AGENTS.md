@@ -52,9 +52,9 @@
 - Учёт ВСЕХ вызовов: генерация, рефлексия, оценка, retry-попытки (`attempts`), auxiliary (list_models).
 - Не заявлять «гарантированный жёсткий лимит»: при параллельных/уже отправленных запросах он невозможен; резервирования только сужают окно превышения.
 - Автоматическое переключение на платные резервные модели ЗАПРЕЩЕНО без явного одобрения пользователя (`FailoverPolicy`, default deny).
-- Ключи — только через `SecretStore` (`.gepa_studio/secrets.json`, gitignored). На Windows default — **DpapiSecretStore** (шифрование ОС, без silent fallback); `FileSecretStore` (plaintext) — только явный opt-in для dev/test. Никакого localStorage, никогда не логировать и не коммитить ключи. Секретные HTTP-заголовки — тоже через SecretStore (в конфиге только ссылки); неизвестные заголовки не считаются безопасными без явной отметки `safe_header_names`.
+- Ключи — только через `SecretStore` (`.gepa_studio/secrets.json`, gitignored). На Windows default — **DpapiSecretStore** (шифрование ОС, без silent fallback); на платформах без DPAPI `default_secret_store()` БРОСАЕТ ошибку — plaintext `FileSecretStore` только явным opt-in для dev/test (rev. 4), автоматического fallback нет. Никакого localStorage, никогда не логировать и не коммитить ключи. Секретные HTTP-заголовки — тоже через SecretStore (в конфиге только ссылки); неизвестные заголовки не считаются безопасными без явной отметки `safe_header_names`. Очищенные ошибки поднимаются `raise ... from None` — секрет не возвращается через __cause__/__context__ в traceback/logging (rev. 4). Хранилища: строгая структурная валидация записей и atomic-записи; повреждение → явная ошибка, не молча пустое хранилище (rev. 4).
 - Цены привязаны к КОНКРЕТНОЙ модели (`MODEL_PRICES` + provenance source/date); смена Model ID не наследует цену; неизвестная цена блокирует платный вызов по умолчанию. Declared-цена ≠ verified billing.
-- Бюджеты применяются одновременно: run + connection + model (`CostTracker.extra_budgets`); внешний tracker не отменяет ни один. Missing usage никогда не записывается как $0 (CostState.UNKNOWN).
+- Бюджеты применяются одновременно и СКОУПИРОВАНО (rev. 4): run (весь tracker) + connection (scope_connection_id) + model (connection+model); лимит одного подключения/модели не расходуется другими; повторное подключение бюджета того же скоупа ЗАМЕНЯЕТ прежний (без дублей); внешний tracker не отменяет ни один. preflight резервирует слот логического вызова + токены АТОМАРНО — параллельные запросы не обходят max_calls (in-flight учитывается). Резерв — уникальный `Reservation` (exactly-once release по id; по сумме — удалено). Missing usage никогда не записывается как $0 (CostState.UNKNOWN); каждая отправленная HTTP-попытка — отдельная запись (sent-провал → UNKNOWN, не бесплатно); при default `unknown_cost_policy="block"` повтор после sent-провала отклоняется политикой UNKNOWN.
 - Подключения пользователей — объекты `ConnectionStore` (CRUD), а НЕ env-переопределения. `.env` остаётся способом конфигурации для разработчиков/сервера.
 - Живой тест GEPA отложен владельцем до реализации UI-раздела; скрипт `scripts/live_test_gepa.py` сохранён. Платных вызовов без явного разрешения не делать.
 
@@ -72,7 +72,7 @@ D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение (не коммитить)
 ├── docs\                   # Документация (вкл. research/ — сырые материалы)
 ├── src\gepa_studio\        # Код студии: Provider Manager, профили, стратегии
-├── tests\                  # Тесты (pytest, 99 шт.)
+├── tests\                  # Тесты (pytest, 242 шт.)
 ├── gepa-official\          # Клон GEPA для изучения (не коммитить)
 ├── .env.example            # Шаблон переменных окружения
 ├── .gitignore
@@ -236,7 +236,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **208 passed** (43 — ЭТАП 1, 165 — ЭТАП 2 incl. 48 регрессионных тестов rev. 3).
+Ожидаемый результат: **242 passed** (43 — ЭТАП 1, 165 — ЭТАП 2 rev. 1–3, 34 — регрессионные rev. 4).
 
 ---
 
