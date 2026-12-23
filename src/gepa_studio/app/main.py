@@ -3,11 +3,20 @@
 Security model (LOCAL-ONLY app):
 
 - uvicorn binds to 127.0.0.1 ONLY (see __main__.py; never 0.0.0.0);
-- every mutating request (POST/PATCH/PUT/DELETE) must carry the header
-  ``X-Studio-Request: 1``; when Origin or Referer is present it must point
-  to this very local app (http, host 127.0.0.1/localhost, the app port) —
-  CSRF-style protection for the localhost UI. No CORS headers are emitted.
-- GET never mutates data and needs no special headers.
+- EVERY request — reads (GET, static files) included — must name this
+  machine in the ``Host`` header: it is mandatory (HTTP/1.1) and its
+  hostname must be exactly ``127.0.0.1`` or ``localhost`` (case-
+  insensitive). The port is NOT compared with the configured one (a
+  dynamically bound port is valid). This blocks DNS-rebinding style
+  READ access from hostile pages (defect fix 2026-12-24: GET used to be
+  served to any Host);
+- every mutating request (POST/PATCH/PUT/DELETE) must additionally carry
+  the header ``X-Studio-Request: 1``; when Origin or Referer is present it
+  must point to this very local app (http, host 127.0.0.1/localhost, the
+  request's own host:port) — CSRF-style protection for the localhost UI.
+  No CORS headers are emitted.
+- GET never mutates data; apart from the Host header it needs no special
+  headers.
 - Errors are short sanitized Russian messages: ``{"detail": "..."}`` — no
   exception internals, no keys, no connection configs (sanitize rules).
 - Live provider calls are DISABLED in this build: selecting a real
@@ -28,7 +37,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import gepa_studio
@@ -73,6 +82,39 @@ MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 MODES = ("QUICK", "PRO", "DEEP")
 RUN_ROLES = ("task", "reflection", "evaluator")
 MAX_RAW_REQUEST_LENGTH = 50_000
+
+#: Host header names allowed for EVERY request (reads included): the local
+#: app is bound to 127.0.0.1 only, and a foreign Host (DNS-rebinding style)
+#: must never be served. Exact names only, case-insensitive.
+ALLOWED_HOST_NAMES = frozenset({"127.0.0.1", "localhost"})
+
+#: Connection PATCH: fields that MAY be explicitly cleared with null —
+#: genuinely optional limits/settings (defect fix 2026-12-24: null used to
+#: be silently skipped, so a limit could never be removed). auth_header_name
+#: is re-validated by ConnectionConfig afterwards (custom_header requires a
+#: name).
+PATCH_CLEARABLE_FIELDS = frozenset({
+    "max_cost_usd", "max_calls", "price_input_per_1m", "price_output_per_1m",
+    "temperature", "max_tokens", "context_window", "max_retries",
+    "auth_header_name",
+})
+
+#: Connection PATCH: mandatory fields — an explicit null is rejected (400).
+PATCH_REQUIRED_FIELDS = frozenset({
+    "name", "provider", "base_url", "default_model", "auth_type", "enabled",
+})
+
+#: Russian field titles for PATCH null-rejection messages.
+PATCH_FIELD_TITLES_RU = {
+    "name": "название подключения",
+    "provider": "провайдер",
+    "base_url": "базовый URL",
+    "default_model": "модель по умолчанию",
+    "auth_type": "тип авторизации",
+    "enabled": "признак активности (enabled)",
+    "timeout_seconds": "таймаут",
+    "safe_headers": "безопасные заголовки (safe_headers)",
+}
 
 #: Roles actually used by each mode (contract A): QUICK makes no model calls
 #: by default; PRO drives GEPA reflection; DEEP executes and evaluates.
@@ -167,6 +209,10 @@ def create_app(
     connections = ConnectionStore(
         root=resolved_dir.parent,
         secret_store=secret_store or default_secret_store(resolved_dir),
+        # Isolation (defect fix 2026-12-24): the connections/secrets dir is
+        # THIS app's data_dir — never the shared <parent>/.gepa_studio,
+        # which two apps with sibling data dirs would have collided in.
+        directory=resolved_dir,
     )
     model_registry = ModelRegistry(storage_path=resolved_dir / "models.json")
     tasks_service = TaskPreparationService()
@@ -195,19 +241,35 @@ def create_app(
     )
     app.state.context = context
 
+    # Manual model management routes (stabilization block): implemented in
+    # models_api.py against the existing ModelRegistry; registered after the
+    # context is set so endpoints always see it. (Coordinator integration.)
+    from .models_api import register_models_routes
+
+    register_models_routes(app)
+
     # ------------------------------------------------------------------
     # Local CSRF protection: origin check + X-Studio-Request header
     # ------------------------------------------------------------------
 
     @app.middleware("http")
     async def local_csrf_guard(request: Request, call_next):
+        # Host check for EVERY request (defect fix 2026-12-24): reads used to
+        # be served to any Host, which allowed DNS-rebinding style reading of
+        # local studio data from hostile pages. Host is mandatory (HTTP/1.1)
+        # and its hostname must be THIS machine's loopback.
+        host_header = request.headers.get("host", "")
+        if not _host_allowed(host_header):
+            return JSONResponse(status_code=403, content={"detail": (
+                "Запрос отклонён: недопустимый адрес (Host). "
+                "Разрешены только 127.0.0.1 и localhost."
+            )})
         if request.method in MUTATING_METHODS:
             # The authoritative comparison target is the request's own Host
             # header (the actual host:port the client used), NOT the
             # configured port: with a dynamically bound port (or a launcher
             # override) they can differ, and a valid same-origin request
             # would be wrongly rejected.
-            host_header = request.headers.get("host", "")
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
             if origin is not None and not _same_origin(origin, host_header):
@@ -689,11 +751,17 @@ def create_app(
         return {"connections": items}
 
     class ConnectionBody(BaseModel):
+        # Unknown fields are REJECTED (defect fix 2026-12-24: they used to be
+        # silently ignored, hiding typos from the user). Pydantic's 422 is
+        # translated into 400 with a Russian message by the handler below.
+        model_config = ConfigDict(extra="forbid")
+
         name: str
         provider: str = "custom"
         base_url: str = ""
         default_model: str = ""
         auth_type: str = "bearer"
+        auth_header_name: Optional[str] = None
         api_key: Optional[str] = None
         secret_headers: Optional[dict[str, str]] = None
         safe_headers: Optional[dict[str, str]] = None
@@ -728,11 +796,15 @@ def create_app(
         return _connection_item(ctx, created.id)
 
     class ConnectionPatchBody(BaseModel):
+        # Unknown fields are REJECTED (same as ConnectionBody).
+        model_config = ConfigDict(extra="forbid")
+
         name: Optional[str] = None
         provider: Optional[str] = None
         base_url: Optional[str] = None
         default_model: Optional[str] = None
         auth_type: Optional[str] = None
+        auth_header_name: Optional[str] = None
         safe_headers: Optional[dict[str, str]] = None
         max_cost_usd: Optional[float] = None
         max_calls: Optional[int] = None
@@ -749,22 +821,32 @@ def create_app(
     def api_patch_connection(connection_id: str, body: ConnectionPatchBody, request: Request):
         ctx: AppContext = request.app.state.context
         _reject_demo_connection(ctx, connection_id)
-        fields: dict[str, Any] = {}
-        simple = (
-            "name", "provider", "base_url", "default_model", "max_cost_usd",
-            "max_calls", "price_input_per_1m", "price_output_per_1m",
-            "temperature", "max_tokens", "timeout_seconds", "max_retries",
-            "context_window", "enabled",
-        )
         data = body.model_dump(exclude_unset=True)
-        for key in simple:
-            if key in data and data[key] is not None:
-                fields[key] = data[key]
-        if data.get("auth_type") is not None:
-            fields["auth_type"] = _parse_auth_type(data["auth_type"])
-        if data.get("safe_headers") is not None:
-            fields["extra_headers"] = dict(data["safe_headers"])
-            fields["safe_header_names"] = list(data["safe_headers"].keys())
+        fields: dict[str, Any] = {}
+        for key, value in data.items():
+            if value is None:
+                # Explicit null vs absent field (defect fix 2026-12-24: null
+                # used to be silently skipped, so an optional limit could
+                # never be cleared). Null is allowed ONLY for genuinely
+                # optional fields; mandatory fields answer 400.
+                if key in PATCH_REQUIRED_FIELDS:
+                    raise HTTPException(status_code=400, detail=(
+                        f"Поле «{PATCH_FIELD_TITLES_RU[key]}» обязательно и "
+                        "не может быть передано как null."
+                    ))
+                if key not in PATCH_CLEARABLE_FIELDS:
+                    raise HTTPException(status_code=400, detail=(
+                        f"Поле «{PATCH_FIELD_TITLES_RU.get(key, key)}» не "
+                        "может быть сброшено значением null."
+                    ))
+                fields[key] = value
+            elif key == "auth_type":
+                fields["auth_type"] = _parse_auth_type(value)
+            elif key == "safe_headers":
+                fields["extra_headers"] = dict(value)
+                fields["safe_header_names"] = list(value.keys())
+            else:
+                fields[key] = value
         if not fields:
             raise HTTPException(status_code=400, detail=(
                 "Нечего обновлять: передайте хотя бы одно поле подключения."
@@ -889,6 +971,27 @@ def _same_origin(value: str, host_header: str) -> bool:
     return parts.port == target.port
 
 
+def _host_allowed(host_header: str) -> bool:
+    """HTTP/1.1 Host header must name THIS machine's loopback.
+
+    Host is mandatory (HTTP/1.1): an empty or missing header is rejected.
+    The hostname must be exactly 127.0.0.1 or localhost (case-insensitive);
+    the port is NOT compared with the configured port (a dynamically bound
+    port is valid). Host is checked for every request; it is NOT trusted as
+    the sole truth for anything else (Origin/Referer keep their own checks).
+    """
+    text = (host_header or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = urlsplit(f"http://{text}")
+        parsed.port  # a malformed port must not slip through
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ALLOWED_HOST_NAMES
+
+
 def _ru_answers_error(message: str) -> str:
     """Translate service validation failures into short Russian messages."""
     if "is not currently open" in message:
@@ -966,13 +1069,18 @@ def _reject_demo_connection(ctx: AppContext, connection_id: str) -> None:
 def _connection_item(ctx: AppContext, connection_id: str) -> dict:
     cfg = ctx.connections.get(connection_id)
     key = ctx.connections.get_api_key(connection_id)
-    return connection_to_dict(
+    item = connection_to_dict(
         cfg,
         has_api_key=key is not None,
         api_key_mask=_mask_of(key) if key else None,
         models_count=len(ctx.model_registry.list_models(connection_id)),
         demo=False,
     )
+    # The custom-header NAME is part of the public config (its VALUE lives in
+    # the SecretStore); the UI needs it to edit custom_header auth
+    # (defect fix 2026-12-24).
+    item["auth_header_name"] = cfg.auth_header_name
+    return item
 
 
 def _connection_config_from_body(body) -> ConnectionConfig:
@@ -983,6 +1091,7 @@ def _connection_config_from_body(body) -> ConnectionConfig:
         base_url=body.base_url.strip(),
         default_model=body.default_model.strip(),
         auth_type=_parse_auth_type(body.auth_type),
+        auth_header_name=(body.auth_header_name or "").strip() or None,
         max_cost_usd=body.max_cost_usd,
         max_calls=body.max_calls,
         price_input_per_1m=body.price_input_per_1m,

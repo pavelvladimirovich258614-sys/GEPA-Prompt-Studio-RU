@@ -12,16 +12,27 @@ Verified GEPA 0.1.4 behavior relied upon here:
 
 Rules:
 
-- The evaluator checks stop_event on EVERY call and raises RunStopped.
+- stop_event is checked BEFORE EVERY NEW provider call we make ourselves:
+  in DeepEvaluator before each task.chat, after a task answer arrives
+  (before any judging), and before each judge call; judge_response checks
+  it directly before its own provider call. An already-sent request is
+  never announced as cancelled: its answer is kept as a partial result and
+  no new calls follow. (Calls made by GEPA itself — the reflection LM —
+  are covered by GEPA's own mechanisms.)
 - All model calls go ONLY through the injected providers (their budgets).
 - Deterministic checks and model-judged scores are kept apart ("kind").
+- A malformed judge answer is an ERROR, never a number: judge_response
+  returns JudgeResult(score=None, error=...) and the failed criterion is
+  excluded from the total (see judge_response / DeepEvaluator).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
-from typing import Any, Optional, Protocol, Sequence
+from dataclasses import dataclass
+from typing import Any, NoReturn, Optional, Protocol, Sequence
 
 from ..task.classify import TaskClassification
 from ..task.spec import TaskField, TaskSpec
@@ -39,6 +50,7 @@ from .criteria import (
 __all__ = [
     "DeepEvaluator",
     "EvaluationSink",
+    "JudgeResult",
     "RunStopped",
     "TextEvaluator",
     "build_execution_message",
@@ -227,15 +239,43 @@ def build_execution_message(prompt_text: str, example: str, index: int, total: i
     )
 
 
+#: Prefix of every judge-failure message (Russian, user-facing): an evaluator
+#: error is always distinguishable from a real quality score.
+_JUDGE_ERROR_PREFIX = "ошибка оценщика"
+
+
+@dataclass(frozen=True)
+class JudgeResult:
+    """Result of one model judgment, with an explicit error signal.
+
+    score is a finite float in [0.0, 1.0] iff the judge succeeded;
+    score is None iff the judge FAILED — error then holds the Russian
+    reason and comment is empty. An error is never a number: it must not
+    be mistaken for a real 0.0 or 1.0 quality score.
+    """
+
+    score: Optional[float]
+    comment: str
+    error: Optional[str] = None
+
+
 def judge_response(
-    evaluator_provider: Any, *, goal: str, example: str, response: str
-) -> tuple[float, str]:
+    evaluator_provider: Any, *, goal: str, example: str, response: str,
+    stop_event: Any = None,
+) -> JudgeResult:
     """One strict-JSON model judgment of a response (0..1 + comment).
 
-    Malformed JSON is scored 0.0 with an explicit note in the comment (the
-    same evaluator provider judges every candidate, so failures stay fair);
-    provider EXCEPTIONS propagate (budget -> STOPPED_BY_BUDGET, others ->
-    run ERROR).
+    STRICT score validation (a malformed judgment must never become a
+    number, let alone the maximum): only int/float is accepted (bool is an
+    error), the value must be finite (json.loads accepts NaN/Infinity
+    literals) and inside 0..1 — out-of-range values are an ERROR, never
+    clamped; numeric strings ("0.5", "NaN") are an error. Any violation
+    yields JudgeResult(score=None, error="ошибка оценщика: ...") — an
+    evaluator error is never silently turned into 0.0 or 1.0; the caller
+    (DeepEvaluator) excludes the failed criterion from the total and marks
+    the run. stop_event is checked directly before the provider call.
+    Provider EXCEPTIONS still propagate (budget -> STOPPED_BY_BUDGET,
+    others -> run ERROR).
     """
     message = (
         "Ты — строгий оценщик ответов ИИ-модели. Оцени, отвечает ли ответ по существу "
@@ -246,9 +286,10 @@ def judge_response(
         f"Входные данные: {example}\n"
         f"Ответ модели: {response}"
     )
+    _check_stop(stop_event)
     answer = evaluator_provider.chat([{"role": "user", "content": message}])
     if not isinstance(answer, str):
-        return 0.0, "модельная оценка не удалась: пустой ответ оценщика"
+        return JudgeResult(None, "", f"{_JUDGE_ERROR_PREFIX}: пустой ответ оценщика")
     stripped = answer.strip()
     if stripped.startswith("```"):
         stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", stripped)
@@ -256,28 +297,41 @@ def judge_response(
     try:
         data = json.loads(stripped)
     except (json.JSONDecodeError, ValueError):
-        return 0.0, "модельная оценка не удалась: ответ оценщика не в формате JSON"
+        return JudgeResult(None, "", f"{_JUDGE_ERROR_PREFIX}: ответ не в формате JSON")
     if not isinstance(data, dict) or "score" not in data:
-        return 0.0, "модельная оценка не удалась: в JSON нет поля score"
-    try:
-        score = float(data["score"])
-    except (TypeError, ValueError):
-        return 0.0, "модельная оценка не удалась: score не число"
-    score = max(0.0, min(1.0, score))
+        return JudgeResult(None, "", f"{_JUDGE_ERROR_PREFIX}: в JSON нет поля score")
+    raw = data["score"]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return JudgeResult(
+            None, "", f"{_JUDGE_ERROR_PREFIX}: score не число (строки и bool не принимаются)"
+        )
+    if not math.isfinite(raw):
+        return JudgeResult(
+            None, "", f"{_JUDGE_ERROR_PREFIX}: score не конечное число (NaN/Infinity)"
+        )
+    if raw < 0.0 or raw > 1.0:
+        return JudgeResult(
+            None, "", f"{_JUDGE_ERROR_PREFIX}: score вне диапазона 0..1 (получено {raw})"
+        )
     comment = data.get("comment")
     comment = comment if isinstance(comment, str) and comment.strip() else "без комментария"
-    return score, comment
+    return JudgeResult(float(raw), comment, None)
 
 
 def score_response_batch(
-    response: str, spec: TaskSpec, criteria: Sequence[Criterion], model_scores: dict[str, float]
-) -> dict[str, float]:
-    """Per-criterion scores of ONE response (deterministic + model results)."""
-    scores: dict[str, float] = {}
+    response: str, spec: TaskSpec, criteria: Sequence[Criterion],
+    model_scores: dict[str, Optional[float]],
+) -> dict[str, Optional[float]]:
+    """Per-criterion scores of ONE response (deterministic + model results).
+
+    A model criterion keeps None when the judge failed (explicit error
+    signal, see JudgeResult) — it is never silently turned into 0.0.
+    """
+    scores: dict[str, Optional[float]] = {}
     for criterion in criteria:
         name = criterion.name
         if criterion.kind == "model":
-            scores[name] = model_scores.get(name, 0.0)
+            scores[name] = model_scores.get(name)
         elif name == "response_nonempty":
             scores[name] = 1.0 if len(response.strip()) >= 20 else 0.0
         elif name == "response_structured":
@@ -296,6 +350,16 @@ class DeepEvaluator:
     provider, score the answers (deterministic checks + the model-judged
     criterion), average per criterion, feed a Russian per-criterion report
     back to GEPA as side_info/Feedback.
+
+    Stop is checked BEFORE EVERY NEW provider call: before each task.chat,
+    after a task answer arrives (before any judging), and before each judge
+    call. On a stop the evaluation already collected is flushed to the sink
+    as a partial record (an already-sent request is not announced as
+    cancelled: its answer is kept, no new calls follow) and RunStopped is
+    raised. A failed judge call leaves the model criterion None (excluded
+    from the total) and is marked in per_example/evaluations ("ошибка
+    оценщика" + reason); the total is then computed over the deterministic
+    criteria only.
     """
 
     def __init__(
@@ -327,42 +391,114 @@ class DeepEvaluator:
         goal_text = goal if isinstance(goal, str) else " ".join(goal or ())
 
         per_example: list[dict] = []
-        criterion_sums: dict[str, float] = {c.name: 0.0 for c in self._criteria}
+        criterion_sums: dict[str, float] = {}
+        criterion_counts: dict[str, int] = {}
+        judge_error_samples: dict[str, str] = {}
+        had_judge_error = False
+
+        def _averaged_now() -> dict[str, Optional[float]]:
+            averaged: dict[str, Optional[float]] = {}
+            for criterion in self._criteria:
+                count = criterion_counts.get(criterion.name, 0)
+                averaged[criterion.name] = (
+                    round(criterion_sums[criterion.name] / count, 4) if count else None
+                )
+            return averaged
+
+        def _flush_partial_and_stop() -> NoReturn:
+            """Keep what this evaluation already collected, then stop.
+
+            The already-sent request's answer stays in the partial record
+            (it is not announced as cancelled); no new provider calls follow.
+            """
+            if per_example:
+                averaged = _averaged_now()
+                total = weighted_total(averaged, self._criteria)
+                feedback = self._feedback(averaged, total, per_example,
+                                          had_judge_error, partial=True)
+                if self._sink is not None:
+                    self._sink.record({
+                        "candidate": candidate,
+                        "eval_index": self.eval_counter,
+                        "kind": "deep_execution",
+                        "scores": dict(averaged),
+                        "total": total,
+                        "feedback": feedback,
+                        "examples": [dict(item) for item in per_example],
+                        "judge_errors": dict(judge_error_samples),
+                        "partial": True,
+                    })
+            raise RunStopped("Прогон остановлен пользователем (stop_event)")
+
+        def _accumulate(name: str, value: float) -> None:
+            criterion_sums[name] = criterion_sums.get(name, 0.0) + value
+            criterion_counts[name] = criterion_counts.get(name, 0) + 1
+
         for index, example in enumerate(self._examples, start=1):
-            # Stop is honored not only between evaluator calls but also
-            # between examples: a user stop must not spend the remaining
-            # examples of the current execution.
-            _check_stop(self._stop_event)
+            # Stop before spending the next example: flush what this
+            # evaluation already collected, then stop.
+            if self._stop_event is not None and self._stop_event.is_set():
+                _flush_partial_and_stop()
             message = build_execution_message(candidate, example, index, len(self._examples))
             response = self._task.chat([{"role": "user", "content": message}])
             if not isinstance(response, str):
                 response = str(response)
 
-            model_scores: dict[str, float] = {}
-            model_comments: dict[str, str] = {}
+            model_scores: dict[str, Optional[float]] = {
+                criterion.name: None for criterion in self._criteria
+                if criterion.kind == "model"
+            }
+            scores = score_response_batch(response, self._spec, self._criteria, model_scores)
+            # Deterministic criteria are complete now (no provider calls):
+            # keep them even if the stop arrives before judging.
+            for criterion in self._criteria:
+                if criterion.kind != "model":
+                    value = scores.get(criterion.name)
+                    if value is not None:
+                        _accumulate(criterion.name, value)
+            entry = {
+                "example": example,
+                "response": response,
+                "scores": scores,
+                "model_comments": {},
+                "model_errors": {},
+            }
+            per_example.append(entry)
+
+            if self._stop_event is not None and self._stop_event.is_set():
+                # The already-sent request returned after the stop: keep the
+                # answer as a partial result (not cancelled), judge nothing.
+                entry["partial"] = True
+                entry["note"] = (
+                    "остановлено пользователем после получения ответа; "
+                    "оценка ответа не выполнялась"
+                )
+                _flush_partial_and_stop()
+
             for criterion in self._criteria:
                 if criterion.kind != "model":
                     continue
-                score, comment = judge_response(
-                    self._judge, goal=goal_text, example=example, response=response
+                # Stop directly before EACH new judge call.
+                if self._stop_event is not None and self._stop_event.is_set():
+                    entry["partial"] = True
+                    _flush_partial_and_stop()
+                result = judge_response(
+                    self._judge, goal=goal_text, example=example,
+                    response=response, stop_event=self._stop_event,
                 )
-                model_scores[criterion.name] = score
-                model_comments[criterion.name] = comment
+                if result.error is not None:
+                    scores[criterion.name] = None
+                    entry["model_errors"][criterion.name] = result.error
+                    judge_error_samples.setdefault(criterion.name, result.error)
+                    had_judge_error = True
+                else:
+                    scores[criterion.name] = result.score
+                    entry["model_comments"][criterion.name] = result.comment
+                    _accumulate(criterion.name, result.score)
 
-            scores = score_response_batch(response, self._spec, self._criteria, model_scores)
-            for name, value in scores.items():
-                criterion_sums[name] += value
-            per_example.append({
-                "example": example,
-                "response": response,
-                "scores": dict(scores),
-                "model_comments": model_comments,
-            })
-
-        n = len(self._examples)
-        averaged = {name: round(total / n, 4) for name, total in criterion_sums.items()}
+        averaged = _averaged_now()
         total = weighted_total(averaged, self._criteria)
-        feedback = self._feedback(averaged, total, per_example)
+        feedback = self._feedback(averaged, total, per_example, had_judge_error)
 
         if self._sink is not None:
             self._sink.record({
@@ -373,27 +509,49 @@ class DeepEvaluator:
                 "total": total,
                 "feedback": feedback,
                 "examples": per_example,
+                "judge_errors": dict(judge_error_samples),
             })
         return total, {"Feedback": feedback, "criteria_scores": dict(averaged)}
 
-    def _feedback(self, averaged: dict[str, float], total: float, per_example: list[dict]) -> str:
-        parts = [
-            f"{criterion.description}: {averaged.get(criterion.name, 0.0):.2f}"
-            for criterion in self._criteria
-        ]
+    def _feedback(
+        self,
+        averaged: dict[str, Optional[float]],
+        total: float,
+        per_example: list[dict],
+        had_judge_error: bool = False,
+        partial: bool = False,
+    ) -> str:
+        parts = []
+        for criterion in self._criteria:
+            value = averaged.get(criterion.name)
+            if value is None:
+                parts.append(f"{criterion.description}: оценка не удалась (ошибка оценщика)")
+            else:
+                parts.append(f"{criterion.description}: {value:.2f}")
+        text = (
+            f"Оценка ответов на {len(per_example)} примерах: итог {total:.3f}. "
+            + "; ".join(parts)
+            + "."
+        )
         notes = []
         for i, item in enumerate(per_example, start=1):
             comments = item.get("model_comments", {})
             comment = comments.get("response_relevant")
             if comment:
                 notes.append(f"пример {i}: {comment}")
-        text = (
-            f"Оценка ответов на {len(per_example)} примерах: итог {total:.3f}. "
-            + "; ".join(parts)
-            + "."
-        )
         if notes:
             text += " Комментарии модельного оценщика: " + " | ".join(notes) + "."
+        errors = []
+        for i, item in enumerate(per_example, start=1):
+            for name, message in item.get("model_errors", {}).items():
+                errors.append(f"пример {i} [{name}]: {message}")
+        if errors:
+            text += " Ошибки оценщика: " + " | ".join(errors) + "."
+        if had_judge_error or partial:
+            text += (" Итог посчитан без неудавшихся модельных критериев; "
+                     "оценка частично не удалась — улучшение не доказано.")
+        if partial:
+            text += " Прогон остановлен пользователем: это частичный результат."
         return text
 
 

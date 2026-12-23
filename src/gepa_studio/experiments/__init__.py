@@ -26,6 +26,7 @@ from .criteria import (
 from .evaluators import (
     DeepEvaluator,
     EvaluationSink,
+    JudgeResult,
     RunStopped,
     TextEvaluator,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "build_text_criteria",
     "DeepEvaluator",
     "EvaluationSink",
+    "JudgeResult",
     "RunStopped",
     "TextEvaluator",
     "CandidateRecord",

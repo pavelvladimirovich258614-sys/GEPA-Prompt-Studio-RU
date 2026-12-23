@@ -471,9 +471,11 @@ class TestStop:
         assert "остановлен пользователем" in result.claim_note
 
     def test_stop_event_deep_mid_run(self):
-        """The stop is set by the task provider during example 1; the DEEP
-        evaluator checks the event between examples, so examples 2-3 are not
-        spent and the next step raises RunStopped."""
+        """The stop is set by the task provider DURING example 1; after the
+        answer returns, NO new provider call happens (the judge is not
+        called — contract .dev_contracts2.md #2; the old expectation of a
+        judge call here encoded the fixed defect), the answer is kept as a
+        partial result and the run ends STOPPED_BY_USER."""
         stop_event = threading.Event()
 
         class StopAfterFirstTask(StructuredTaskMock):
@@ -490,10 +492,14 @@ class TestStop:
         result = runner.run(make_spec(), make_classification(), make_seed(), "DEEP",
                             max_metric_calls=6)
         assert result.status == RunStatus.STOPPED_BY_USER
-        # one example executed (task + judge), the rest stopped
+        # one example executed (task only); the judge is NOT called after
+        # the stop was set inside the task chat (no superfluous call)
         assert task.tracker.sent_call_count == 1
-        assert judge.tracker.sent_call_count == 1
-        assert result.calls_used == 2
+        assert judge.tracker.sent_call_count == 0
+        assert result.calls_used == 1
+        # the answer of the already-sent request is kept as a partial result
+        assert result.evaluations
+        assert result.evaluations[0].get("partial") is True
         assert result.comparison is None
         assert "остановлен пользователем" in result.claim_note
 

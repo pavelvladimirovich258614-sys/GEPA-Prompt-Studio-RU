@@ -187,6 +187,25 @@
     evaluator: 'Модель оценки',
   };
 
+  // Task C: the 6 known model roles (ModelRole values from the backend) —
+  // Russian titles for the roles select of the models block.
+  const MODEL_ROLE_LABELS = {
+    task_model: 'Выполнение задач',
+    reflection_model: 'Рефлексия',
+    evaluator_model: 'Оценка',
+    vision_model: 'Анализ изображений',
+    audio_model: 'Аудио',
+    prompt_generator_model: 'Генерация промптов',
+  };
+
+  // Availability is honest: only a real live check may move a model out of
+  // «Не проверена», and this build performs no live checks at all.
+  const MODEL_AVAILABILITY = {
+    unknown: { text: 'Не проверена', kind: 'muted' },
+    available: { text: 'Доступна', kind: 'ok' },
+    unavailable: { text: 'Недоступна', kind: 'warn' },
+  };
+
   const MODES = [
     {
       id: 'QUICK',
@@ -1563,15 +1582,16 @@
       el('button', { class: 'btn btn-ghost btn-small', type: 'button', disabled: true, title: LIVE_CHECK_EXPLANATION }, 'Получить модели')));
     card.append(el('p', { class: 'muted small', text: LIVE_CHECK_EXPLANATION + '. Кнопки станут доступны только после явного решения владельца приложения.' }));
 
+    // Task C: the per-connection «Модели» block — list plus manual
+    // management (add, enable/disable, primary, roles, limit, delete).
+    // The status slot lives OUTSIDE the reloaded box so «Сохранено»
+    // survives the re-render after every action.
+    const modelsStatus = el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' });
     const modelsBox = el('div', { class: 'registry-models' });
-    card.append(el('div', { class: 'row-gap' },
-      el('button', {
-        class: 'btn btn-ghost btn-small',
-        type: 'button',
-        text: 'Модели в локальном каталоге',
-        onclick: () => showRegistryModels(connection, modelsBox),
-      })));
+    card.append(el('h4', { class: 'models-title', text: 'Модели' }));
+    card.append(modelsStatus);
     card.append(modelsBox);
+    loadConnectionModels(connection, modelsBox, modelsStatus);
 
     if (connection.demo) {
       card.append(el('p', { class: 'muted small', text: 'ДЕМО-подключение доступно только для просмотра: изменить или удалить его нельзя.' }));
@@ -1603,37 +1623,241 @@
     return prefix + '-' + String(rawId).replace(/[^a-zA-Z0-9_-]/g, '-');
   }
 
-  async function showRegistryModels(connection, box) {
+  // ------------------------------------------------------------------
+  // Task C: per-connection models block (manual management, no live calls)
+  // ------------------------------------------------------------------
+
+  async function loadConnectionModels(connection, box, status) {
     clear(box);
     renderLoading(box, 'Читаем локальный каталог моделей…');
     try {
       const data = await api('api/models?connection_id=' + encodeURIComponent(connection.id));
       clear(box);
-      const models = extractModelIds(data);
-      if (!models.length) {
-        box.append(el('p', { class: 'muted small', text: 'В локальном каталоге пока нет моделей для этого подключения.' }));
-        return;
+      const models = data && Array.isArray(data.models) ? data.models : [];
+      if (connection.demo) {
+        box.append(el('p', { class: 'muted small', text: 'Демо-подключение: модели только для просмотра.' }));
       }
-      box.append(el('p', { class: 'muted small', text: 'Модели из локального каталога (живые вызовы не выполнялись):' }));
-      const chipsRow = el('p', { class: 'chips' });
-      models.forEach((model) => chipsRow.append(el('span', { class: 'chip mono', text: model })));
-      box.append(chipsRow);
+      if (!models.length) {
+        box.append(connection.demo
+          ? emptyState('В демо-каталоге нет моделей.')
+          : emptyState('В локальном каталоге пока нет моделей: добавьте Model ID ниже.'));
+      }
+      models.forEach((model) => {
+        box.append(modelRow(connection, model, box, status));
+      });
+      if (!connection.demo) {
+        box.append(modelAddForm(connection, box, status));
+      }
     } catch (err) {
       clear(box);
       box.append(errorBox(err.message));
     }
   }
 
-  function extractModelIds(data) {
-    let list = null;
-    if (Array.isArray(data)) list = data;
-    else if (data && Array.isArray(data.models)) list = data.models;
-    if (!list) return [];
-    return list.map((model) => {
-      if (typeof model === 'string') return model;
-      if (model && typeof model === 'object') return model.model || model.model_id || model.id || model.name || '';
-      return '';
-    }).filter(Boolean);
+  // Every mutation is followed by a fresh read of the list (GET) and the
+  // «Сохранено» indicator; errors show the Russian detail from the API.
+  async function runModelAction(connection, box, status, action) {
+    if (status) status.textContent = '';
+    try {
+      await action();
+      await loadConnectionModels(connection, box, status);
+      if (status) status.textContent = 'Сохранено.';
+    } catch (err) {
+      if (status) status.textContent = err.message;
+      showToast(err.message, 'error');
+    }
+  }
+
+  function modelsUrl(connection, modelId) {
+    return 'api/connections/' + encodeURIComponent(connection.id)
+      + '/models/' + encodeURIComponent(modelId);
+  }
+
+  function modelRow(connection, model, box, status) {
+    const modelId = String(model.model_id || '');
+    const row = el('div', { class: 'model-row' });
+
+    const head = el('div', { class: 'model-row-head' });
+    head.append(el('span', { class: 'mono', text: modelId }));
+    const availability = MODEL_AVAILABILITY[model.availability] || MODEL_AVAILABILITY.unknown;
+    head.append(badge(availability.text, availability.kind));
+    head.append(model.enabled === false ? badge('Отключена', 'muted') : badge('Включена', 'ok'));
+    if (model.is_primary) head.append(badge('Основная', 'demo'));
+    if (model.is_fallback) head.append(badge('Резервная', 'muted'));
+    row.append(head);
+
+    row.append(el('div', { class: 'muted small' },
+      'Лимит стоимости модели: '
+      + (model.max_cost_usd === null || model.max_cost_usd === undefined
+        ? 'не задан'
+        : fmtUsd(model.max_cost_usd))));
+
+    const roles = Array.isArray(model.roles) ? model.roles : [];
+    const rolesBox = el('div', { class: 'chips' });
+    if (roles.length) {
+      roles.forEach((role) => {
+        const label = MODEL_ROLE_LABELS[role] || role;
+        rolesBox.append(el('span', { class: 'chip chip-role' },
+          el('span', { text: label }),
+          el('button', {
+            class: 'chip-x',
+            type: 'button',
+            text: '×',
+            title: 'Снять роль',
+            'aria-label': 'Снять роль «' + label + '» с модели ' + modelId,
+            onclick: () => runModelAction(connection, box, status, async () => {
+              await api(modelsUrl(connection, modelId) + '/roles', {
+                method: 'POST',
+                body: { role: role, assigned: false },
+              });
+            }),
+          })));
+      });
+    } else {
+      rolesBox.append(el('span', { class: 'muted small', text: 'Роли не назначены.' }));
+    }
+    row.append(rolesBox);
+
+    if (connection.demo) return row; // demo connections are read-only
+
+    const actions = el('div', { class: 'row-gap model-actions' });
+    actions.append(el('button', {
+      class: 'btn btn-ghost btn-small',
+      type: 'button',
+      text: model.enabled === false ? 'Включить' : 'Выключить',
+      onclick: () => runModelAction(connection, box, status, async () => {
+        await api(modelsUrl(connection, modelId), {
+          method: 'PATCH',
+          body: { enabled: model.enabled === false },
+        });
+      }),
+    }));
+    if (!model.is_primary) {
+      actions.append(el('button', {
+        class: 'btn btn-ghost btn-small',
+        type: 'button',
+        text: 'Сделать основной',
+        onclick: () => runModelAction(connection, box, status, async () => {
+          await api(modelsUrl(connection, modelId), {
+            method: 'PATCH',
+            body: { is_primary: true },
+          });
+        }),
+      }));
+    }
+
+    const roleSelect = el('select', {
+      class: 'input model-role-select',
+      'aria-label': 'Назначить роль модели ' + modelId,
+    }, el('option', { value: '', text: 'Назначить роль…' }));
+    Object.keys(MODEL_ROLE_LABELS).forEach((role) => {
+      roleSelect.append(el('option', { value: role, text: MODEL_ROLE_LABELS[role] }));
+    });
+    roleSelect.addEventListener('change', () => {
+      const role = roleSelect.value;
+      roleSelect.value = '';
+      if (!role) return;
+      runModelAction(connection, box, status, async () => {
+        await api(modelsUrl(connection, modelId) + '/roles', {
+          method: 'POST',
+          body: { role: role, assigned: true },
+        });
+      });
+    });
+    actions.append(roleSelect);
+
+    const limitInput = el('input', {
+      class: 'input model-limit-input',
+      type: 'number',
+      min: '0',
+      step: '0.01',
+      inputmode: 'decimal',
+      placeholder: 'Лимит, $ (пусто — снять)',
+      'aria-label': 'Лимит стоимости модели, $ (пустое поле — снять лимит)',
+    });
+    if (model.max_cost_usd !== null && model.max_cost_usd !== undefined) {
+      limitInput.value = String(model.max_cost_usd);
+    }
+    actions.append(limitInput);
+    actions.append(el('button', {
+      class: 'btn btn-ghost btn-small',
+      type: 'button',
+      text: 'Сохранить лимит',
+      onclick: () => {
+        const raw = limitInput.value.trim();
+        runModelAction(connection, box, status, async () => {
+          await api(modelsUrl(connection, modelId), {
+            method: 'PATCH',
+            // Empty field removes the limit: explicit null, not absence.
+            body: { max_cost_usd: raw === '' ? null : Number(raw) },
+          });
+        });
+      },
+    }));
+    actions.append(el('button', {
+      class: 'btn btn-danger btn-small',
+      type: 'button',
+      text: 'Удалить',
+      onclick: () => {
+        const sure = window.confirm('Удалить модель «' + modelId
+          + '» из локального каталога этого подключения?');
+        if (!sure) return;
+        runModelAction(connection, box, status, async () => {
+          await api(modelsUrl(connection, modelId), { method: 'DELETE' });
+          showToast('Модель удалена из каталога.', 'success');
+        });
+      },
+    }));
+    row.append(actions);
+    return row;
+  }
+
+  function modelAddForm(connection, box, status) {
+    const idInput = el('input', {
+      class: 'input model-add-input',
+      type: 'text',
+      autocomplete: 'off',
+      placeholder: 'Model ID, например mistral-large-latest',
+      'aria-label': 'Model ID для добавления в каталог',
+    });
+    const limitInput = el('input', {
+      class: 'input model-limit-input',
+      type: 'number',
+      min: '0',
+      step: '0.01',
+      inputmode: 'decimal',
+      placeholder: 'Лимит, $ (необязательно)',
+      'aria-label': 'Лимит стоимости новой модели, $ (необязательно)',
+    });
+    const form = el('div', { class: 'model-add-form' },
+      el('div', { class: 'row-gap model-actions' }, idInput, limitInput),
+      el('div', { class: 'row-gap' },
+        el('button', {
+          class: 'btn btn-primary btn-small',
+          type: 'button',
+          text: 'Добавить модель',
+          onclick: () => {
+            const modelId = idInput.value.trim();
+            if (!modelId) {
+              if (status) status.textContent = 'Укажите Model ID: идентификатор модели не может быть пустым.';
+              idInput.focus();
+              return;
+            }
+            const rawLimit = limitInput.value.trim();
+            runModelAction(connection, box, status, async () => {
+              await api('api/connections/' + encodeURIComponent(connection.id) + '/models', {
+                method: 'POST',
+                body: {
+                  model_id: modelId,
+                  max_cost_usd: rawLimit === '' ? null : Number(rawLimit),
+                },
+              });
+              showToast('Модель добавлена в каталог (статус «Не проверена»).', 'success');
+            });
+          },
+        })),
+      el('p', { class: 'muted small', text: 'Ручное добавление не проверяет модель и не делает сетевых вызовов: она появится в каталоге со статусом «Не проверена».' }));
+    return form;
   }
 
   function showKeyForm(card, connection) {
@@ -1698,7 +1922,7 @@
       return { key: row[0], input, wrap: el('div', { class: 'field' }, el('label', { for: fieldId }, row[1]), input) };
     });
     const note = el('div', { class: 'inline-form' },
-      el('p', { class: 'muted small', text: 'Пустое поле — оставить без изменений. Цены заявленные: биллинг автоматически их не подтверждает.' }),
+      el('p', { class: 'muted small', text: 'Пустое поле — снять значение: лимиты и цены очищаются (null), заполненные — обновляются. Цены заявленные: биллинг автоматически их не подтверждает.' }),
       el('div', { class: 'form-grid' }, inputs.map((row) => row.wrap)),
       el('div', { class: 'row-gap' },
         el('button', { class: 'btn btn-primary btn-small', type: 'button', text: 'Сохранить' }),
@@ -1711,7 +1935,10 @@
     saveBtn.addEventListener('click', async () => {
       const body = {};
       inputs.forEach((row) => {
-        if (row.input.value.trim() !== '') body[row.key] = Number(row.input.value);
+        // Empty field REMOVES the limit/price (explicit null); a filled
+        // field sets the number. Absence is not expressible here — the
+        // form always sends every editable field.
+        body[row.key] = row.input.value.trim() === '' ? null : Number(row.input.value);
       });
       if (!Object.keys(body).length) {
         statusSlot.textContent = 'Введите хотя бы одно значение.';
@@ -1761,11 +1988,21 @@
   function clearFormFields() {
     ['#conn-name', '#conn-provider', '#conn-base-url', '#conn-default-model', '#conn-api-key',
       '#conn-secret-headers', '#conn-safe-headers', '#conn-max-cost', '#conn-max-calls',
-      '#conn-price-in', '#conn-price-out'].forEach((selector) => {
+      '#conn-price-in', '#conn-price-out', '#conn-auth-header-name'].forEach((selector) => {
       const node = $(selector);
       if (node) node.value = '';
     });
     $('#conn-auth-type').value = 'bearer';
+    updateAuthHeaderFieldVisibility();
+  }
+
+  // Task C: the auth header NAME field is only relevant for custom_header;
+  // the name itself is not a secret (the header VALUE stays in the
+  // protected store).
+  function updateAuthHeaderFieldVisibility() {
+    const field = $('#conn-auth-header-field');
+    if (!field) return;
+    field.hidden = $('#conn-auth-type').value !== 'custom_header';
   }
 
   function onConnectionFormSubmit(event) {
@@ -1801,6 +2038,15 @@
       default_model: defaultModel,
       auth_type: $('#conn-auth-type').value || 'bearer',
     };
+    if (body.auth_type === 'custom_header') {
+      // The header NAME is not a secret: it is stored in the plain config.
+      const headerName = $('#conn-auth-header-name').value.trim();
+      if (!headerName) {
+        status.append(errorBox('Для типа «Особый секретный заголовок» укажите имя заголовка авторизации.'));
+        return;
+      }
+      body.auth_header_name = headerName;
+    }
     const apiKey = $('#conn-api-key').value;
     if (apiKey) body.api_key = apiKey;
     if (Object.keys(secretHeaders).length) body.secret_headers = secretHeaders;
@@ -1878,6 +2124,7 @@
     $('#btn-refresh-history').addEventListener('click', () => loadHistory());
     $('#history-task-filter').addEventListener('change', () => renderHistoryRuns());
     $('#connection-form').addEventListener('submit', onConnectionFormSubmit);
+    $('#conn-auth-type').addEventListener('change', updateAuthHeaderFieldVisibility);
     $('#btn-reset-connection-form').addEventListener('click', clearFormFields);
   }
 

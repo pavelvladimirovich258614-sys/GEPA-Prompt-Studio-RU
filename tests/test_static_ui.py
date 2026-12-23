@@ -60,12 +60,39 @@ KEY_UI_STRINGS = (
     "Сменить ключ",
     "В каталоге",
     "Живые проверки отключены до отдельного решения владельца",
+    # Блок «Модели» у подключения (задача C)
+    "Модели",
+    "Не проверена",
+    "Сделать основной",
+    "Добавить модель",
+    "Сохранено",
+    "Лимит стоимости модели",
+    "Имя заголовка авторизации",
+    "Демо-подключение: модели только для просмотра",
+    "Ручное добавление не проверяет модель и не делает сетевых вызовов",
+    # Русские названия шести ролей модели
+    "Выполнение задач",
+    "Рефлексия",
+    "Оценка",
+    "Анализ изображений",
+    "Аудио",
+    "Генерация промптов",
     # деморежим и честность
     "ДЕМОНСТРАЦИОННЫЙ РЕЖИМ",
     "ДЕМО",
     "Экспорт результата",
     # состояния
     "Загрузка…",
+)
+
+# Шесть известных ролей модели (ModelRole из backend) — должны быть в app.js.
+MODEL_ROLE_VALUES = (
+    "task_model",
+    "reflection_model",
+    "evaluator_model",
+    "vision_model",
+    "audio_model",
+    "prompt_generator_model",
 )
 
 # src/href-атрибуты index.html: только относительные адреса.
@@ -196,6 +223,47 @@ class TestKeyRussianStrings:
         assert "/export?format=" in js
         for fmt in ("md", "json", "txt"):
             assert f"'{fmt}'" in js
+
+
+class TestModelsBlock:
+    """Блок «Модели» у подключения (задача C): ручное управление без сети."""
+
+    def test_all_six_role_values_in_js(self, js):
+        # Роли перечислены в app.js как ключи MODEL_ROLE_LABELS (без кавычек).
+        missing = [role for role in MODEL_ROLE_VALUES if role not in js]
+        assert missing == [], f"нет значений ролей: {missing}"
+
+    def test_models_api_paths_used(self, js):
+        # Чтение списка и все мутации идут на существующий API моделей.
+        assert "api/models?connection_id=" in js
+        assert "/models/" in js
+        assert "'/roles'" in js
+
+    def test_model_limit_removed_by_null(self, js):
+        # Пустое поле лимита снимает лимит явным null (не отсутствием поля).
+        assert "max_cost_usd" in js
+        assert "? null :" in js
+
+    def test_auth_header_name_in_form(self, html, js):
+        assert 'id="conn-auth-header-name"' in html
+        assert "auth_header_name" in js
+        assert "Имя заголовка авторизации" in html
+
+    def test_model_delete_has_confirmation(self, js):
+        assert "Удалить модель" in js
+
+    def test_models_reload_after_action_and_saved_marker(self, js):
+        # После действия — повторное чтение списка и индикация «Сохранено».
+        assert "loadConnectionModels" in js
+        assert "Сохранено" in js
+
+    def test_demo_models_read_only(self, js):
+        assert "Демо-подключение: модели только для просмотра" in js
+
+    def test_manual_add_does_not_confirm_availability(self, js):
+        # Ручное добавление не подтверждает доступность (честность статусов).
+        assert "Не проверена" in js
+        assert "Ручное добавление не проверяет модель" in js
 
 
 class TestAccessibility:

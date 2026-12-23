@@ -13,9 +13,14 @@ Revision 3 fixes (owner requirements 2026-12-23):
 - PRICE PROVENANCE: price_source / price_declared_at are stored per
   connection (declared, not verified billing).
 
-Storage layout (all inside <root>/.gepa_studio/, gitignored):
+Storage layout (default: all inside <root>/.gepa_studio/, gitignored):
 - connections.json  — configs WITHOUT secret values (references only)
 - secrets.json      — API keys and secret header values via SecretStore
+
+`directory` (additive, 2026-12-24): an explicit storage dir for callers
+whose data dir is NOT <root>/.gepa_studio — the app passes its data_dir so
+that two apps with sibling data dirs (ROOT/a, ROOT/b) never share one
+connections store. None keeps the legacy layout.
 """
 
 from __future__ import annotations
@@ -110,7 +115,9 @@ class ConnectionConfig:
             problems.append("context_window must be positive")
         if self.timeout_seconds <= 0:
             problems.append("timeout_seconds must be positive")
-        if self.max_retries < 0:
+        # None is an accepted "cleared" value here (the API lets users clear
+        # optional fields with null); only a real negative number is invalid.
+        if self.max_retries is not None and self.max_retries < 0:
             problems.append("max_retries must be >= 0")
         for c in self.capabilities:
             try:
@@ -165,8 +172,17 @@ class ConnectionInfo:
 class ConnectionStore:
     """CRUD for independent connections with secret separation."""
 
-    def __init__(self, root: Path, secret_store: Optional[SecretStore] = None):
-        self.dir = root / ".gepa_studio"
+    def __init__(
+        self,
+        root: Path,
+        secret_store: Optional[SecretStore] = None,
+        directory: Optional[Path] = None,
+    ):
+        # `directory` (additive, 2026-12-24): explicit storage dir. None
+        # keeps the legacy layout <root>/.gepa_studio (compatibility with
+        # existing callers); the app passes its data_dir explicitly so the
+        # connections store stays inside that app's own data dir.
+        self.dir = Path(directory) if directory is not None else root / ".gepa_studio"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.dir / "connections.json"
         self.secrets: SecretStore = secret_store or default_secret_store(self.dir)

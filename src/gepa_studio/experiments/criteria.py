@@ -13,9 +13,10 @@ carries a Russian description and a check formula for full transparency.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from ..task.spec import TaskField, TaskSpec
 
@@ -166,12 +167,34 @@ def length_score(text: str, *, min_chars: int = 100, max_chars: int = 5000) -> f
     return 1.0
 
 
-def weighted_total(scores: dict[str, float], criteria: Sequence[Criterion]) -> float:
-    """Weighted average of criterion scores (criteria without a score: 0)."""
-    total_weight = sum(c.weight for c in criteria)
+def weighted_total(scores: dict[str, Any], criteria: Sequence[Criterion]) -> float:
+    """Weighted average of criterion scores.
+
+    A criterion whose score is None (evaluator error — no score exists) is
+    EXCLUDED together with its weight, so the total stays computed over the
+    criteria that actually have values; a criterion missing from `scores`
+    counts as 0.0 with its weight (as before). Present values must be real,
+    finite numbers (bool is rejected) — anything else is a bug and raises.
+    """
+    total_weight = 0.0
+    total = 0.0
+    for criterion in criteria:
+        value = scores.get(criterion.name)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Criterion score must be a number, got {type(value).__name__} "
+                f"for '{criterion.name}'"
+            )
+        if not math.isfinite(value):
+            raise ValueError(
+                f"Criterion score must be finite, got {value!r} for '{criterion.name}'"
+            )
+        total_weight += criterion.weight
+        total += value * criterion.weight
     if total_weight <= 0:
         return 0.0
-    total = sum(scores.get(c.name, 0.0) * c.weight for c in criteria)
     return round(total / total_weight, 6)
 
 
@@ -317,8 +340,8 @@ def build_deep_criteria(spec: TaskSpec) -> tuple[Criterion, ...]:
         description="Ответ по существу отвечает на задачу (модельная оценка)",
         weight=2,
         check="модель-оценщик выставляет балл 0..1 по JSON-схеме "
-              '{"score": число, "comment": строка}; некорректный ответ модели '
-              "считается 0.0 с пометкой в feedback",
+              '{"score": число, "comment": строка}; некорректный ответ модели — '
+              'ошибка оценщика (без балла, критерий исключается из итога) с пометкой',
         kind="model",
     ))
     return tuple(criteria)

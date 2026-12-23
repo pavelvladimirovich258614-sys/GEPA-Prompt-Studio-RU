@@ -285,16 +285,20 @@ def main() -> int:
     runs_after = {x["run_id"] for x in r.json()["runs"]}
     check(runs_before.issubset(runs_after), "все запуски сохранены")
 
-    # 16. Real connection: creation allowed, secret never returned, live run refused
+    # 16. Real connection: creation allowed, secret never returned, live run
+    # refused. Also covers the stabilization fix: custom_header + auth_header_name.
     r = client.post("/api/connections", headers=hdr(), json={
         "name": "E2E fake", "provider": "openai",
         "base_url": "https://api.openai.invalid/v1",
-        "default_model": "fake-model", "auth_type": "bearer",
-        "api_key": "FAKE_E2E_KEY_123",
+        "default_model": "fake-model", "auth_type": "custom_header",
+        "auth_header_name": "X-Company-Key", "api_key": "FAKE_E2E_KEY_123",
     })
-    check(r.status_code in (200, 201), "создание подключения работает",
+    check(r.status_code in (200, 201),
+          "подключение (custom_header + имя заголовка) создано",
           f"code={r.status_code}")
     conn_id = r.json().get("id")
+    check(r.json().get("auth_header_name") == "X-Company-Key",
+          "auth_header_name сохранён и отражён в ответе")
     r = client.get("/api/connections")
     check("FAKE_E2E_KEY_123" not in r.text,
           "ключ НЕ возвращается в списке подключений")
@@ -311,6 +315,35 @@ def main() -> int:
     check(r.status_code == 400,
           "запуск на реальном подключении отклонён (живые вызовы отключены)",
           f"code={r.status_code}")
+
+    # 16b. Ручное управление моделями (стабилизация): всё через существующий
+    # ModelRegistry, без внешних вызовов, availability остаётся unknown.
+    r = client.post(f"/api/connections/{conn_id}/models",
+                    headers=hdr(), json={"model_id": "fake-model-2"})
+    check(r.status_code == 201, "модель добавлена вручную", f"code={r.status_code}")
+    entry = r.json()
+    check(entry.get("availability") == "unknown" and entry.get("added_manually") is True,
+          "ручное добавление не подтверждает доступность (availability unknown)")
+    r = client.post(f"/api/connections/{conn_id}/models/fake-model-2/roles",
+                    headers=hdr(), json={"role": "task_model", "assigned": True})
+    check(r.status_code == 200, "роль назначена", f"code={r.status_code}")
+    r = client.patch(f"/api/connections/{conn_id}/models/fake-model-2",
+                     headers=hdr(), json={"is_primary": True, "max_cost_usd": 0.5})
+    check(r.status_code == 200 and r.json().get("is_primary") is True,
+          "основная модель и лимит установлены", f"code={r.status_code}")
+    r = client.patch(f"/api/connections/{conn_id}", headers=hdr(),
+                     json={"max_cost_usd": 2.0})
+    check(r.status_code == 200, "лимит подключения установлен")
+    r = client.patch(f"/api/connections/{conn_id}", headers=hdr(),
+                     json={"max_cost_usd": None})
+    check(r.status_code == 200, "явный null снимает лимит подключения")
+    r = client.get("/api/connections")
+    cleared = [c for c in r.json()["connections"] if c.get("id") == conn_id]
+    check(cleared and cleared[0].get("max_cost_usd") is None,
+          "после null лимит подключения пуст (повторное чтение)")
+    r = client.post("/api/connections/{0}/models".format(conn_id),
+                    headers=hdr(), json={"model_id": "x", "unknown_field": 1})
+    check(r.status_code == 400, "неизвестное поле отклоняется (не игнорируется)")
 
     # 17. GET never mutates: /api/state twice identical, no side effects expected
     s1 = client.get("/api/state").json()

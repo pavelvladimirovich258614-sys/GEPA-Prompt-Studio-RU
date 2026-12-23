@@ -501,6 +501,16 @@ class ExperimentRunner:
                            "оценок для честного вывода.")
         seed_total = comparison["seed"]["total"]
         best_total = comparison["optimized"]["total"]
+        if comparison.get("partial_evaluation"):
+            # A judge error never confirms an improvement: say so explicitly.
+            note += (
+                f"DEEP: промпты выполнены на {n_examples} примерах; оценка частично "
+                f"не удалась — улучшение не доказано (ошибка оценщика: часть модельных "
+                f"оценок не выполнена, итоги посчитаны без них). Средние оценки: "
+                f"seed {seed_total:.3f} → оптимизированный {best_total:.3f} — "
+                "числа несопоставимы, утверждать улучшение результата нельзя."
+            )
+            return note
         if comparison["improved"]:
             note += (
                 f"DEEP: промпты выполнены на {n_examples} примерах; средняя оценка ответов: "
@@ -529,17 +539,36 @@ class ExperimentRunner:
         criteria,
         examples: tuple[str, ...],
     ) -> Optional[dict]:
-        """Averaged per-criterion comparison of seed vs optimized executions."""
+        """Averaged per-criterion comparison of seed vs optimized executions.
+
+        A judge error (score=None, marked "judge_errors" in the evaluation)
+        must never confirm an improvement: the comparison is marked
+        "partial_evaluation" and `improved` is forced to False (the totals
+        may then be computed over different criteria sets and are not a
+        proof of anything).
+        """
         seed_evals = sink.evaluations_of(seed_text)
         best_evals = sink.evaluations_of(best_text)
         if not seed_evals or not best_evals:
             return None
 
-        def averaged(eval_list: list[dict]) -> tuple[dict[str, float], float]:
-            means: dict[str, float] = {}
+        partial_evaluation = any(
+            evaluation.get("judge_errors")
+            for evaluation in (*seed_evals, *best_evals)
+        )
+
+        def averaged(eval_list: list[dict]) -> tuple[dict[str, Optional[float]], float]:
+            means: dict[str, Optional[float]] = {}
             for criterion in criteria:
-                values = [e.get("scores", {}).get(criterion.name, 0.0) for e in eval_list]
-                means[criterion.name] = round(sum(values) / len(values), 4)
+                values = []
+                for evaluation in eval_list:
+                    value = evaluation.get("scores", {}).get(criterion.name)
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        continue  # None (judge error) or garbage: no value
+                    values.append(float(value))
+                means[criterion.name] = (
+                    round(sum(values) / len(values), 4) if values else None
+                )
             return means, weighted_total(means, criteria)
 
         seed_means, seed_total = averaged(seed_evals)
@@ -551,6 +580,12 @@ class ExperimentRunner:
             outcome = "worse"
         else:
             outcome = "equal"
+        note = ("Сравнение средних оценок ответов seed и оптимизированного промптов "
+                "на одних и тех же примерах входа.")
+        if partial_evaluation:
+            note += (" Оценка частично не удалась (ошибка оценщика): часть модельных "
+                     "оценок не выполнена, итоги посчитаны без них — улучшение "
+                     "не доказано.")
         return {
             "examples": list(examples),
             "seed": {
@@ -563,10 +598,10 @@ class ExperimentRunner:
                 "total": best_total,
                 "executions": len(best_evals),
             },
-            "improved": outcome == "improved",
+            "improved": outcome == "improved" and not partial_evaluation,
             "outcome": outcome,
-            "note": "Сравнение средних оценок ответов seed и оптимизированного промптов "
-                    "на одних и тех же примерах входа.",
+            "partial_evaluation": partial_evaluation,
+            "note": note,
         }
 
     # -- GEPA invocation ------------------------------------------------------
@@ -656,7 +691,10 @@ class ExperimentRunner:
             status = RunStatus.STOPPED_BY_USER
             note = (
                 f"Прогон остановлен пользователем. Выполнено вызовов провайдера (sent): "
-                f"{calls}. Частичные результаты сохранены; оптимизация не завершена."
+                f"{calls}. Уже отправленные запросы не прерывались и не объявляются "
+                "отменёнными — их ответы учтены в частичных результатах; новые вызовы "
+                "после остановки не выполнялись. Частичные результаты сохранены; "
+                "оптимизация не завершена."
             )
             error = None
         elif stop_kind == "stopped_by_budget":

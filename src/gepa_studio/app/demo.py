@@ -145,8 +145,9 @@ _REFLECTION_RESPONSE = (
 )
 
 #: The demo evaluator MUST answer strict JSON {"score": 0..1, "comment"}:
-#: workstream A's judge_response() parses it, and malformed JSON is scored
-#: 0.0 with a note — so the demo double speaks the same protocol.
+#: judge_response() parses it; a malformed answer is recorded as an
+#: evaluator ERROR (score None), not as a 0.0 quality score — the demo
+#: speaks the same strict protocol (stabilization block).
 _EVALUATOR_RESPONSE = json.dumps({
     "score": 0.72,
     "comment": (

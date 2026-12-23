@@ -110,11 +110,14 @@ def build_provider(
     # tracker's policy when one is passed (predictable opt-in), otherwise
     # the safe default "block".
     policy = tracker.budget.unknown_cost_policy if tracker is not None else "block"
+    # PATCH may clear optional connection fields (explicit null); BudgetConfig
+    # rejects None for these, so fall back to documented defaults here
+    # (coordination note from the stabilization block).
     connection_budget = BudgetConfig(
         max_cost_usd=cfg.max_cost_usd,
         max_calls=cfg.max_calls,
-        timeout_seconds=cfg.timeout_seconds,
-        max_retries=cfg.max_retries,
+        timeout_seconds=60.0 if cfg.timeout_seconds is None else cfg.timeout_seconds,
+        max_retries=3 if cfg.max_retries is None else cfg.max_retries,
         unknown_cost_policy=policy,
         scope_connection_id=cfg.id,
     )

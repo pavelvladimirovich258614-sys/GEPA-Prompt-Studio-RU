@@ -215,6 +215,11 @@
                 <option value="none">Без авторизации</option>
               </select>
             </div>
+            <div class="field" id="conn-auth-header-field" hidden>
+              <label for="conn-auth-header-name">Имя заголовка авторизации</label>
+              <input id="conn-auth-header-name" class="input" type="text" autocomplete="off" placeholder="Например: X-Company-Key">
+              <p class="field-hint">Только имя заголовка — оно не секрет и хранится в обычном конфиге. Само значение ключа уйдёт в защищённое хранилище.</p>
+            </div>
             <div class="field">
               <label for="conn-api-key">API-ключ (необязательно)</label>
               <input id="conn-api-key" class="input" type="password" autocomplete="new-password">
