@@ -118,53 +118,81 @@ bash ~/gepa-studio/app/scripts/server/healthcheck.sh
 
 ---
 
-## Reverse proxy и HTTPS (нужен root — шаг владельца)
+## Reverse proxy и HTTPS (одноразовый root-шаг владельца)
 
-Сейчас на сервере НЕТ nginx/caddy/certbot, порты 80/443 свободны, а
-`botdeploy` не может занять привилегированные порты и ставить пакеты
-(`net.ipv4.ip_unprivileged_port_start=1024`, sudo — только два systemctl).
-Поэтому внешний HTTPS-адрес включается так (от root):
+Сейчас на сервере НЕТ nginx/certbot, порты 80/443 свободны, а `botdeploy` не
+может ставить пакеты и занимать привилегированные порты (`net.ipv4.
+ip_unprivileged_port_start=1024`, sudo — только два systemctl). Постоянные
+sudo-права `botdeploy` НЕ расширяются; root-пароль в переписке не нужен.
 
-```bash
-# 1. Пакеты
-apt-get update && apt-get install -y nginx certbot python3-certbot-nginx
+Всё делает один идемпотентный скрипт `scripts/server/setup_https_root.sh`
+(лежит в репозитории на сервере после `deploy.sh`).
 
-# 2. Каталог для ACME-проверки
-mkdir -p /var/www/gepa-studio-acme
-
-# 3. Временный HTTP-конфиг (только ACME), получить сертификат
-#    (пример: /etc/nginx/sites-available/gepa-studio — из репозитория,
-#     scripts/server/nginx-gepa-studio.conf; на этапе получения сертификата
-#     раскомментировать/использовать блок server на 80 с location ACME)
-certbot certonly --webroot -w /var/www/gepa-studio-acme -d gepa-studio.cc.cd
-
-# 4. Полный конфиг сайта и включение
-cp /home/botdeploy/gepa-studio/app/scripts/server/nginx-gepa-studio.conf \
-   /etc/nginx/sites-available/gepa-studio
-ln -s /etc/nginx/sites-available/gepa-studio /etc/nginx/sites-enabled/gepa-studio
-nginx -t && systemctl reload nginx
-
-# 5. Автопродление сертификата уже включено пакетом certbot (systemd timer);
-#    проверка: certbot renew --dry-run
-```
-
-После этого:
+**Где выполнить:** административная консоль хостинга (root-shell/VNC/
+веб-консоль сервера 162.141.123.187). Одна команда:
 
 ```bash
-curl -sI http://gepa-studio.cc.cd/ | head -3      # 301 -> https
-curl -s -o /dev/null -w '%{http_code}\n' https://gepa-studio.cc.cd/login   # 200
-curl -s -o /dev/null -w '%{http_code}\n' https://gepa-studio.cc.cd/api/state # 401
+bash /home/botdeploy/gepa-studio/app/scripts/server/setup_https_root.sh
 ```
 
-Защита Host/Origin при этом НЕ отключается: приложение принимает
+Необязательно указать email для Let's Encrypt (без него — без email):
+
+```bash
+GEPA_CERTBOT_EMAIL=you@example.com bash /home/botdeploy/gepa-studio/app/scripts/server/setup_https_root.sh
+```
+
+Скрипт сам, по шагам, с проверками и остановкой при ошибке:
+
+1. проверяет root, наличие исходных конфигов, что приложение слушает
+   `127.0.0.1:8765`, ставит `nginx` + `certbot` (если их нет);
+2. проверяет конфликты: чужой `server_name gepa-studio.cc.cd` в nginx и
+   слушателей 80/443 не от nginx — при конфликте останавливается, ничего не
+   перезаписывает; проверяет DNS (A-запись);
+3. делает резервную копию изменяемых файлов в
+   `/var/backups/gepa-studio-https/<UTC-время>/`;
+4. если сертификата ещё нет: включает **временный HTTP-конфиг только с
+   ACME-челленджем** (`/.well-known/acme-challenge/`), проверяет ответ
+   challenge через nginx (200), затем `certbot certonly --webroot`;
+5. проверяет TLS-файлы сертификата: `fullchain.pem`/`privkey.pem` существуют,
+   сертификат не просрочен, выдан на `gepa-studio.cc.cd`, ключ соответствует
+   сертификату;
+6. настраивает автопродление: renewal-конфиг certbot (webroot), deploy-hook
+   `/etc/letsencrypt/renewal-hooks/deploy/gepa-studio-reload-nginx.sh`
+   (перезагрузка nginx после обновления, с предварительным `nginx -t`),
+   включает `certbot.timer`, проверяет hook и `certbot renew --dry-run`;
+7. только после этого ставит полный HTTPS-конфиг
+   (`/etc/nginx/sites-available/gepa-studio` + snippet
+   `/etc/nginx/snippets/gepa-studio-ssl.conf`), проверяет `nginx -t`,
+   делает `systemctl reload nginx`;
+8. проверяет результат: HTTP→HTTPS 301, `https://gepa-studio.cc.cd/login` → 200,
+   `/api/state` без входа → 401, чужой Host → 403, сертификат nginx
+   проверяется по цепочке/имени, порт 8765 остаётся только на loopback.
+
+При любой ошибке скрипт возвращает конфиги nginx из резервной копии
+(сообщение в консоли указывает каталог). Повторный запуск безопасен:
+существующий валидный сертификат не запрашивается заново, конфиги
+переустанавливаются идемпотентно.
+
+Скрипт НЕ меняет SSH-доступ, firewall, sudoers, не останавливает чужие службы
+(`psycholog-bot`, `hermes-proxy` не затрагиваются), не отключает Host/Origin
+защиту и не использует CORS `*`. Секреты в вывод не попадают.
+
+После успешного запуска проверка (уже без root):
+
+```bash
+curl -sI http://gepa-studio.cc.cd/ | head -3                          # 301 -> https
+curl -s -o /dev/null -w '%{http_code}\n' https://gepa-studio.cc.cd/login          # 200
+curl -s -o /dev/null -w '%{http_code}\n' https://gepa-studio.cc.cd/api/state      # 401
+ss -tln | grep 8765                                                   # только 127.0.0.1:8765
+```
+
+Защита Host/Origin не отключается: приложение принимает
 `Host: gepa-studio.cc.cd` и `Origin: https://gepa-studio.cc.cd`
-(`--public-url`), посторонние Host/Origin получают 403. CORS `*` не
-используется. Отладочные интерфейсы (docs/openapi) отключены.
+(`--public-url`), посторонние Host/Origin получают 403. Отладочные интерфейсы
+(docs/openapi) отключены.
 
 Если сертификат и proxy уже есть в инфраструктуре — достаточно
 проксировать `127.0.0.1:8765` с передачей `Host` и `X-Forwarded-Proto: https`.
-
----
 
 ## Ограничения этого выпуска
 
