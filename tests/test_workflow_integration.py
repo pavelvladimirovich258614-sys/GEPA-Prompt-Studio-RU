@@ -740,3 +740,103 @@ class TestServerModeHostOrigin:
             "Origin": f"http://{self.DOMAIN}",
         })
         assert refused_http.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# 7. Авторизация, подключённая в create_app (интеграция ветки A)
+# ---------------------------------------------------------------------------
+
+class TestAuthWiring:
+    def _app(self, tmp_path):
+        from gepa_studio.app.auth import AuthConfig, hash_password
+
+        auth = AuthConfig(
+            username="owner",
+            password_hash=hash_password("owner-strong-password", iterations=1000),
+            session_secret=b"test-session-secret-0123456789abcdef",
+        )
+        data_dir = tmp_path / ".gepa_studio"
+        app = create_app(
+            data_dir=data_dir, demo_mode=True, port=PORT,
+            secret_store=FileSecretStore(data_dir / "secrets.json"),
+            auth_config=auth,
+            allowed_hosts={"127.0.0.1", "localhost", "gepa-studio.cc.cd"},
+            public_origins={"https://gepa-studio.cc.cd"},
+        )
+        return TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
+
+    def test_login_page_and_flow(self, tmp_path):
+        client = self._app(tmp_path)
+        assert client.get("/api/state").status_code == 401
+        page = client.get("/login")
+        assert page.status_code == 200
+        assert "Вход" in page.text
+        status = client.get("/api/auth/status").json()
+        assert status == {"auth_required": True, "authenticated": False}
+
+        bad = client.post(
+            "/api/auth/login",
+            json={"username": "owner", "password": "wrong"},
+            headers=sec_headers(),
+        )
+        assert bad.status_code == 401
+
+        good = client.post(
+            "/api/auth/login",
+            json={"username": "owner", "password": "owner-strong-password"},
+            headers=sec_headers(),
+        )
+        assert good.status_code == 200, good.text
+        assert good.json() == {"ok": True}
+        assert client.get("/api/state").status_code == 200
+        assert client.get("/api/auth/status").json()["authenticated"] is True
+        # Static SPA assets are behind auth as well.
+        assert client.get("/").status_code == 200
+        assert client.get("/app.js").status_code == 200
+
+        out = client.post("/api/auth/logout", headers=sec_headers())
+        assert out.status_code == 200
+        assert client.get("/api/state").status_code == 401
+
+    def test_host_guard_not_bypassed_by_auth_cookie(self, tmp_path):
+        client = self._app(tmp_path)
+        login = client.post(
+            "/api/auth/login",
+            json={"username": "owner", "password": "owner-strong-password"},
+            headers=sec_headers(),
+        )
+        assert login.status_code == 200
+        assert client.get(
+            "/api/state", headers={"Host": "evil.example"}
+        ).status_code == 403
+
+    def test_login_over_https_sets_secure_cookie(self, tmp_path):
+        from gepa_studio.app.auth import AuthConfig, hash_password
+
+        auth = AuthConfig(
+            username="owner",
+            password_hash=hash_password("owner-strong-password", iterations=1000),
+            session_secret=b"test-session-secret-0123456789abcdef",
+        )
+        data_dir = tmp_path / ".gepa_studio"
+        app = create_app(
+            data_dir=data_dir, demo_mode=True, port=PORT,
+            secret_store=FileSecretStore(data_dir / "secrets.json"),
+            auth_config=auth,
+            allowed_hosts={"127.0.0.1", "localhost", "gepa-studio.cc.cd"},
+            public_origins={"https://gepa-studio.cc.cd"},
+        )
+        client = TestClient(app, base_url="https://gepa-studio.cc.cd")
+        good = client.post(
+            "/api/auth/login",
+            json={"username": "owner", "password": "owner-strong-password"},
+            headers={
+                "X-Studio-Request": "1",
+                "Origin": "https://gepa-studio.cc.cd",
+            },
+        )
+        assert good.status_code == 200, good.text
+        cookie = good.headers.get("set-cookie", "")
+        assert "HttpOnly" in cookie
+        assert "secure" in cookie.lower()
+        assert client.get("/api/state").status_code == 200

@@ -284,12 +284,24 @@ def create_app(
             if str(name).strip()
         )
         if resolved_hosts:
-            context.allowed_hosts = resolved_hosts
+            # Loopback names always remain allowed (the service listens on
+            # 127.0.0.1; the guard must never lock the operator out of the
+            # local health check).
+            context.allowed_hosts = ALLOWED_HOST_NAMES | resolved_hosts
     if public_origins:
         context.public_origins = frozenset(
             str(origin).strip().rstrip("/").lower()
             for origin in public_origins if str(origin).strip()
         )
+        # A public origin's hostname is also a legitimate Host header.
+        origin_hosts = frozenset(
+            (urlsplit(origin).hostname or "").lower()
+            for origin in context.public_origins
+        ) - {""}
+        if origin_hosts:
+            context.allowed_hosts = frozenset(
+                context.allowed_hosts | origin_hosts
+            )
     context.auth_config = auth_config
     # A fresh process cannot finish runs that were queued/running when the
     # previous process died: mark them interrupted (no automatic rerun).
@@ -317,6 +329,12 @@ def create_app(
     register_models_routes(app)
     register_sessions_routes(app)
     register_chains_routes(app)
+    # Authentication routes (login page + /api/auth/*). They are always
+    # mounted; without auth_config they only report "auth not required",
+    # so the local loopback build behaves exactly as before.
+    from .auth import register_auth_routes as _register_auth_routes
+
+    _register_auth_routes(app)
     # Launch routes (bindings: available choices + plan preview) — read-only
     # endpoints on top of the current app state; the run creation keeps its
     # own endpoint below.
