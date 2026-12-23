@@ -191,6 +191,43 @@ proxy_configs_mention_hermes() {
     return "$found"  # 0 = найдено (общая служба), 1 = чисто
 }
 
+# Стоковый nginx без чужой конфигурации: sites-enabled пуст или содержит
+# только стандартный default Ubuntu (server_name _;, без proxy_pass),
+# conf.d пуст, в sites-available нет других сайтов. Это состояние после
+# неудачной первой установки (наш конфиг откатан) — повтор можно продолжать.
+nginx_is_pristine() {
+    local f base
+    [ -d /etc/nginx ] || return 1
+    if [ -d /etc/nginx/conf.d ]; then
+        for f in /etc/nginx/conf.d/*; do
+            [ -e "$f" ] || continue
+            return 1
+        done
+    fi
+    if [ -d /etc/nginx/sites-enabled ]; then
+        for f in /etc/nginx/sites-enabled/*; do
+            [ -e "$f" ] || continue
+            base="$(basename "$f")"
+            [ "$base" = "default" ] || return 1
+            grep -qF "server_name _;" "$f" 2>/dev/null || return 1
+            if grep -qE "^[[:space:]]*proxy_pass[[:space:]]" "$f" 2>/dev/null; then
+                return 1
+            fi
+        done
+    fi
+    if [ -d /etc/nginx/sites-available ]; then
+        for f in /etc/nginx/sites-available/*; do
+            [ -e "$f" ] || continue
+            base="$(basename "$f")"
+            case "$base" in
+                default|gepa-studio) ;;
+                *) return 1 ;;
+            esac
+        done
+    fi
+    return 0
+}
+
 # Наш сайт уже установлен этим скриптом ранее?
 own_site_installed() {
     [ -f "$SITE_AVAIL" ] && grep -qF "$SITE_MARKER" "$SITE_AVAIL" 2>/dev/null
@@ -220,6 +257,28 @@ curl_code_retry() {
         sleep 1
     done
     printf '%s' "$code"
+}
+
+# Ожидание готовности ACME-челленджа через nginx после reload: ограниченное
+# число повторов (15 x 1с); проверяется и HTTP-код (200), и ТЕЛО ответа
+# (совпадение с ожидаемой строкой), а не только код.
+wait_acme_challenge() {
+    local acme_path="$1"
+    local attempt code body tmp
+    tmp="$(mktemp)"
+    for attempt in $(seq 1 15); do
+        code="$(curl -sS -o "$tmp" -w '%{http_code}' \
+            -H "Host: ${DOMAIN}" "http://127.0.0.1${acme_path}" 2>/dev/null || true)"
+        body="$(cat "$tmp" 2>/dev/null || true)"
+        if [ "$code" = "200" ] && [ "$body" = "acme-probe-ok" ]; then
+            rm -f "$tmp"
+            return 0
+        fi
+        sleep 1
+    done
+    rm -f "$tmp"
+    warn "ACME challenge: после 15 попыток код=${code:-нет}, последнее тело: ${body:0:80}"
+    return 1
 }
 
 cert_ready() {
@@ -283,11 +342,19 @@ fi
 # 2в. Есть ли уже какие-то reverse proxy пакеты/конфиги.
 EXISTING_PROXY="$(describe_running_proxies)"
 if [ "$EXISTING_PROXY" != "нет" ]; then
-    # Чужой или общий reverse proxy (или уже установленный не нами nginx).
-    if [ "$NGINX_WAS_PRESENT" -eq 1 ] && own_site_installed \
+    # Разрешены ровно два случая: наш ранее установленный сайт (идемпотентный
+    # повтор) ИЛИ стоковый nginx без чужих сайтов (состояние после неудачной
+    # первой установки, когда наш конфиг откатили). Всё остальное — чужой
+    # proxy, его не изменяем и не перезагружаем.
+    if [ "$NGINX_WAS_PRESENT" -eq 1 ] \
+       && { own_site_installed || nginx_is_pristine; } \
        && ! proxy_configs_mention_hermes \
        && ! hermes_depends_on_proxy; then
-        say "найден nginx с ранее установленным нашим сайтом GEPA — продолжаем (идемпотентный повтор)"
+        if own_site_installed; then
+            say "найден nginx с ранее установленным нашим сайтом GEPA — продолжаем (идемпотентный повтор)"
+        else
+            say "найден nginx в стоковом состоянии (без чужих сайтов) — продолжаем (восстановление после частичной установки)"
+        fi
     else
         printf '%s\n' "$EXISTING_PROXY" >&2
         die "обнаружены существующие reverse proxy компоненты (см. выше), не созданные этим скриптом. Общую службу не изменяю и не перезагружаю. Ответственный шаг: развернуть конфиг scripts/server/nginx-gepa-studio.conf вручную в вашем proxy, передавая Host \$host и X-Forwarded-Proto \$scheme на 127.0.0.1:${APP_PORT}"
@@ -305,30 +372,46 @@ if [ -n "$BUSY_PORTS" ]; then
 fi
 
 # 2д. DNS.
-DNS_IP="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1; exit}' || true)"
+DNS_IP="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
 A_IP="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
 say "DNS ${DOMAIN}: ${A_IP:-(не разрешается)}"
 [ -n "$DNS_IP" ] || die "домен ${DOMAIN} не разрешается в IPv4 — проверьте A-запись"
 
 # 2е. Проверка кандидатов пакетов (без установки и без apt-get update).
 if [ "$NGINX_WAS_PRESENT" -eq 0 ] || [ "$CERTBOT_WAS_PRESENT" -eq 0 ]; then
+    # Разбор вывода APT не зависит от локали: LC_ALL=C принудительно даёт
+    # английские строки ("Candidate:", "upgraded", "newly installed").
+    # Ручная правка с прода (проверка Candidate без раннего выхода grep -q,
+    # из-за SIGPIPE/141 при set -o pipefail) сохранена по смыслу: вывод
+    # читает awk целиком, раннего выхода из пайплайна нет.
     for pkg in nginx certbot; do
         command -v "$pkg" >/dev/null 2>&1 && continue
-        if ! apt-cache policy "$pkg" 2>/dev/null | grep -q "Candidate: [0-9]"; then
-            die "у пакета ${pkg} нет кандидата в текущих индексах apt. apt-get update/upgrade скрипт не запускает — обновите индексы отдельно и повторите"
-        fi
+        CANDIDATE="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ && !seen { print $2; seen=1 }')"
+        case "$CANDIDATE" in
+            ""|"(none)")
+                die "у пакета ${pkg} нет кандидата в текущих индексах apt. apt-get update/upgrade скрипт не запускает — обновите индексы отдельно и повторите"
+                ;;
+        esac
     done
     # Симуляция установки: показываем, что и сколько будет установлено/обновлено.
-    SIM="$(apt-get -s install --no-upgrade --no-install-recommends nginx certbot 2>&1 || true)"
-    UPGRADED="$(printf '%s\n' "$SIM" | grep -oE '^[0-9]+ upgraded' | awk '{print $1}' | head -1)"
-    if [ -z "$UPGRADED" ]; then
+    SIM="$(LC_ALL=C apt-get -s install --no-upgrade --no-install-recommends nginx certbot 2>&1 || true)"
+    # Ошибки плана APT (E:) — стоп, а не разбор пустого результата.
+    if printf '%s\n' "$SIM" | awk '/^E: / { bad=1 } END { exit bad ? 1 : 0 }'; then
+        :
+    else
+        die "apt-get -s сообщил об ошибке плана установки: остановлен шаг"
+    fi
+    # Строка итога: "0 upgraded, 10 newly installed, 0 to remove and ...".
+    PLAN="$(printf '%s\n' "$SIM" | awk '/^[0-9]+ upgraded/ && !seen { print $1, $3; seen=1 }')"
+    UPGRADED="${PLAN%% *}"
+    NEWCNT="${PLAN##* }"
+    if [ -z "$UPGRADED" ] || [ -z "$NEWCNT" ] || [ "$UPGRADED" = "$PLAN" ]; then
         die "не удалось получить план установки пакетов (apt-get -s): остановлен шаг"
     fi
     if [ "$UPGRADED" != "0" ]; then
         die "установка потребовала бы обновить уже установленные пакеты (${UPGRADED} upgraded): общие зависимости не обновляю"
     fi
-    NEWCNT="$(printf '%s\n' "$SIM" | grep -oE '[0-9]+ newly installed' | awk '{print $1}' | head -1)"
-    say "план apt: новых пакетов ${NEWCNT:-?}, обновлений 0 (--no-upgrade --no-install-recommends)"
+    say "план apt: новых пакетов ${NEWCNT}, обновлений 0 (--no-upgrade --no-install-recommends)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -348,6 +431,17 @@ fi
 # NGINX_WAS_PRESENT / NGINX_WAS_ACTIVE / CERTBOT_TIMER_WAS_ACTIVE остаются
 # снимком состояния ДО запуска: он нужен для честного отката.
 say "nginx: $(nginx -v 2>&1 | sed 's/^nginx version: //') · certbot: $(certbot --version 2>&1 | head -1)"
+
+# nginx должен пережить перезагрузку сервера: apt-установка на Ubuntu
+# запускает службу, но автозагрузку не гарантирует (на практике
+# is-enabled=disabled). Включаем явно; идемпотентно, без перезапуска.
+if ! systemctl is-enabled --quiet nginx 2>/dev/null; then
+    if systemctl enable nginx >/dev/null 2>&1; then
+        say "nginx включён в автозагрузку (systemctl enable nginx)"
+    else
+        warn "не удалось включить nginx в автозагрузку — выполните: systemctl enable nginx"
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Резервная копия изменяемых файлов конфигурации
@@ -427,15 +521,13 @@ else
     PROBE="probe-$$-$(date +%s)"
     printf 'acme-probe-ok\n' > "${ACME_ROOT}/.well-known/acme-challenge/${PROBE}"
     chmod 644 "${ACME_ROOT}/.well-known/acme-challenge/${PROBE}"
-    CHALLENGE_CODE="$(curl -s -o /tmp/gepa-acme-probe.$$ -w '%{http_code}' \
-        -H "Host: ${DOMAIN}" \
-        "http://127.0.0.1/.well-known/acme-challenge/${PROBE}" || true)"
-    CHALLENGE_BODY="$(cat /tmp/gepa-acme-probe.$$ 2>/dev/null || true)"
-    rm -f "/tmp/gepa-acme-probe.$$" "${ACME_ROOT}/.well-known/acme-challenge/${PROBE}"
-    if [ "$CHALLENGE_CODE" != "200" ] || [ "$CHALLENGE_BODY" != "acme-probe-ok" ]; then
-        die "ACME challenge недоступен через nginx (код ${CHALLENGE_CODE}): проверьте DNS A, порт 80 и логи nginx"
+    if wait_acme_challenge "/.well-known/acme-challenge/${PROBE}"; then
+        say "ACME challenge отвечает: HTTP 200, содержимое верное (после reload)"
+    else
+        rm -f "${ACME_ROOT}/.well-known/acme-challenge/${PROBE}"
+        die "ACME challenge недоступен через nginx после reload: проверьте DNS A, порт 80 и journalctl -u nginx"
     fi
-    say "ACME challenge отвечает: HTTP 200"
+    rm -f "${ACME_ROOT}/.well-known/acme-challenge/${PROBE}"
 
     STAGE="получение сертификата Let's Encrypt (только ${DOMAIN})"
     CERTBOT_ARGS=(
