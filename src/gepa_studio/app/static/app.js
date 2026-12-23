@@ -375,6 +375,10 @@
     return el('div', { class: 'success-box', role: 'status' }, message);
   }
 
+  function infoBox(message) {
+    return el('div', { class: 'info-box' }, message);
+  }
+
   function emptyState(message) {
     return el('div', { class: 'empty-state' }, message);
   }
