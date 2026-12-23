@@ -28,6 +28,10 @@ dependencies = [
     # - tenacity 9.2.1: GEPA требует >=8.0.0; Used for managed retries.
     "openai==2.54.0",
     "tenacity==9.2.1",
+    # Локальное приложение (большой блок 2026-12-24). Версии зафиксированы
+    # осознанно; uvicorn[standard] ставится отдельно при необходимости.
+    "fastapi==0.168.4",
+    "uvicorn==0.58.0",
 ]
 
 [project.optional-dependencies]
@@ -45,8 +49,5 @@ python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
 
-[tool.setuptools]
-packages = ["gepa_studio"]
-
-[tool.setuptools.package-dir]
-gepa_studio = "src/gepa_studio"
+[tool.setuptools.packages.find]
+where = ["src"]
