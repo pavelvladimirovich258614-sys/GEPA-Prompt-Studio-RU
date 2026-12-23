@@ -1,0 +1,19 @@
+[Unit]
+Description=GEPA-Prompt-Studio-RU: закрытый экземпляр (127.0.0.1)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gepa-studio/app
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=%h/gepa-studio/env
+ExecStart=%h/gepa-studio/venv/bin/python -m gepa_studio.app --port 8765 --data-dir %h/gepa-studio-data --public-url https://gepa-studio.cc.cd --secret-store fernet
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=default.target
