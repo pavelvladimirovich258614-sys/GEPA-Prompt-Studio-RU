@@ -32,6 +32,10 @@ dependencies = [
     # осознанно; uvicorn[standard] ставится отдельно при необходимости.
     "fastapi==0.168.4",
     "uvicorn==0.58.0",
+    # Серверный SecretStore (Linux/VPS): шифрованное файловое хранилище.
+    # Версия зафиксирована под установленную на сервере python3-cryptography
+    # (41.0.7), чтобы не тянуть лишнее обновление на VPS.
+    "cryptography==41.0.7",
 ]
 
 [project.optional-dependencies]
