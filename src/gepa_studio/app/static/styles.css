@@ -875,6 +875,11 @@ textarea.input {
   text-decoration: underline;
 }
 
+/* Invalid numeric field (review F6): error text lives in the status slot. */
+.input[aria-invalid="true"] {
+  border-color: var(--err);
+}
+
 .connections {
   display: grid;
   gap: 12px;

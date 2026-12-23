@@ -43,6 +43,8 @@ from gepa_studio.experiments import (
     RunStopped,
     build_deep_criteria,
 )
+from gepa_studio.experiments import evaluators as evaluators_module
+from gepa_studio.experiments.criteria import weighted_total
 from gepa_studio.experiments.evaluators import judge_response
 from gepa_studio.providers.mock import MockProvider
 from gepa_studio.task.classify import TaskClassification
@@ -54,6 +56,7 @@ GOAL = "Напиши пост про пользу сна для корпорат
 SEED = "Напиши пост про пользу сна."
 JUDGE_OK = '{"score": 0.75, "comment": "ответ по существу"}'
 STOPPED_RESPONSE = "Ответ получен уже после установки остановки."
+PLAIN_ANSWER = "Просто ответ без структуры, без списков и заголовков."
 MARKER = "\nТребование к ответу: оформи ответ НУМЕРОВАННЫЙ СПИСОК."
 
 
@@ -109,7 +112,7 @@ class PlainTaskMock(MockProvider):
         self.calls.append(list(messages))
         self._record_usage(model=self.model, prompt_tokens=30, completion_tokens=30,
                            latency=0.001, success=True)
-        return "Просто ответ без структуры, без списков и заголовков."
+        return PLAIN_ANSWER
 
 
 class StructuredTaskMock(MockProvider):
@@ -269,6 +272,43 @@ class TestStopBetweenProviderCalls:
         assert len(record["examples"]) == 1
         assert record["examples"][0]["scores"]["response_relevant"] == 0.75
 
+    def test_stop_inside_judge_response_keeps_task_answer(self, monkeypatch):
+        """Race (review F2): the stop slips in BETWEEN DeepEvaluator's own
+        check and judge_response's internal check (another thread sets the
+        event in the real app). Deterministic model: a wrapper around
+        judge_response sets the event right before delegating, so the
+        internal _check_stop fires. The already-received task answer must
+        still be flushed to the sink (not lost), then RunStopped re-raised."""
+        stop_event = threading.Event()
+        real_judge_response = evaluators_module.judge_response
+
+        def race_judge_response(evaluator_provider, *, goal, example, response,
+                                stop_event=None):
+            stop_event.set()
+            return real_judge_response(evaluator_provider, goal=goal, example=example,
+                                       response=response, stop_event=stop_event)
+
+        monkeypatch.setattr(evaluators_module, "judge_response", race_judge_response)
+
+        task = PlainTaskMock()
+        judge = MockProvider(response_text=JUDGE_OK)
+        evaluations = ListSink()
+        evaluator = DeepEvaluator(
+            make_spec(), None, build_deep_criteria(make_spec()),
+            ("пример один", "пример два"),
+            task_provider=task, evaluator_provider=judge,
+            stop_event=stop_event, sink=evaluations,
+        )
+        with pytest.raises(RunStopped):
+            evaluator(SEED)
+        assert len(task.calls) == 1           # the task answer WAS received
+        assert len(judge.calls) == 0          # the judge provider was never reached
+        assert len(evaluations.records) == 1  # the answer is NOT lost from the sink
+        record = evaluations.records[0]
+        assert record.get("partial") is True
+        assert record["examples"][0]["response"] == PLAIN_ANSWER
+        assert record["examples"][0]["scores"]["response_relevant"] is None
+
 
 # ---------------------------------------------------------------------------
 # Defect 3: strict judge validation
@@ -289,6 +329,10 @@ class TestJudgeStrictValidation:
         '{"score": 5.0}',            # out of range: ERROR, no clamp
         '{"score": -1.0}',
         '{"score": 42}',
+        # Review F1: a valid-JSON huge int passes isinstance(int) but
+        # math.isfinite(raw) raises OverflowError ("int too large to convert
+        # to float") — must be a judge error, not a crashed run.
+        '{"score": ' + "9" * 400 + '}',
         'ответ оценщика вообще не JSON',
     ])
     def test_invalid_score_rejected_as_error(self, raw):
@@ -393,3 +437,44 @@ class TestJudgeErrorPolicy:
         assert side_info["criteria_scores"]["response_relevant"] is None
         assert total < 1.0
         assert "ошибка оценщика" in side_info["Feedback"]
+
+    def test_huge_int_judge_does_not_crash_run(self):
+        """Review F1: a valid-JSON huge int must be a judge ERROR; the old
+        code crashed the whole run (OverflowError from math.isfinite ->
+        status=error) instead of reporting it honestly."""
+        judge = MockProvider(response_text='{"score": ' + "9" * 400 + '}')
+        task = PlainTaskMock()
+        reflection = MarkerReflectionMock(budget=BudgetConfig(max_calls=100))
+        runner = ExperimentRunner(
+            providers={"task": task, "evaluator": judge, "reflection": reflection},
+            budget=BudgetConfig(),
+        )
+        result = runner.run(make_spec(), make_classification(), SEED, "DEEP",
+                            max_metric_calls=6)
+        assert result.status == RunStatus.COMPLETED  # not "error"
+        assert result.evaluations
+        for evaluation in result.evaluations:
+            assert evaluation.get("judge_errors")
+            for item in evaluation["examples"]:
+                assert item["scores"]["response_relevant"] is None
+        assert result.comparison is not None
+        assert result.comparison["improved"] is False
+        assert "улучшение не доказано" in result.claim_note
+
+
+class TestWeightedTotalSemantics:
+    """Review F3: a criterion MISSING from the scores dict counts as 0.0
+    WITH its weight (as in cea509f and the docstring); an explicit None
+    (judge error — no score exists) is EXCLUDED with its weight."""
+
+    def test_missing_key_zero_with_weight_vs_none_excluded(self):
+        criteria = (
+            Criterion(name="a", description="Критерий А", weight=1,
+                      check="проверка", kind="deterministic"),
+            Criterion(name="b", description="Критерий Б", weight=3,
+                      check="проверка", kind="deterministic"),
+        )
+        # missing key: 0.0 contribution with its full weight -> (1*1 + 0*3) / 4
+        assert weighted_total({"a": 1.0}, criteria) == 0.25
+        # explicit None: judge error, excluded with its weight -> 1*1 / 1
+        assert weighted_total({"a": 1.0, "b": None}, criteria) == 1.0

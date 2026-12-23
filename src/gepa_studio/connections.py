@@ -26,6 +26,7 @@ connections store. None keeps the legacy layout.
 from __future__ import annotations
 
 import json
+import math
 import os
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -107,13 +108,18 @@ class ConnectionConfig:
             problems.append("base_url is empty")
         if self.auth_type is AuthType.CUSTOM_HEADER and not self.auth_header_name:
             problems.append("auth_header_name required for custom_header auth")
-        if self.temperature is not None and not (0.0 <= self.temperature <= 2.0):
-            problems.append("temperature out of range [0, 2]")
+        if self.temperature is not None:
+            if isinstance(self.temperature, bool) or not isinstance(self.temperature, (int, float)) \
+                    or math.isnan(self.temperature) or math.isinf(self.temperature) \
+                    or not (0.0 <= self.temperature <= 2.0):
+                problems.append("temperature out of range [0, 2]")
         if self.max_tokens is not None and self.max_tokens <= 0:
             problems.append("max_tokens must be positive")
         if self.context_window is not None and self.context_window <= 0:
             problems.append("context_window must be positive")
-        if self.timeout_seconds <= 0:
+        if isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (int, float)) \
+                or math.isnan(self.timeout_seconds) or math.isinf(self.timeout_seconds) \
+                or self.timeout_seconds <= 0:
             problems.append("timeout_seconds must be positive")
         # None is an accepted "cleared" value here (the API lets users clear
         # optional fields with null); only a real negative number is invalid.
@@ -144,12 +150,19 @@ class ConnectionConfig:
         for price, pname in ((self.price_input_per_1m, "price_input_per_1m"),
                              (self.price_output_per_1m, "price_output_per_1m")):
             if price is not None:
-                import math
                 if isinstance(price, bool) or not isinstance(price, (int, float)) \
                         or math.isnan(price) or math.isinf(price) or price < 0:
                     problems.append(f"{pname} must be a finite number >= 0")
-        if self.max_cost_usd is not None and self.max_cost_usd < 0:
-            problems.append("max_cost_usd must be >= 0")
+        # NaN/Infinity must be rejected (review F1, 2026-12-24): they would
+        # otherwise be STORED (NaN < 0 is False) and every later response
+        # would fail on strict JSON serialization. A negative limit keeps
+        # its own (older) message.
+        if self.max_cost_usd is not None:
+            if isinstance(self.max_cost_usd, bool) or not isinstance(self.max_cost_usd, (int, float)) \
+                    or math.isnan(self.max_cost_usd) or math.isinf(self.max_cost_usd):
+                problems.append("max_cost_usd must be a finite number >= 0")
+            elif self.max_cost_usd < 0:
+                problems.append("max_cost_usd must be >= 0")
         return problems
 
 
@@ -328,10 +341,15 @@ class ConnectionStore:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"Unknown fields: {sorted(unknown)}")
+        previous_auth_header_name = cfg.auth_header_name
         for k, v in fields.items():
             if k == "auth_type" and isinstance(v, str):
                 v = AuthType(v)
             setattr(cfg, k, v)
+        # Rename of the custom auth header: re-key its secret (review F4,
+        # 2026-12-24) BEFORE applying new explicit secret values, so an
+        # explicitly provided value keeps priority on a name conflict.
+        self._migrate_auth_header_secret(connection_id, cfg, previous_auth_header_name)
         for name in (secret_header_values or {}):
             cfg.secret_headers[name] = _header_secret_ref(connection_id, name)
         problems = cfg.validate()
@@ -346,6 +364,43 @@ class ConnectionStore:
         data[connection_id] = self._to_dict(cfg)
         self._write_all(data)
         return cfg
+
+    def _migrate_auth_header_secret(
+        self,
+        connection_id: str,
+        cfg: ConnectionConfig,
+        previous_name: Optional[str],
+    ) -> None:
+        """Re-key the custom auth header's secret after a rename (review F4).
+
+        The secret VALUE of a custom auth header can live in the SecretStore
+        under a ref derived from the header NAME (secret_headers maps the
+        name to that ref); when the header name changes, the entry must move
+        with it, otherwise the config and the stored secret drift apart.
+        No-op when the name did not change or no entry exists under the old
+        name. Never logs or returns the secret value.
+        """
+        new_name = cfg.auth_header_name
+        if (not previous_name or not new_name
+                or previous_name.lower() == new_name.lower()):
+            return
+        old_key = next(
+            (k for k in cfg.secret_headers if k.lower() == previous_name.lower()),
+            None,
+        )
+        if old_key is None:
+            return
+        old_ref = _header_secret_ref(connection_id, old_key)
+        value = self.secrets.get_secret(old_ref)
+        del cfg.secret_headers[old_key]
+        self.secrets.delete_secret(old_ref)
+        # Keep an explicit value for the NEW name if one was stored earlier;
+        # otherwise move the old value under the new ref.
+        if value is not None and new_name.lower() not in {
+            k.lower() for k in cfg.secret_headers
+        }:
+            cfg.secret_headers[new_name] = _header_secret_ref(connection_id, new_name)
+            self.secrets.set_secret(_header_secret_ref(connection_id, new_name), value)
 
     def delete(self, connection_id: str) -> None:
         cfg = self.get(connection_id)  # raises KeyError if unknown

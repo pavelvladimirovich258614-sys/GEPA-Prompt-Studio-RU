@@ -187,3 +187,73 @@ class TestHostNamesExact:
         client, _ = make_client(tmp_path, demo=True)
         response = client.get("/api/state", headers={"Host": host})
         assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# F3 (review 2026-12-24): malformed Host values must be rejected BEFORE any
+# (lenient) URL parsing — a real browser never sends a Host with whitespace,
+# userinfo ('@') or non-ASCII characters, and strip/urlsplit would silently
+# normalize such values into an allowed one.
+# ---------------------------------------------------------------------------
+
+class TestMalformedHostRejected:
+    @pytest.mark.parametrize("host", [
+        "evil@127.0.0.1",            # userinfo — urlsplit hides it in .username
+        "evil.com@127.0.0.1:8765",
+        "127.0.0.1\t",               # trailing tab — stripped away otherwise
+        " 127.0.0.1",                # leading space — stripped away otherwise
+        "127.0.0.1 ",                # trailing space
+        "127.0.0.1\t evil.com",      # internal whitespace
+    ])
+    def test_host_with_specials_403(self, tmp_path, host):
+        client, _ = make_client(tmp_path, demo=True)
+        response = client.get("/api/state", headers={"Host": host})
+        assert response.status_code == 403
+
+    def test_host_non_ascii_403(self, tmp_path):
+        # httpx refuses non-ASCII str header values, so send raw bytes —
+        # the server decodes them and must still reject.
+        client, _ = make_client(tmp_path, demo=True)
+        response = client.get("/api/state",
+                              headers={"Host": b"127.0.0.1\xc3\xa9"})
+        assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# F2 (review 2026-12-24): Origin/Referer with a MALFORMED port raised
+# ValueError in _same_origin (parts.port accessed outside try) → 500;
+# a malformed source must simply be rejected with 403.
+# ---------------------------------------------------------------------------
+
+class TestWeirdOriginPort:
+    def test_origin_malformed_port_403(self, tmp_path):
+        client, _ = make_client(tmp_path, demo=True)
+        response = client.post(
+            "/api/tasks",
+            json={"raw_request": "Проверка Origin с некорректным портом."},
+            headers={"X-Studio-Request": "1",
+                     "Origin": "http://127.0.0.1:8765.evil.com"},
+        )
+        assert response.status_code == 403
+        # Nothing was created.
+        assert client.get("/api/tasks").json()["tasks"] == []
+
+    def test_referer_malformed_port_403(self, tmp_path):
+        client, _ = make_client(tmp_path, demo=True)
+        response = client.post(
+            "/api/tasks",
+            json={"raw_request": "Проверка Referer с некорректным портом."},
+            headers={"X-Studio-Request": "1",
+                     "Referer": "http://127.0.0.1:8765.evil.com/page"},
+        )
+        assert response.status_code == 403
+
+    def test_origin_port_out_of_range_403(self, tmp_path):
+        client, _ = make_client(tmp_path, demo=True)
+        response = client.post(
+            "/api/tasks",
+            json={"raw_request": "Проверка Origin с портом вне диапазона."},
+            headers={"X-Studio-Request": "1",
+                     "Origin": "http://127.0.0.1:99999"},
+        )
+        assert response.status_code == 403

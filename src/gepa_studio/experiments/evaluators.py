@@ -305,17 +305,27 @@ def judge_response(
         return JudgeResult(
             None, "", f"{_JUDGE_ERROR_PREFIX}: score не число (строки и bool не принимаются)"
         )
-    if not math.isfinite(raw):
+    try:
+        # A huge JSON int passes isinstance(int) but cannot become a float
+        # (OverflowError) — an arithmetic failure is a judge ERROR, never a
+        # crashed run.
+        value = float(raw)
+    except (OverflowError, ValueError, TypeError):
+        return JudgeResult(
+            None, "",
+            f"{_JUDGE_ERROR_PREFIX}: score вне диапазона 0..1 (слишком большое число)",
+        )
+    if not math.isfinite(value):
         return JudgeResult(
             None, "", f"{_JUDGE_ERROR_PREFIX}: score не конечное число (NaN/Infinity)"
         )
-    if raw < 0.0 or raw > 1.0:
+    if value < 0.0 or value > 1.0:
         return JudgeResult(
-            None, "", f"{_JUDGE_ERROR_PREFIX}: score вне диапазона 0..1 (получено {raw})"
+            None, "", f"{_JUDGE_ERROR_PREFIX}: score вне диапазона 0..1 (получено {value})"
         )
     comment = data.get("comment")
     comment = comment if isinstance(comment, str) and comment.strip() else "без комментария"
-    return JudgeResult(float(raw), comment, None)
+    return JudgeResult(value, comment, None)
 
 
 def score_response_batch(
@@ -482,10 +492,21 @@ class DeepEvaluator:
                 if self._stop_event is not None and self._stop_event.is_set():
                     entry["partial"] = True
                     _flush_partial_and_stop()
-                result = judge_response(
-                    self._judge, goal=goal_text, example=example,
-                    response=response, stop_event=self._stop_event,
-                )
+                try:
+                    result = judge_response(
+                        self._judge, goal=goal_text, example=example,
+                        response=response, stop_event=self._stop_event,
+                    )
+                except RunStopped:
+                    # Race (another thread set the stop between the check
+                    # above and judge_response's own check): the task answer
+                    # is already received — keep it in a partial record,
+                    # then re-raise (the flush raises RunStopped).
+                    entry["partial"] = True
+                    entry["note"] = (
+                        "остановлено пользователем; оценка ответа не завершена"
+                    )
+                    _flush_partial_and_stop()
                 if result.error is not None:
                     scores[criterion.name] = None
                     entry["model_errors"][criterion.name] = result.error

@@ -48,6 +48,23 @@ def sec_patch(client, url, payload):
     })
 
 
+def sec_raw_post(client, url, body_text):
+    """POST a RAW JSON body (stdlib json.dumps allows NaN/Infinity literals
+    that httpx's json= encoder forbids — exactly how a crafted request
+    reaches the server)."""
+    return client.post(url, content=body_text, headers={
+        "X-Studio-Request": "1", "Origin": f"http://127.0.0.1:{PORT}",
+        "Content-Type": "application/json",
+    })
+
+
+def sec_raw_patch(client, url, body_text):
+    return client.patch(url, content=body_text, headers={
+        "X-Studio-Request": "1", "Origin": f"http://127.0.0.1:{PORT}",
+        "Content-Type": "application/json",
+    })
+
+
 def base_body(**overrides):
     body = {
         "name": "Подключение для теста",
@@ -301,6 +318,142 @@ class TestAuthHeaderNamePatch:
                              {"auth_type": "custom_header"})
         assert response.status_code == 400
         assert "custom_header" in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# F1 (review 2026-12-24): NaN/Infinity must be rejected — pydantic's
+# Optional[float] accepts them and the old validate() only checked < 0
+# (NaN < 0 is False), so a NaN record was STORED and every subsequent
+# GET /api/connections died with 500 (JSON cannot render NaN).
+# ---------------------------------------------------------------------------
+
+class TestFiniteNumbers:
+    @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+    def test_post_max_cost_non_finite_400(self, tmp_path, literal):
+        client, data_dir = make_client(tmp_path)
+        body = json.dumps({
+            "name": "F1", "base_url": "https://x.example.com/v1",
+            "max_cost_usd": float(literal),
+        })
+        response = sec_raw_post(client, "/api/connections", body)
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert isinstance(detail, str) and detail
+        # Nothing was stored: the list keeps working...
+        assert client.get("/api/connections").status_code == 200
+        assert client.get("/api/connections").json()["connections"] == []
+        # ...and the store file stays strict JSON (no NaN/Infinity literals).
+        store_file = data_dir / "connections.json"
+        if store_file.exists():
+            text = store_file.read_text(encoding="utf-8")
+            assert "NaN" not in text and "Infinity" not in text
+
+    def test_post_max_cost_huge_exponent_400(self, tmp_path):
+        """1e400 is VALID strict JSON but parses to Infinity."""
+        client, _ = make_client(tmp_path)
+        body = ('{"name": "F1", "base_url": "https://x.example.com/v1", '
+                '"max_cost_usd": 1e400}')
+        response = sec_raw_post(client, "/api/connections", body)
+        assert response.status_code == 400
+        assert client.get("/api/connections").status_code == 200
+        assert client.get("/api/connections").json()["connections"] == []
+
+    def test_patch_max_cost_non_finite_400(self, tmp_path):
+        client, _ = make_client(tmp_path)
+        connection_id = sec_post(client, "/api/connections", base_body()).json()["id"]
+        for literal in ("NaN", "Infinity"):
+            body = json.dumps({"max_cost_usd": float(literal)})
+            response = sec_raw_patch(client, f"/api/connections/{connection_id}", body)
+            assert response.status_code == 400, literal
+        # The stored value is unchanged (still absent), list still works.
+        assert client.get("/api/connections").json()["connections"][0]["max_cost_usd"] is None
+        assert client.get("/api/connections").status_code == 200
+
+    def test_post_timeout_non_finite_400(self, tmp_path):
+        client, _ = make_client(tmp_path)
+        body = json.dumps({"name": "T", "base_url": "https://x.example.com/v1",
+                           "timeout_seconds": float("nan")})
+        response = sec_raw_post(client, "/api/connections", body)
+        assert response.status_code == 400
+        assert "Таймаут" in response.json()["detail"]
+        assert client.get("/api/connections").status_code == 200
+
+    def test_post_temperature_non_finite_400(self, tmp_path):
+        client, _ = make_client(tmp_path)
+        for literal in ("NaN", "Infinity"):
+            body = json.dumps({"name": "T2", "base_url": "https://x.example.com/v1",
+                               "temperature": float(literal)})
+            response = sec_raw_post(client, "/api/connections", body)
+            assert response.status_code == 400, literal
+        assert client.get("/api/connections").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# F5 (review 2026-12-24): a whitespace-only api_key must be rejected like
+# in POST /key, not silently stored as has_api_key=true.
+# ---------------------------------------------------------------------------
+
+class TestApiKeyWhitespace:
+    @pytest.mark.parametrize("bad_key", ["   ", "", "\t"])
+    def test_post_blank_key_400(self, tmp_path, bad_key):
+        client, _ = make_client(tmp_path)
+        response = sec_post(client, "/api/connections", base_body(api_key=bad_key))
+        assert response.status_code == 400
+        assert "Ключ" in response.json()["detail"]
+        # Nothing was created.
+        assert client.get("/api/connections").json()["connections"] == []
+
+    def test_post_without_key_ok(self, tmp_path):
+        client, _ = make_client(tmp_path)
+        response = sec_post(client, "/api/connections", base_body())
+        assert response.status_code == 201
+        assert response.json()["has_api_key"] is False
+
+    def test_post_valid_key_ok(self, tmp_path):
+        client, _ = make_client(tmp_path)
+        response = sec_post(client, "/api/connections", base_body(api_key=SECRET_KEY))
+        assert response.status_code == 201
+        assert response.json()["has_api_key"] is True
+
+
+# ---------------------------------------------------------------------------
+# F4 (review 2026-12-24): the custom-header secret lives under a ref
+# derived from the header NAME; renaming auth_header_name must migrate it.
+# ---------------------------------------------------------------------------
+
+class TestAuthHeaderRenameMigration:
+    def test_rename_migrates_secret(self, tmp_path):
+        client, data_dir = make_client(tmp_path)
+        created = sec_post(client, "/api/connections", base_body(
+            auth_type="custom_header", auth_header_name="X-Old-Key",
+            secret_headers={"X-Old-Key": COMPANY_SECRET},
+        ))
+        connection_id = created.json()["id"]
+
+        renamed = sec_patch(client, f"/api/connections/{connection_id}",
+                            {"auth_header_name": "X-New-Key"})
+        assert renamed.status_code == 200
+        assert renamed.json()["auth_header_name"] == "X-New-Key"
+
+        store = store_for(data_dir)
+        cfg = store.get(connection_id)
+        # The entry is re-keyed to the new header name...
+        assert set(cfg.secret_headers) == {"X-New-Key"}
+        # ...the VALUE resolves under the new ref...
+        assert store.get_secret_headers(connection_id) == {"X-New-Key": COMPANY_SECRET}
+        # ...and the old ref is gone from the SecretStore.
+        old_ref = f"{connection_id}:header:x-old-key"
+        assert store.secrets.get_secret(old_ref) is None
+
+    def test_rename_without_secret_entry_ok(self, tmp_path):
+        client, _ = make_client(tmp_path)
+        connection_id = sec_post(client, "/api/connections", base_body(
+            auth_type="bearer", auth_header_name="X-Extra",
+        )).json()["id"]
+        renamed = sec_patch(client, f"/api/connections/{connection_id}",
+                            {"auth_header_name": "X-Other"})
+        assert renamed.status_code == 200
+        assert renamed.json()["auth_header_name"] == "X-Other"
 
 
 # ---------------------------------------------------------------------------

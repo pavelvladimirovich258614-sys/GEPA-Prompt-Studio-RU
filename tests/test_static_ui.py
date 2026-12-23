@@ -266,6 +266,41 @@ class TestModelsBlock:
         assert "Ручное добавление не проверяет модель" in js
 
 
+# Пути отправки числовых полей форм: прямой Number() без проверки конечности
+# превращает «1e999» в Infinity и «abc» в NaN, а JSON.stringify — их в null:
+# сервер молча СНЯЛ бы лимит вместо ошибки (ревью F6).
+UNSAFE_NUMBER_SEND_PATTERNS = (
+    r"Number\(row\.input\.value\)",        # форма редактирования подключения
+    r"Number\(\$\(pair\[1\]\)\.value\)",   # форма создания подключения
+    r"Number\(raw\)",                      # лимит модели (сохранить лимит)
+    r"Number\(rawLimit\)",                 # лимит новой модели
+)
+
+
+class TestNumericFieldValidation:
+    """Числовые поля лимитов/цен разбираются только с проверкой конечности."""
+
+    def test_no_bare_number_in_limit_send_paths(self, js):
+        import re
+
+        found = [pattern for pattern in UNSAFE_NUMBER_SEND_PATTERNS
+                 if re.search(pattern, js)]
+        assert found == [], f"прямой Number() в путях отправки лимитов: {found}"
+
+    def test_finite_checking_helper_present_and_used(self, js):
+        assert "parseNumericField" in js, "нет хелпера разбора числовых полей"
+        assert "Number.isFinite" in js, "нет проверки конечности"
+
+    def test_non_finite_input_russian_error(self, js):
+        assert "Введите конечное число" in js
+
+    def test_invalid_input_marked_on_field(self, js):
+        # Ошибка показывается у поля: aria-invalid + подсветка в стилях.
+        assert "aria-invalid" in js
+        css_text = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+        assert 'aria-invalid="true"' in css_text
+
+
 class TestAccessibility:
     def test_every_static_control_has_label(self, html):
         import re

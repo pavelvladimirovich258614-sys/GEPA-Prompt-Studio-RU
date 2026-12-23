@@ -170,26 +170,35 @@ def length_score(text: str, *, min_chars: int = 100, max_chars: int = 5000) -> f
 def weighted_total(scores: dict[str, Any], criteria: Sequence[Criterion]) -> float:
     """Weighted average of criterion scores.
 
-    A criterion whose score is None (evaluator error — no score exists) is
-    EXCLUDED together with its weight, so the total stays computed over the
-    criteria that actually have values; a criterion missing from `scores`
-    counts as 0.0 with its weight (as before). Present values must be real,
-    finite numbers (bool is rejected) — anything else is a bug and raises.
+    A criterion MISSING from `scores` counts as 0.0 WITH its weight (a
+    forgotten criterion must not inflate the total); a criterion whose score
+    is explicitly None (evaluator error — no score exists) is EXCLUDED
+    together with its weight, so the total stays computed over the criteria
+    that actually have values. Present values must be real, finite numbers
+    (bool is rejected) — anything else is a bug and raises.
     """
     total_weight = 0.0
     total = 0.0
     for criterion in criteria:
-        value = scores.get(criterion.name)
-        if value is None:
-            continue
+        name = criterion.name
+        if name in scores:
+            value = scores[name]
+            if value is None:
+                continue  # explicit None: judge error, excluded with its weight
+        else:
+            value = 0.0  # missing key: 0.0 contribution with its full weight
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(
                 f"Criterion score must be a number, got {type(value).__name__} "
-                f"for '{criterion.name}'"
+                f"for '{name}'"
             )
-        if not math.isfinite(value):
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:  # a huge int cannot be converted to float
+            finite = False
+        if not finite:
             raise ValueError(
-                f"Criterion score must be finite, got {value!r} for '{criterion.name}'"
+                f"Criterion score must be finite, got {value!r} for '{name}'"
             )
         total_weight += criterion.weight
         total += value * criterion.weight

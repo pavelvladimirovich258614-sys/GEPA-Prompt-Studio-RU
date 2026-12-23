@@ -24,6 +24,8 @@ tests stay green after the coordinator's 2-line integration.
 
 from __future__ import annotations
 
+import json
+
 from fastapi.testclient import TestClient
 
 from gepa_studio.app import create_app
@@ -302,6 +304,25 @@ class TestPatchModel:
                        {"max_cost_usd": -3})
         assert response.status_code == 400
 
+    def test_patch_invalid_limit_leaves_memory_and_disk_untouched(self, tmp_path):
+        # Review F5: a PATCH that fails validation must not half-apply the
+        # other fields — neither in memory (visible via GET) nor on disk.
+        client, data_dir = make_client(tmp_path)
+        cid = create_connection(client)
+        add_model(client, cid, "model-a", max_cost_usd=2.0)
+        response = sec(client, "PATCH", f"/api/connections/{cid}/models/model-a",
+                       {"enabled": False, "max_cost_usd": -1})
+        assert response.status_code == 400
+        # Memory: the valid-looking enabled=false must NOT be applied.
+        entry = [m for m in get_models(client, cid) if m["model_id"] == "model-a"][0]
+        assert entry["enabled"] is True
+        assert entry["max_cost_usd"] == 2.0
+        # Disk: models.json still holds the original state.
+        stored = json.loads((data_dir / "models.json").read_text(encoding="utf-8"))
+        disk_entry = [m for m in stored["models"] if m["model_id"] == "model-a"][0]
+        assert disk_entry["enabled"] is True
+        assert disk_entry["max_cost_usd"] == 2.0
+
 
 # ---------------------------------------------------------------------------
 # POST /api/connections/{cid}/models/{mid}/roles
@@ -363,6 +384,22 @@ class TestRoles:
         response = sec(client, "POST", f"/api/connections/{cid}/models/ghost/roles",
                        {"role": "task_model", "assigned": True})
         assert response.status_code == 404
+
+    def test_roles_for_slash_model_id(self, tmp_path):
+        # Provider-qualified ids must be addressable on the ROLES endpoint too
+        # (review F2): plain {model_id} made POST .../models/a/b/roles fall
+        # through to the PATCH/DELETE :path routes → 405 «Method Not Allowed».
+        client, cid = self._model(tmp_path)
+        add_model(client, cid, "openai/gpt-4o")
+        url = f"/api/connections/{cid}/models/openai%2Fgpt-4o/roles"
+        assign = sec(client, "POST", url, {"role": "task_model", "assigned": True})
+        assert assign.status_code == 200, assign.text
+        entry = [m for m in get_models(client, cid) if m["model_id"] == "openai/gpt-4o"][0]
+        assert "task_model" in entry["roles"]
+        unassign = sec(client, "POST", url, {"role": "task_model", "assigned": False})
+        assert unassign.status_code == 200, unassign.text
+        entry = [m for m in get_models(client, cid) if m["model_id"] == "openai/gpt-4o"][0]
+        assert "task_model" not in entry["roles"]
 
 
 # ---------------------------------------------------------------------------
