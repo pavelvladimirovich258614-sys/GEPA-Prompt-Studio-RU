@@ -407,3 +407,214 @@ class TestLaunchSelection:
     def test_selection_sent_with_run(self, js):
         # Запуск передаёт выбранные роли (collectLaunchSelection).
         assert "collectLaunchSelection" in js
+
+
+# ---------------------------------------------------------------------------
+# Рабочий цикл в интерфейсе (2026-12-24): запуск с подтверждением плана,
+# версии промпта, цепочки, история, вход и узкий экран.
+# ---------------------------------------------------------------------------
+
+class TestWorkflowAuthAndBanners:
+    """Авторизация в UI и честные плашки режима."""
+
+    def test_auth_status_and_login_redirect(self, js):
+        assert "api/auth/status" in js
+        assert "api/auth/logout" in js
+        assert "'/login'" in js
+        assert "window.location.href" in js
+
+    def test_logout_button_in_header(self, html):
+        assert 'id="btn-logout"' in html
+        assert "Выйти" in html
+
+    def test_live_calls_off_banner(self, html, js):
+        assert 'id="live-off-banner"' in html
+        assert "Живые вызовы отключены" in html + js
+
+    def test_requirements_task_versions_preserved(self, js):
+        # Восстановленная сессия продолжается, снимок — только просмотр.
+        assert "только просмотр" in js
+        assert "from_history" in js
+        assert "hydrateTask" in js
+
+
+class TestLaunchSelectionAndConfirmation:
+    """Запуск эксперимента: точные пары, роли по режиму, план и confirm_hash."""
+
+    def test_roles_by_mode(self, js):
+        assert "ROLES_BY_MODE" in js
+        for role in ("task", "reflection", "evaluator"):
+            assert f"'{role}'" in js
+        for mode in ("QUICK", "PRO", "DEEP"):
+            assert f"{mode}:" in js
+
+    def test_quick_mode_needs_no_models(self, js):
+        assert "Режим QUICK не вызывает модели: выбор моделей не требуется." in js
+
+    def test_choice_labels_demo_and_disabled_reasons(self, js):
+        assert "ДЕМО" in js
+        assert "адаптер не реализован" in js
+        assert "модель отключена" in js
+        assert "отключено" in js
+
+    def test_run_payload_has_version_and_selection(self, js):
+        assert "prompt_version_id" in js
+        assert "collectLaunchSelection" in js
+        assert "missingRoles" in js
+
+    def test_confirmation_flow_with_planned_hash(self, js):
+        assert "pendingConfirm" in js
+        assert "confirm_paid" in js
+        assert "confirm_hash" in js
+        assert "planned" in js
+        assert "Подтвердить и запустить" in js
+        assert "заявленная цена (не подтверждена биллингом)" in js
+        assert "цена неизвестна" in js
+
+    def test_launch_hint_reasons(self, js):
+        assert "Выберите версию промпта" in js
+        assert ("Живые вызовы отключены: запуск на реальных моделях недоступен, "
+                "доступен только деморежим") in js
+        assert "Выберите модели для ролей" in js
+
+    def test_refresh_launch_choices_button(self, html, js):
+        assert 'id="btn-refresh-launch-choices"' in html
+        assert "btn-refresh-launch-choices" in js
+
+
+class TestRunStatusesRussian:
+    """Русские подписи статусов запуска и шагов цепочки."""
+
+    def test_interrupted_status_label(self, js):
+        assert "interrupted" in js
+        assert "прервано (перезапуск приложения)" in js
+
+    def test_chain_step_states(self, js):
+        for state in ("pending", "running", "done", "failed", "stopped", "skipped"):
+            assert f"{state}:" in js
+        for label in ("Ожидает", "Готово", "Пропущено", "Остановлено"):
+            assert label in js
+
+
+class TestPromptVersionsUi:
+    """Версии промпта: список, выбор, редактор, восстановление, сравнение, экспорт."""
+
+    def test_versions_editor_in_html(self, html):
+        assert 'id="version-editor"' in html
+        assert 'id="version-editor-note"' in html
+        assert 'id="version-export"' in html
+        assert 'id="versions-note"' in html
+        assert 'id="btn-save-version"' in html
+
+    def test_save_version_uses_task_versions_endpoint(self, js):
+        assert "api/tasks/' + encodeURIComponent(taskId) + '/versions'" in js
+        assert "source: 'manual'" in js
+        assert "api('api/versions'," not in js
+
+    def test_version_selection_and_full_text(self, js):
+        assert "promptVersionId" in js
+        assert "selectVersion" in js
+        assert "api/versions/" in js
+        assert "apiTaskVersionId" not in js
+
+    def test_restore_version_as_new(self, js):
+        assert "/restore" in js
+        assert "Восстановить как новую версию" in js
+
+    def test_version_source_labels_ru(self, js):
+        assert "VERSION_SOURCE_LABELS" in js
+        for source in ("template", "manual", "restore", "model", "experiment"):
+            assert source in js
+        for ru in ("шаблон", "вручную", "восстановлена", "модель", "эксперимент"):
+            assert ru in js
+
+    def test_versions_compare_controls(self, html, js):
+        assert 'id="compare-a"' in html
+        assert 'id="compare-b"' in html
+        assert 'id="btn-compare"' in html
+        assert 'id="compare-result"' in html
+        assert "compareSelectedVersions" in js
+        assert "compare-grid" in js
+        assert "diff-added" in js
+        assert "diff-removed" in js
+
+    def test_version_export_formats(self, js):
+        assert "Скачать txt" in js
+        assert "Скачать md" in js
+        assert "Скачать json" in js
+        assert "/export?format=" in js
+
+    def test_generation_selects_new_version(self, js):
+        assert "prompt.version_id" in js
+        assert "version_number" in js
+
+
+class TestChainsRunScenario:
+    """Цепочки: запуск, бюджет, модель task, подтверждение, продолжение."""
+
+    def test_chain_run_controls_in_html(self, html):
+        for el_id in (
+            "chain-run-card",
+            "chain-task-model",
+            "chain-budget-calls",
+            "chain-budget-cost",
+            "btn-chain-run-start",
+            "btn-chain-stop",
+            "btn-chain-resume",
+            "btn-chain-run-validate",
+            "chain-run-hint",
+            "chain-run-problems",
+            "chain-plan-preview",
+            "chain-confirm-row",
+            "chain-confirm-paid",
+            "chain-run-progress",
+        ):
+            assert f'id="{el_id}"' in html, f"нет элемента {el_id}"
+        assert 'id="btn-chain-validate"' in html
+
+    def test_chain_run_payload(self, js):
+        assert "mode: 'CHAIN'" in js
+        assert "resume: Boolean(resume)" in js
+        assert "chainPendingConfirm" in js
+        assert "confirm_hash" in js
+
+    def test_chain_problems_and_confirmation(self, js):
+        assert "setChainProblems" in js
+        assert "Продолжить с выполненных" in js
+        assert "Выполненные шаги сохранятся" in js
+        assert "chainRunId" in js
+
+    def test_chain_validate_label(self, html):
+        assert "Проверить ссылки и циклы" in html
+
+
+class TestHistoryAndRerun:
+    """История: русские статусы, метка цепочки, повтор запуска."""
+
+    def test_history_rerun_action(self, js):
+        assert "/rerun" in js
+        assert "Повторить запуск" in js
+        assert "rerunRun" in js
+        assert "renderRerunConfirm" in js
+
+    def test_history_chain_marker_and_steps(self, js):
+        assert "цепочка" in js
+        assert "renderChainSummary" in js
+        assert "Шаги цепочки" in js
+        assert "renderChainResultSteps" in js
+
+
+class TestNarrowScreenCss:
+    """Узкий экран: таблицы и сравнение не ломают вёрстку."""
+
+    def test_table_wrap_horizontal_scroll(self, css):
+        assert ".table-wrap" in css
+        assert "overflow-x: auto" in css
+
+    def test_compare_grid_stacks_on_narrow(self, css):
+        assert ".compare-grid" in css
+        assert ".diff-block" in css
+        assert "@media (max-width: 380px)" in css
+
+    def test_live_banner_style(self, css):
+        assert ".banner-warn" in css

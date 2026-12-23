@@ -26,13 +26,20 @@
         <a href="#prompt" data-nav-link="prompt">Промпт и эксперимент</a>
         <a href="#history" data-nav-link="history">История</a>
         <a href="#providers" data-nav-link="providers">ИИ-провайдеры и модели</a>
+        <a href="#chains" data-nav-link="chains">Цепочки</a>
       </nav>
+      <div class="header-actions">
+        <button id="btn-logout" class="btn btn-ghost btn-small" type="button" hidden>Выйти</button>
+      </div>
     </div>
   </header>
 
   <div class="container">
     <div id="demo-banner" class="banner-demo" role="note" hidden>
       <strong>ДЕМОНСТРАЦИОННЫЙ РЕЖИМ:</strong> модели подменены, результаты не подтверждают качество реальных моделей.
+    </div>
+    <div id="live-off-banner" class="banner-warn" role="note" hidden>
+      <strong>Живые вызовы отключены.</strong> Запуск на реальных моделях недоступен до отдельного решения владельца: доступны деморежим (--demo) и действия без вызовов моделей.
     </div>
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
   </div>
@@ -129,7 +136,11 @@
         <div id="budget-preview" aria-live="polite"></div>
 
         <h4>Модели для запуска</h4>
+        <p class="muted small">Показаны только роли текущего режима. Пара «подключение + модель» выбирается точно; отключённые пары недоступны и помечены причиной.</p>
         <div id="launch-roles" class="launch-roles" aria-live="polite"></div>
+        <div class="row-gap">
+          <button id="btn-refresh-launch-choices" class="btn btn-ghost btn-small" type="button">Обновить список моделей</button>
+        </div>
 
         <div id="confirm-row" class="field-check confirm-row" hidden>
           <input type="checkbox" id="confirm-paid">
@@ -152,12 +163,34 @@
           <label for="versions-note">Примечание к новой версии (необязательно)</label>
           <input id="versions-note" class="input" type="text" autocomplete="off" placeholder="Например: уточнена формулировка цели">
         </div>
+        <div class="field">
+          <label for="version-editor">Текст выбранной версии (редактор)</label>
+          <textarea id="version-editor" class="input" rows="8" placeholder="Выберите версию выше или введите текст промпта и сохраните как новую версию"></textarea>
+          <p id="version-editor-note" class="field-hint">Правка текста в редакторе не меняет уже сохранённые версии и уже начатые запуски: сохранение создаёт новую версию.</p>
+        </div>
         <div class="row-gap">
           <button id="btn-save-version" class="btn btn-primary btn-small" type="button">Сохранить как новую версию</button>
           <button id="btn-refresh-versions" class="btn btn-ghost btn-small" type="button">Обновить список версий</button>
         </div>
         <div id="versions-status" class="inline-status" role="status" aria-live="polite"></div>
         <div id="versions-list" aria-live="polite"></div>
+        <div id="version-export" class="row-gap"></div>
+
+        <h4>Сравнение версий</h4>
+        <div class="form-grid">
+          <div class="field">
+            <label for="compare-a">Версия A</label>
+            <select id="compare-a" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="compare-b">Версия B</label>
+            <select id="compare-b" class="input"></select>
+          </div>
+        </div>
+        <div class="row-gap">
+          <button id="btn-compare" class="btn btn-ghost btn-small" type="button">Сравнить версии</button>
+        </div>
+        <div id="compare-result" aria-live="polite"></div>
       </div>
     </section>
 
@@ -314,7 +347,7 @@
         <div id="chain-steps"></div>
         <div class="row-gap">
           <button id="btn-chain-add-step" class="btn btn-ghost btn-small" type="button">Добавить шаг</button>
-          <button id="btn-chain-validate" class="btn btn-ghost btn-small" type="button">Проверить</button>
+          <button id="btn-chain-validate" class="btn btn-ghost btn-small" type="button">Проверить ссылки и циклы</button>
           <button id="btn-chain-save" class="btn btn-primary btn-small" type="button">Сохранить цепочку</button>
           <button id="btn-chain-run" class="btn btn-primary btn-small" type="button">Запустить</button>
         </div>
@@ -324,6 +357,35 @@
 
       <div class="card" id="chain-run-card" hidden>
         <h3>Выполнение цепочки</h3>
+        <p class="muted small">Запуск цепочки вызывает модели только по явному нажатию. Шаги без собственной модели используют выбранную модель роли task. Автоповтор платных шагов не выполняется.</p>
+        <div class="field">
+          <label for="chain-task-model">Модель для роли task (шаги без собственной модели)</label>
+          <select id="chain-task-model" class="input"></select>
+          <p id="chain-task-model-hint" class="field-hint"></p>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="chain-budget-calls">Лимит вызовов (необязательно)</label>
+            <input id="chain-budget-calls" class="input" type="number" min="0" step="1" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="chain-budget-cost">Лимит стоимости, $ (необязательно)</label>
+            <input id="chain-budget-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal">
+          </div>
+        </div>
+        <div class="run-actions">
+          <button id="btn-chain-run-start" class="btn btn-primary" type="button">Запустить цепочку</button>
+          <button id="btn-chain-stop" class="btn btn-danger" type="button" disabled>Остановить</button>
+          <button id="btn-chain-resume" class="btn btn-ghost" type="button" hidden>Продолжить с выполненных</button>
+          <button id="btn-chain-run-validate" class="btn btn-ghost" type="button">Проверить ссылки и циклы</button>
+        </div>
+        <p id="chain-run-hint" class="muted small">Проверьте цепочку перед запуском.</p>
+        <div id="chain-run-problems" class="error-box" role="alert" hidden></div>
+        <div id="chain-plan-preview" aria-live="polite"></div>
+        <div id="chain-confirm-row" class="field-check confirm-row" hidden>
+          <input type="checkbox" id="chain-confirm-paid">
+          <label for="chain-confirm-paid">Подтверждаю запуск цепочки: на подключениях с платными или неизвестными ценами расход средств возможен</label>
+        </div>
         <div id="chain-run-progress" aria-live="polite"></div>
       </div>
     </section>

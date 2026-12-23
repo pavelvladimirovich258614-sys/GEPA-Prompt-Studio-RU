@@ -138,6 +138,7 @@
   const appState = {
     demoMode: false,
     liveCallsEnabled: false,
+    authRequired: false,
     activeRun: null,
     examplesLoaded: false,
     mode: 'QUICK',
@@ -145,10 +146,37 @@
     generated: {},
     previewKey: null,
     confirmKey: null,
+    pendingConfirm: null,
+    launchChoices: [],
+    launchSelection: {},
+    promptVersionId: null,
+    versions: [],
+    versionsTaskId: null,
+    editorDirty: false,
     pollRunId: null,
     pollTimer: null,
     historyTasks: [],
     historyRuns: [],
+    chainRunId: null,
+    chainRunChainId: null,
+    chainRunStatus: null,
+    chainPollTimer: null,
+    chainPendingConfirm: null,
+  };
+
+  // Модели нужны только тем режимам, которые реально вызывают провайдеров.
+  const ROLES_BY_MODE = {
+    QUICK: [],
+    PRO: ['reflection'],
+    DEEP: ['task', 'reflection', 'evaluator'],
+  };
+
+  const VERSION_SOURCE_LABELS = {
+    template: 'шаблон',
+    manual: 'вручную',
+    restore: 'восстановлена',
+    model: 'модель',
+    experiment: 'эксперимент',
   };
 
   const TASK_STATUS_LABELS = {
@@ -173,6 +201,7 @@
     stopped_by_budget: { text: 'Остановлен по бюджету', kind: 'warn' },
     error: { text: 'Ошибка', kind: 'err' },
     unsupported: { text: 'Не поддерживается', kind: 'muted' },
+    interrupted: { text: 'прервано (перезапуск приложения)', kind: 'warn' },
   };
 
   const PROVIDER_STATUS = {
@@ -544,10 +573,14 @@
       if (!appState.examplesLoaded) loadExamples();
     } else if (name === 'prompt') {
       loadTasks();
+      loadLaunchChoices();
     } else if (name === 'history') {
       loadHistory();
     } else if (name === 'providers') {
       loadProvidersSection();
+    } else if (name === 'chains') {
+      loadChains();
+      loadLaunchChoices();
     }
   }
 
@@ -620,9 +653,12 @@
         el('span', { class: 'mono small muted', text: 'Задача: ' + (state.task_id || '—') })),
       state.status_note ? el('p', { text: state.status_note }) : null,
       state.from_history
-        ? el('p', { class: 'muted small', text: 'Показан снимок из истории: уточняющие вопросы в снимке не сохраняются.' })
+        ? el('p', { class: 'muted small', text: 'Показан снимок из истории: только просмотр, уточняющие вопросы в снимке не сохраняются.' })
         : null));
 
+    if (state.session_error) {
+      container.append(errorBox('Продолжение невозможно: ' + state.session_error));
+    }
     if (state.status === 'analysis_failed' && state.analysis_error) {
       container.append(errorBox('Анализ не удался: ' + state.analysis_error));
     }
@@ -640,7 +676,7 @@
     if (opts.questions !== false && !state.from_history) {
       const questions = state.questions || [];
       if (questions.length) {
-        container.append(renderQuestions(state));
+        container.append(renderQuestions(container, state, opts));
       }
     }
 
@@ -655,6 +691,30 @@
             appState.currentTaskId = state.task_id;
             window.location.hash = '#prompt';
           },
+        })));
+    }
+
+    if (opts.hideButton) {
+      container.append(el('div', { class: 'row-gap' },
+        state.from_history
+          ? badge('только просмотр', 'muted')
+          : badge('можно продолжить: ответы и генерация работают', 'ok'),
+        !state.from_history
+          ? el('button', {
+            class: 'btn btn-primary btn-small',
+            type: 'button',
+            text: 'К промпту',
+            onclick: () => {
+              appState.currentTaskId = state.task_id;
+              window.location.hash = '#prompt';
+            },
+          })
+          : null,
+        el('button', {
+          class: 'btn btn-ghost btn-small',
+          type: 'button',
+          text: 'Скрыть',
+          onclick: () => clear(container),
         })));
     }
   }
@@ -743,7 +803,8 @@
     container.append(box);
   }
 
-  function renderQuestions(state) {
+  function renderQuestions(container, state, options) {
+    const opts = options || {};
     const questions = state.questions || [];
     const pending = new Map();
     const box = el('div', { class: 'card subcard' },
@@ -821,11 +882,11 @@
           method: 'POST',
           body: { answers },
         });
-        renderTaskState($('#task-state'), updated, { questions: true, readyButton: true });
+        renderTaskState(container, updated, opts);
         if (updated.status === 'ready') {
           showToast('Уточнений больше нет — задача готова к генерации промпта.', 'success');
         }
-        $('#task-state').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (err) {
         submitBtn.disabled = false;
         errorSlot.hidden = false;
@@ -894,15 +955,60 @@
     clear($('#run-progress'));
     clear($('#run-result'));
     clear($('#budget-preview'));
+    clear($('#versions-list'));
+    clear($('#compare-result'));
     appState.previewKey = null;
     appState.confirmKey = null;
+    appState.pendingConfirm = null;
+    appState.promptVersionId = null;
+    appState.versions = [];
+    appState.versionsTaskId = appState.currentTaskId;
+    appState.editorDirty = false;
+    const editor = $('#version-editor');
+    if (editor) editor.value = '';
+    updateVersionEditorNote(null);
     $('#confirm-row').hidden = true;
     $('#confirm-paid').checked = false;
     $('#btn-launch').textContent = 'Запустить эксперимент';
+    renderVersionExport();
+    renderVersionCompareControls();
     const cached = appState.currentTaskId ? appState.generated[appState.currentTaskId] : null;
-    if (cached) renderPrompt($('#prompt-output'), cached);
+    if (cached) {
+      renderPrompt($('#prompt-output'), cached);
+      if (cached.version_id) {
+        appState.promptVersionId = cached.version_id;
+        if (editor) editor.value = cached.prompt_text || '';
+      }
+    }
     updateLaunchState();
-    if (appState.currentTaskId) refreshPreview();
+    if (appState.currentTaskId) {
+      refreshPreview();
+      loadVersions();
+      hydrateTask(appState.currentTaskId);
+    }
+  }
+
+  // Чтение задачи восстанавливает её сессию на сервере после перезапуска;
+  // если у задачи уже есть сохранённый seed-промпт — показываем его.
+  async function hydrateTask(taskId) {
+    try {
+      const state = await api('api/tasks/' + encodeURIComponent(taskId));
+      if (appState.currentTaskId !== taskId) return;
+      const seed = state && state.seed_prompt;
+      if (seed && seed.prompt_text && !appState.generated[taskId]) {
+        appState.generated[taskId] = seed;
+        renderPrompt($('#prompt-output'), seed);
+        if (seed.version_id && !appState.promptVersionId) {
+          appState.promptVersionId = seed.version_id;
+          const editor = $('#version-editor');
+          if (editor) editor.value = seed.prompt_text || '';
+          await loadVersions();
+        }
+        updateLaunchState();
+      }
+    } catch (err) {
+      // Восстановление сессии — best-effort: ошибка покажется при действии.
+    }
   }
 
   function generationMethodLabel(method) {
@@ -932,6 +1038,19 @@
       });
       appState.generated[taskId] = prompt;
       renderPrompt($('#prompt-output'), prompt);
+      if (prompt.version_id) {
+        appState.promptVersionId = prompt.version_id;
+        appState.editorDirty = false;
+        const editor = $('#version-editor');
+        if (editor) editor.value = prompt.prompt_text || '';
+        updateVersionEditorNote(prompt.version_id ? {
+          version_id: prompt.version_id,
+          version_number: prompt.version_number,
+          source: 'template',
+        } : null);
+        showToast('Промпт создан: сохранена версия №' + (prompt.version_number || '—') + ' (выбрана для запуска).', 'info');
+        loadVersions();
+      }
       updateLaunchState();
       if (prompt.ready === false) {
         showToast('Промпт создан, но задача не готова: результат помечен предупреждениями.', 'info');
@@ -946,7 +1065,8 @@
   function renderPrompt(container, prompt) {
     clear(container);
     const wrap = el('div', { class: 'prompt-result' });
-    wrap.append(el('p', { class: 'muted small', text: 'Метод: ' + generationMethodLabel(prompt.generation_method) }));
+    wrap.append(el('p', { class: 'muted small', text: 'Метод: ' + generationMethodLabel(prompt.generation_method)
+      + (prompt.version_number ? ' · сохранено как версия №' + prompt.version_number : '') }));
     if (prompt.ready === false) {
       wrap.append(warnBox('Промпт создан для неготовой задачи (явное решение пользователя): данных может не хватать.'));
     }
@@ -1033,9 +1153,11 @@
     clear($('#budget-preview'));
     appState.previewKey = null;
     appState.confirmKey = null;
+    appState.pendingConfirm = null;
     $('#confirm-row').hidden = true;
     $('#confirm-paid').checked = false;
     $('#btn-launch').textContent = 'Запустить эксперимент';
+    renderLaunchRoles();
     updateLaunchState();
     if (appState.currentTaskId) refreshPreview();
   }
@@ -1073,7 +1195,7 @@
 
     const models = Array.isArray(planned.models) ? planned.models : [];
     if (models.length) {
-      wrap.append(el('table', { class: 'data-table' },
+      wrap.append(el('div', { class: 'table-wrap' }, el('table', { class: 'data-table' },
         el('thead', {}, el('tr', {},
           el('th', { scope: 'col', text: 'Роль' }),
           el('th', { scope: 'col', text: 'Подключение' }),
@@ -1087,7 +1209,7 @@
           el('td', { class: 'mono', text: model.model || '—' }),
           el('td', { text: model.price_input_per_1m === null || model.price_input_per_1m === undefined ? 'цена неизвестна' : fmtUsd(model.price_input_per_1m) }),
           el('td', { text: model.price_output_per_1m === null || model.price_output_per_1m === undefined ? 'цена неизвестна' : fmtUsd(model.price_output_per_1m) }),
-          el('td', { text: model.price_state === 'declared' ? 'заявленная цена (не подтверждена биллингом)' : 'цена неизвестна' }))))));
+          el('td', { text: model.price_state === 'declared' ? 'заявленная цена (не подтверждена биллингом)' : 'цена неизвестна' })))))));
     } else {
       wrap.append(el('p', { class: 'muted small', text: 'Модели для этого режима не указаны.' }));
     }
@@ -1113,54 +1235,141 @@
     container.append(wrap);
   }
 
+  function planPriceText(item) {
+    if (item.price_state === 'declared') {
+      const input = item.price_input === null || item.price_input === undefined ? 'неизвестна' : fmtUsd(item.price_input);
+      const output = item.price_output === null || item.price_output === undefined ? 'неизвестна' : fmtUsd(item.price_output);
+      return 'заявленная цена (не подтверждена биллингом): вход ' + input + ', выход ' + output + ' за 1 млн';
+    }
+    return 'цена неизвестна';
+  }
+
+  // План запуска (снимок planned из 403/409 или GET /api/budget-preview):
+  // роли с подключением/моделью/ценой, бюджет, заметки и хеш подтверждения.
+  function renderPlan(container, planned, options) {
+    const opts = options || {};
+    clear(container);
+    if (!planned || typeof planned !== 'object') {
+      container.append(el('p', { class: 'muted small', text: 'План запуска недоступен.' }));
+      return;
+    }
+    const wrap = el('div', { class: 'preview-box' });
+    wrap.append(el('h4', { text: opts.title || 'План запуска' }));
+    const roles = Array.isArray(planned.roles) ? planned.roles : [];
+    if (roles.length) {
+      const table = el('table', { class: 'data-table' },
+        el('thead', {}, el('tr', {},
+          el('th', { scope: 'col', text: 'Роль' }),
+          el('th', { scope: 'col', text: 'Подключение' }),
+          el('th', { scope: 'col', text: 'Model ID' }),
+          el('th', { scope: 'col', text: 'Цена' }),
+          el('th', { scope: 'col', text: 'Состояние' }))),
+        el('tbody', {}, roles.map((item) => el('tr', {},
+          el('td', { text: ROLE_LABELS[item.role] || item.role || '—' }),
+          el('td', { text: (item.connection_name || item.connection_id || '—') + (item.demo ? ' · ДЕМО' : '') }),
+          el('td', { class: 'mono', text: item.model_id || '—' }),
+          el('td', { text: planPriceText(item) }),
+          el('td', { text: item.enabled === false ? 'отключено' : 'включено' })))));
+      wrap.append(el('div', { class: 'table-wrap' }, table));
+    } else {
+      wrap.append(el('p', { class: 'muted small', text: 'Модели для этого запуска не требуются (режим без вызовов моделей).' }));
+    }
+    const budget = planned.budget && typeof planned.budget === 'object' ? planned.budget : {};
+    const budgetEntries = Object.entries(budget).filter((entry) => entry[1] !== null && entry[1] !== undefined);
+    if (budgetEntries.length) {
+      wrap.append(el('h4', { text: 'Бюджет' }),
+        el('div', { class: 'kv' }, budgetEntries.map((entry) => kvRow(keyLabel(entry[0]), entry[1]))));
+    }
+    const notes = Array.isArray(planned.notes) ? planned.notes : [];
+    if (notes.length) {
+      wrap.append(el('h4', { text: 'Важно' }),
+        el('ul', { class: 'plain-list' }, notes.map((note) => el('li', { text: note }))));
+    }
+    if (planned.hash) {
+      wrap.append(el('p', { class: 'muted small mono break-all', text: 'Хеш подтверждения: ' + planned.hash }));
+    }
+    container.append(wrap);
+  }
+
   function updateLaunchState() {
     const launchBtn = $('#btn-launch');
     const hint = $('#launch-hint');
     if (!launchBtn || !hint) return;
     const taskId = appState.currentTaskId;
     const mode = appState.mode || 'QUICK';
+    const roles = ROLES_BY_MODE[mode] || [];
     const busy = appState.pollRunId !== null;
-    const hasSeed = Boolean(taskId && appState.generated[taskId]);
+    const hasSeed = Boolean(taskId && (appState.generated[taskId] || appState.promptVersionId));
     const previewReady = appState.previewKey === taskId + '|' + mode;
-    const confirmNeeded = appState.confirmKey === taskId + '|' + mode && !$('#confirm-paid').checked;
-    launchBtn.disabled = busy || !taskId || !hasSeed || !previewReady || confirmNeeded;
+    // Живые вызовы не нужны режиму QUICK: он не вызывает модели.
+    const liveOff = !appState.demoMode && !appState.liveCallsEnabled && roles.length > 0;
+    const missing = roles.length ? missingRoles() : [];
+    const needsSelection = !appState.demoMode && roles.length > 0 && missing.length > 0;
+    const pending = appState.pendingConfirm;
+    const confirmNeeded = Boolean(
+      (pending && pending.taskId === taskId && pending.mode === mode && !$('#confirm-paid').checked)
+      || (!pending && appState.confirmKey === taskId + '|' + mode && !$('#confirm-paid').checked)
+    );
+    let reason = '';
     if (busy) {
-      hint.textContent = 'Эксперимент выполняется — дождитесь завершения или нажмите «Остановить».';
+      reason = 'Эксперимент выполняется — дождитесь завершения или нажмите «Остановить».';
     } else if (!taskId) {
-      hint.textContent = 'Выберите задачу выше.';
+      reason = 'Выберите задачу выше.';
     } else if (!hasSeed) {
-      hint.textContent = 'Сначала сгенерируйте промпт: он станет исходным (seed) для эксперимента.';
+      reason = 'Сначала сгенерируйте промпт: он станет исходным (seed) для эксперимента.';
+    } else if (!appState.promptVersionId) {
+      reason = 'Выберите версию промпта в блоке «Версии промпта»: запуск использует выбранную версию.';
+    } else if (liveOff) {
+      reason = 'Живые вызовы отключены: запуск на реальных моделях недоступен, доступен только деморежим.';
+    } else if (needsSelection) {
+      reason = 'Выберите модели для ролей: ' + missing.map((role) => ROLE_LABELS[role] || role).join(', ') + '.';
     } else if (!previewReady) {
-      hint.textContent = 'Покажите оценку бюджета перед запуском.';
+      reason = 'Покажите оценку бюджета перед запуском.';
     } else if (confirmNeeded) {
-      hint.textContent = 'Подтвердите запуск: галочка «Подтверждаю запуск» выше.';
-    } else {
-      hint.textContent = 'Готово к запуску. Помните: гарантированного жёсткого лимита нет.';
+      reason = 'Подтвердите запуск: отметьте галочку «Подтверждаю запуск» и нажмите «Подтвердить и запустить».';
     }
+    launchBtn.disabled = Boolean(reason);
+    hint.textContent = reason || 'Готово к запуску. Помните: гарантированного жёсткого лимита нет.';
   }
 
   async function launchRun() {
     const taskId = appState.currentTaskId;
     const mode = appState.mode || 'QUICK';
+    const errorSlot = $('#prompt-error');
+    setInlineError(errorSlot, null);
     if (!taskId) {
-      setInlineError($('#prompt-error'), 'Сначала выберите задачу.');
+      setInlineError(errorSlot, 'Сначала выберите задачу.');
       return;
     }
-    setInlineError($('#prompt-error'), null);
-    try {
-      const data = await api('api/runs', {
-        method: 'POST',
-        body: {
-          task_id: taskId,
-          mode,
-          providers: {},
-          budget: {},
-          confirm_paid: $('#confirm-paid').checked,
-          // Explicit model selections (contract C): the backend validates
-          // them and refuses a closed gate with a Russian message.
-          selection: collectLaunchSelection(),
-        },
+    if (!appState.promptVersionId) {
+      setInlineError(errorSlot, 'Выберите версию промпта: запуск использует выбранную версию.');
+      return;
+    }
+    const baseBody = {
+      task_id: taskId,
+      mode,
+      budget: {},
+      prompt_version_id: appState.promptVersionId,
+      // Для QUICK модели не нужны: selection пустой.
+      selection: mode === 'QUICK' ? {} : collectLaunchSelection(),
+    };
+    let body = baseBody;
+    const pending = appState.pendingConfirm;
+    const confirmed = Boolean(
+      pending && pending.taskId === taskId && pending.mode === mode
+      && pending.hash && $('#confirm-paid').checked
+    );
+    if (confirmed) {
+      body = Object.assign({}, pending.body || baseBody, {
+        confirm_paid: true,
+        confirm_hash: pending.hash,
       });
+    }
+    const launchBtn = $('#btn-launch');
+    if (launchBtn) launchBtn.disabled = true;
+    try {
+      const data = await api('api/runs', { method: 'POST', body });
+      appState.pendingConfirm = null;
       appState.confirmKey = null;
       $('#confirm-row').hidden = true;
       $('#confirm-paid').checked = false;
@@ -1171,15 +1380,24 @@
       startPolling(data.run_id);
       showToast('Эксперимент запущен.', 'info');
     } catch (err) {
-      if (err.status === 403 && err.data && err.data.planned) {
-        renderPreview($('#budget-preview'), err.data.planned);
-        appState.previewKey = taskId + '|' + mode;
+      if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
+        // Подтверждение плана: показываем снимок planned и запоминаем хеш.
+        const planned = err.data.planned;
+        appState.pendingConfirm = {
+          hash: planned.hash,
+          body: baseBody,
+          taskId,
+          mode,
+        };
         appState.confirmKey = taskId + '|' + mode;
+        appState.previewKey = taskId + '|' + mode;
+        renderPlan($('#budget-preview'), planned, { title: 'План запуска — подтвердите его перед стартом' });
         $('#confirm-row').hidden = false;
+        $('#confirm-paid').checked = false;
         $('#btn-launch').textContent = 'Подтвердить и запустить';
-        setInlineError($('#prompt-error'), err.message);
+        setInlineError(errorSlot, err.message);
       } else {
-        setInlineError($('#prompt-error'), err.message);
+        setInlineError(errorSlot, err.message);
         if (err.status === 409) {
           try {
             applyAppState(await api('api/state'));
@@ -1265,6 +1483,65 @@
     }
   }
 
+  function chainStepKind(state) {
+    if (state === 'done') return 'ok';
+    if (state === 'failed') return 'err';
+    if (state === 'running') return 'info';
+    if (state === 'stopped' || state === 'skipped') return 'warn';
+    return 'muted';
+  }
+
+  // Шаги цепочки в результате запуска (общий рендер для «Выполнения
+  // цепочки» и для истории/результата запуска).
+  function renderChainResultSteps(container, chain) {
+    const steps = Array.isArray(chain.steps) ? chain.steps : [];
+    if (!steps.length) {
+      container.append(el('p', { class: 'muted small', text: 'Шаги цепочки пока не зафиксированы.' }));
+      return;
+    }
+    const list = el('ul', { class: 'item-list' });
+    steps.forEach((step, index) => {
+      const stateLabel = CHAIN_STATUS_LABELS[step.state] || step.state || '—';
+      const item = el('li', { class: 'item-card chain-step' });
+      item.append(el('div', { class: 'row-gap' },
+        el('strong', { text: 'Шаг ' + (index + 1) + ': ' + (step.title || step.step_id || 'без названия') }),
+        badge(stateLabel, chainStepKind(step.state)),
+        step.calls !== undefined && step.calls !== null
+          ? el('span', { class: 'muted small', text: 'вызовов: ' + step.calls })
+          : null));
+      if (step.goal) item.append(el('p', { class: 'muted small', text: 'Цель: ' + step.goal }));
+      if (step.error) item.append(errorBox('Ошибка шага: ' + step.error));
+      if (step.result_text) {
+        item.append(el('details', { class: 'part-card' },
+          el('summary', {}, el('strong', { text: 'Результат шага' })),
+          codeBlock(step.result_text)));
+      }
+      if (step.cost_note) item.append(el('p', { class: 'muted small', text: step.cost_note }));
+      list.append(item);
+    });
+    container.append(list);
+  }
+
+  function renderChainSummary(container, run) {
+    const chain = run.chain;
+    if (!chain || typeof chain !== 'object') return;
+    const box = el('div', { class: 'chain-result' });
+    box.append(el('h4', { text: 'Шаги цепочки' }),
+      el('p', { class: 'muted small', text: 'Статус цепочки: ' + (chain.status || '—') }));
+    if (chain.note) box.append(el('p', { class: 'claim-note', text: chain.note }));
+    if (chain.error) box.append(errorBox('Ошибка цепочки: ' + chain.error));
+    if (chain.calls_used !== undefined && chain.calls_used !== null) {
+      box.append(el('p', { class: 'muted small', text: 'Использовано вызовов: ' + chain.calls_used }));
+    }
+    const stepsBox = el('div', {});
+    renderChainResultSteps(stepsBox, chain);
+    box.append(stepsBox);
+    if (chain.cost_summary) {
+      box.append(el('h4', { text: 'Расходы цепочки' }), renderValue(chain.cost_summary));
+    }
+    container.append(box);
+  }
+
   function renderRunResult(container, run) {
     clear(container);
     const wrap = el('div', { class: 'card run-result' });
@@ -1284,6 +1561,8 @@
         el('strong', { text: 'Честное заявление о результате. ' }),
         run.claim_note));
     }
+
+    renderChainSummary(wrap, run);
 
     if (run.best_prompt_text) {
       wrap.append(el('h4', { text: 'Лучший промпт' }));
@@ -1416,10 +1695,14 @@
       });
       actions.append(openBtn);
       card.append(actions);
-      // The continuation mark is filled in after the session check (async).
+      // The continuation mark is filled in after the session check (async):
+      // restorable=false means a view-only snapshot, never «можно продолжить».
       api('api/tasks/' + encodeURIComponent(task.task_id) + '/session')
-        .then(() => {
-          const mark = el('span', { class: 'chip chip-ok', text: 'можно продолжить' });
+        .then((data) => {
+          const restorable = Boolean(data && data.restorable !== false);
+          const mark = restorable
+            ? el('span', { class: 'chip chip-ok', text: 'можно продолжить' })
+            : el('span', { class: 'chip chip-plain', text: 'только просмотр' });
           card.prepend(mark);
         })
         .catch(() => {
@@ -1455,18 +1738,30 @@
     }
     const list = el('ul', { class: 'item-list' });
     runs.forEach((run) => {
+      const isChain = (run.mode || '') === 'CHAIN';
+      const actions = el('div', { class: 'row-gap' });
+      actions.append(el('button', {
+        class: 'btn btn-ghost btn-small',
+        type: 'button',
+        text: isChain ? 'Открыть шаги и результат' : 'Открыть результат',
+        onclick: () => openHistoryRun(run.run_id),
+      }));
+      if (!isChain) {
+        actions.append(el('button', {
+          class: 'btn btn-ghost btn-small',
+          type: 'button',
+          text: 'Повторить запуск',
+          onclick: () => rerunRun(run.run_id),
+        }));
+      }
       list.append(el('li', { class: 'item-card' },
         el('div', { class: 'row-gap' },
           runStatusBadge(run),
+          isChain ? badge('цепочка', 'muted') : null,
           badge('Режим ' + (run.mode || '—'), 'muted'),
           run.demo ? badge('ДЕМО', 'demo') : null,
           el('span', { class: 'muted small', text: fmtDate(run.created_at) })),
-        el('button', {
-          class: 'btn btn-ghost btn-small',
-          type: 'button',
-          text: 'Открыть результат',
-          onclick: () => openHistoryRun(run.run_id),
-        })));
+        actions));
     });
     box.append(list);
   }
@@ -1476,9 +1771,9 @@
     renderLoading(box, 'Загружаем задачу…');
     try {
       const state = await api('api/tasks/' + encodeURIComponent(taskId));
-      renderTaskState(box, state, { questions: false });
-      box.append(el('div', { class: 'row-gap' },
-        el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Скрыть', onclick: () => clear(box) })));
+      // Живая восстановленная сессия: вопросы и продолжение работают прямо
+      // здесь; снимок без сессии — честное «только просмотр».
+      renderTaskState(box, state, { questions: true, readyButton: false, hideButton: true });
       box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (err) {
       clear(box);
@@ -1493,12 +1788,68 @@
       const run = await api('api/runs/' + encodeURIComponent(runId));
       renderRunResult(box, run);
       box.append(el('div', { class: 'row-gap' },
+        (run.mode || '') !== 'CHAIN'
+          ? el('button', {
+            class: 'btn btn-ghost btn-small', type: 'button', text: 'Повторить запуск',
+            onclick: () => rerunRun(runId),
+          })
+          : null,
         el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Скрыть', onclick: () => clear(box) })));
       box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (err) {
       clear(box);
       box.append(errorBox(err.message));
     }
+  }
+
+  // Повторный запуск: создаёт НОВЫЙ запуск, старый не меняется.
+  async function rerunRun(runId, confirmHash) {
+    const box = $('#history-details');
+    const body = {};
+    if (confirmHash) {
+      body.confirm_paid = true;
+      body.confirm_hash = confirmHash;
+    }
+    try {
+      const data = await api('api/runs/' + encodeURIComponent(runId) + '/rerun', { method: 'POST', body });
+      showToast('Повторный запуск создан: новый run_id ' + data.run_id + '.', 'info');
+      appState.activeRun = { run_id: data.run_id, status: 'queued' };
+      renderActiveRunNote();
+      startPolling(data.run_id);
+      loadHistory();
+    } catch (err) {
+      if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
+        renderRerunConfirm(box, runId, err.data.planned, err.message);
+      } else {
+        showToast(err.message, 'error');
+        box.append(errorBox(err.message));
+      }
+    }
+  }
+
+  function renderRerunConfirm(container, runId, planned, message) {
+    clear(container);
+    container.append(el('h3', { text: 'Повторный запуск требует подтверждения' }));
+    if (message) container.append(el('p', { text: message }));
+    const planBox = el('div', {});
+    renderPlan(planBox, planned, { title: 'План повторного запуска' });
+    container.append(planBox);
+    const checkId = 'history-confirm-paid';
+    const check = el('input', { type: 'checkbox', id: checkId });
+    const confirmBtn = el('button', {
+      class: 'btn btn-primary btn-small',
+      type: 'button',
+      text: 'Подтвердить и повторить запуск',
+      disabled: true,
+      onclick: () => rerunRun(runId, planned.hash),
+    });
+    check.addEventListener('change', () => { confirmBtn.disabled = !check.checked; });
+    container.append(el('div', { class: 'field-check confirm-row' },
+      check,
+      el('label', { for: checkId, text: 'Подтверждаю запуск: на подключениях с платными или неизвестными ценами расход средств возможен' })));
+    container.append(el('div', { class: 'row-gap' },
+      confirmBtn,
+      el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Отмена', onclick: () => clear(container) })));
   }
 
   // ============================================================
@@ -2228,6 +2579,28 @@
     chainDraft = chain;
     $('#chain-title-input').value = chain.title || '';
     renderChainSteps();
+    const runCard = $('#chain-run-card');
+    if (runCard) runCard.hidden = false;
+    renderChainTaskModelSelect();
+    if (appState.chainRunChainId !== chain.chain_id) {
+      stopChainPollingTimer();
+      appState.chainRunId = null;
+      appState.chainRunChainId = chain.chain_id;
+      appState.chainRunStatus = null;
+      appState.chainPendingConfirm = null;
+      clear($('#chain-plan-preview'));
+      clear($('#chain-run-progress'));
+      hideChainConfirm();
+      setChainProblems(null);
+      const hint = $('#chain-run-hint');
+      if (hint) hint.textContent = 'Проверьте цепочку перед запуском.';
+      updateChainRunButtons();
+    } else if (appState.chainRunId) {
+      // При перерисовке редактора не теряем прогресс последнего запуска.
+      startChainPolling(appState.chainRunId, true);
+    } else {
+      updateChainRunButtons();
+    }
   }
 
   function renderChainSteps() {
@@ -2292,6 +2665,7 @@
   }
 
   async function saveChainDraft() {
+    if (!chainDraft) return false;
     const payload = {
       title: $('#chain-title-input').value.trim() || 'Цепочка',
       steps: chainDraft.steps || [],
@@ -2300,57 +2674,252 @@
       await api('api/chains/' + encodeURIComponent(chainDraft.chain_id), {
         method: 'PUT', body: payload,
       });
-      showToast('Цепочка сохранена.', 'success');
+      chainDraft.title = payload.title;
+      return true;
     } catch (err) {
+      const problems = err.data && Array.isArray(err.data.problems) ? err.data.problems : [];
+      setChainProblems([err.message].concat(problems));
       showToast('Не удалось сохранить цепочку: ' + err.message, 'error');
+      return false;
     }
   }
 
+  function setChainProblems(problems) {
+    const slot = $('#chain-run-problems');
+    if (!slot) return;
+    clear(slot);
+    if (!problems || !problems.length) {
+      slot.hidden = true;
+      return;
+    }
+    slot.hidden = false;
+    slot.append(el('strong', { text: 'Проблемы цепочки:' }),
+      el('ul', { class: 'plain-list' }, problems.map((problem) => el('li', { text: String(problem) }))));
+  }
+
+  function hideChainConfirm() {
+    const row = $('#chain-confirm-row');
+    if (row) row.hidden = true;
+    const check = $('#chain-confirm-paid');
+    if (check) check.checked = false;
+  }
+
   async function validateChainDraft() {
+    if (!chainDraft) return null;
+    const status = $('#chain-editor-status');
     try {
       const data = await api('api/chains/' + encodeURIComponent(chainDraft.chain_id) + '/validate', {
         method: 'POST', body: {},
       });
       const problems = (data && data.problems) || [];
-      if (problems.length) {
-        showToast('Проверка нашла проблемы: ' + problems.length, 'error');
-      } else {
-        showToast('Проверка пройдена: проблем нет.', 'success');
-      }
+      if (status) status.textContent = problems.length
+        ? 'Проверка нашла проблемы: ' + problems.length + '.'
+        : 'Проверка пройдена: проблем нет.';
+      setChainProblems(problems.length ? problems : null);
+      showToast(problems.length ? 'Проверка нашла проблемы: ' + problems.length : 'Проверка пройдена: проблем нет.', problems.length ? 'error' : 'success');
       return problems;
     } catch (err) {
+      setChainProblems([err.message]);
       showToast('Проверка недоступна: ' + err.message, 'error');
       return null;
     }
   }
 
-  async function runChainDraft() {
+  function parseIntegerField(raw) {
+    const text = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (text === '') return { value: null, error: null };
+    const num = Number(text);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+      return { value: null, error: 'Введите целое неотрицательное число вызовов (например, 20). Пустое поле — без лимита.' };
+    }
+    return { value: num, error: null };
+  }
+
+  async function runChainDraft(resume) {
+    if (!chainDraft) {
+      showToast('Сначала откройте цепочку.', 'error');
+      return;
+    }
+    setChainProblems(null);
+    // Сохраняем правки редактора, чтобы запуск использовал именно их.
+    const saved = await saveChainDraft();
+    if (!saved) return;
+    const budget = {};
+    const callsNode = $('#chain-budget-calls');
+    const costNode = $('#chain-budget-cost');
+    const callsResult = parseIntegerField(callsNode ? callsNode.value : '');
+    if (callsResult.error) {
+      setFieldInvalid(callsNode, true);
+      setChainProblems([callsResult.error]);
+      return;
+    }
+    setFieldInvalid(callsNode, false);
+    if (callsResult.value !== null) budget.max_calls = callsResult.value;
+    const costResult = parseNumericField(costNode ? costNode.value : '');
+    if (costResult.error) {
+      setFieldInvalid(costNode, true);
+      setChainProblems([costResult.error]);
+      return;
+    }
+    setFieldInvalid(costNode, false);
+    if (costResult.value !== null) budget.max_cost_usd = costResult.value;
+
+    const baseBody = { mode: 'CHAIN', budget: budget, resume: Boolean(resume) };
+    const taskSelect = $('#chain-task-model');
+    const taskValue = taskSelect ? taskSelect.value : '';
+    if (taskValue) {
+      const parts = taskValue.split('|');
+      if (parts[0] && parts[1]) {
+        baseBody.selection = { task: { connection_id: parts[0], model_id: parts[1] } };
+      }
+    }
+    let body = baseBody;
+    const pending = appState.chainPendingConfirm;
+    const confirmed = Boolean(
+      pending && pending.chainId === chainDraft.chain_id && pending.hash && $('#chain-confirm-paid').checked
+    );
+    if (confirmed) {
+      body = Object.assign({}, pending.body || baseBody, {
+        confirm_paid: true,
+        confirm_hash: pending.hash,
+      });
+    }
+    const startBtn = $('#btn-chain-run-start');
+    if (startBtn) startBtn.disabled = true;
     try {
       const data = await api('api/chains/' + encodeURIComponent(chainDraft.chain_id) + '/runs', {
-        method: 'POST', body: {},
+        method: 'POST', body,
       });
-      showToast('Цепочка запущена.', 'success');
-      pollChainRun(data.run_id || data.chain_id);
+      appState.chainPendingConfirm = null;
+      hideChainConfirm();
+      clear($('#chain-plan-preview'));
+      showToast(resume ? 'Цепочка продолжена с выполненных шагов.' : 'Цепочка запущена.', 'info');
+      startChainPolling(data.run_id);
     } catch (err) {
-      showToast('Запуск не выполнен: ' + err.message, 'error');
+      if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
+        // Подтверждение плана (тот же сценарий, что и для эксперимента).
+        const planned = err.data.planned;
+        appState.chainPendingConfirm = { hash: planned.hash, body: baseBody, chainId: chainDraft.chain_id };
+        renderPlan($('#chain-plan-preview'), planned, { title: 'План запуска цепочки — подтвердите его перед стартом' });
+        const row = $('#chain-confirm-row');
+        if (row) row.hidden = false;
+        const check = $('#chain-confirm-paid');
+        if (check) check.checked = false;
+        const status = $('#chain-editor-status');
+        if (status) status.textContent = err.message;
+      } else if (err.status === 400 && err.data && Array.isArray(err.data.problems)) {
+        setChainProblems([err.message].concat(err.data.problems));
+      } else {
+        setChainProblems([err.message]);
+        if (err.status === 409) {
+          try { applyAppState(await api('api/state')); } catch (stateErr) { /* best-effort */ }
+        }
+      }
+      updateChainRunButtons();
     }
   }
 
-  function pollChainRun(runId) {
-    // Chain runs report through the same run status endpoint; the poll is
-    // best-effort and never blocks the editor.
-    const timer = window.setInterval(async () => {
-      try {
-        const run = await api('api/runs/' + encodeURIComponent(runId));
-        if (run.status === 'completed' || run.status === 'stopped_by_user'
-            || run.status === 'stopped_by_budget' || run.status === 'error') {
-          window.clearInterval(timer);
-          showToast('Цепочка завершена.', 'success');
-        }
-      } catch (err) {
-        window.clearInterval(timer);
+  function stopChainPollingTimer() {
+    if (appState.chainPollTimer !== null) {
+      window.clearTimeout(appState.chainPollTimer);
+      appState.chainPollTimer = null;
+    }
+  }
+
+  function startChainPolling(runId, silent) {
+    stopChainPollingTimer();
+    appState.chainRunId = runId;
+    if (!silent) appState.chainRunStatus = 'queued';
+    updateChainRunButtons();
+    chainPollTick(runId);
+  }
+
+  async function chainPollTick(runId) {
+    if (appState.chainRunId !== runId) return;
+    const box = $('#chain-run-progress');
+    try {
+      const run = await api('api/runs/' + encodeURIComponent(runId));
+      if (appState.chainRunId !== runId) return;
+      appState.chainRunStatus = run.status;
+      renderChainRunProgress(box, run);
+      updateChainRunButtons();
+      if (run.status === 'queued' || run.status === 'running') {
+        appState.chainPollTimer = window.setTimeout(() => chainPollTick(runId), POLL_INTERVAL_MS);
+        return;
       }
-    }, 1000);
+      appState.chainPollTimer = null;
+      try { applyAppState(await api('api/state')); } catch (stateErr) { /* best-effort */ }
+    } catch (err) {
+      if (appState.chainRunId !== runId) return;
+      appState.chainPollTimer = null;
+      clear(box);
+      box.append(errorBox('Опрос статуса прерван: ' + err.message));
+      updateChainRunButtons();
+    }
+  }
+
+  function renderChainRunProgress(container, run) {
+    clear(container);
+    const info = RUN_STATUS[run.status] || { text: run.status, kind: 'muted' };
+    container.append(el('div', { class: 'row-gap' },
+      (run.status === 'queued' || run.status === 'running') ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
+      el('strong', { text: 'Статус: ' + info.text }),
+      badge('Режим ' + (run.mode || 'CHAIN'), 'muted'),
+      run.demo ? badge('ДЕМО', 'demo') : null));
+    if (run.error) container.append(errorBox('Ошибка: ' + run.error));
+    const chain = run.chain;
+    if (!chain) {
+      container.append(el('p', { class: 'muted small', text: 'Шаги появятся по мере выполнения.' }));
+      return;
+    }
+    if (chain.note) container.append(el('p', { class: 'muted small', text: chain.note }));
+    if (chain.calls_used !== undefined && chain.calls_used !== null) {
+      container.append(el('p', { class: 'muted small', text: 'Использовано вызовов: ' + chain.calls_used }));
+    }
+    if (chain.error) container.append(errorBox('Ошибка цепочки: ' + chain.error));
+    const stepsBox = el('div', {});
+    renderChainResultSteps(stepsBox, chain);
+    container.append(stepsBox);
+  }
+
+  async function stopChainRun() {
+    const runId = appState.chainRunId;
+    if (!runId) return;
+    try {
+      const data = await api('api/runs/' + encodeURIComponent(runId) + '/stop', { method: 'POST' });
+      showToast(data && data.already_finished
+        ? 'Запуск уже завершён.'
+        : 'Сигнал остановки отправлен: цепочка остановится между вызовами модели.', 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  function chainStatusResumable() {
+    return ['error', 'stopped_by_user', 'stopped_by_budget', 'interrupted'].indexOf(appState.chainRunStatus) !== -1;
+  }
+
+  function updateChainRunButtons() {
+    const startBtn = $('#btn-chain-run-start');
+    const stopBtn = $('#btn-chain-stop');
+    const resumeBtn = $('#btn-chain-resume');
+    const hint = $('#chain-run-hint');
+    if (!startBtn || !hint) return;
+    const busy = appState.chainRunStatus === 'queued' || appState.chainRunStatus === 'running';
+    const resumable = chainStatusResumable();
+    const confirmNeeded = Boolean(appState.chainPendingConfirm && !$('#chain-confirm-paid').checked);
+    startBtn.disabled = Boolean(busy || !chainDraft || confirmNeeded);
+    if (stopBtn) stopBtn.disabled = !busy;
+    if (resumeBtn) resumeBtn.hidden = !(resumable && !busy);
+    if (busy) {
+      hint.textContent = 'Цепочка выполняется — дождитесь завершения или нажмите «Остановить».';
+    } else if (confirmNeeded) {
+      hint.textContent = 'Подтвердите запуск цепочки: отметьте галочку выше и нажмите «Запустить цепочку» ещё раз.';
+    } else if (resumable) {
+      hint.textContent = 'Запуск завершён не полностью: «Продолжить с выполненных» сохранит выполненные шаги и повторно их не вызовет.';
+    } else {
+      hint.textContent = 'Выполненные шаги сохранятся при продолжении, повторно не вызываются.';
+    }
   }
 
   async function deleteChain(chain) {
@@ -2368,107 +2937,361 @@
   // ============================================================
 
   async function loadVersions() {
+    const taskId = appState.currentTaskId;
     const box = $('#versions-list');
+    if (!taskId) {
+      appState.versions = [];
+      clear(box);
+      box.append(el('p', { class: 'muted small', text: 'Выберите задачу, чтобы увидеть её версии промпта.' }));
+      renderVersionCompareControls();
+      renderVersionExport();
+      updateLaunchState();
+      return;
+    }
     renderLoading(box, 'Загружаем версии…');
     try {
-      const data = await api('api/tasks/' + encodeURIComponent(appState.currentTaskId) + '/versions');
-      const versions = (data && data.versions) || [];
-      if (!versions.length) {
-        clear(box);
-        box.append(el('p', { class: 'muted small', text: 'Версий пока нет: сохраните первую после генерации промпта.' }));
-        return;
+      const data = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions');
+      appState.versions = (data && data.versions) || [];
+      appState.versionsTaskId = taskId;
+      if (appState.promptVersionId
+          && !appState.versions.some((version) => version.version_id === appState.promptVersionId)) {
+        appState.promptVersionId = null;
       }
-      renderVersionsList(box, versions);
+      renderVersionsList();
+      renderVersionCompareControls();
+      renderVersionExport();
     } catch (err) {
+      appState.versions = [];
       clear(box);
       box.append(errorBox('Версии недоступны: ' + err.message));
+      renderVersionCompareControls();
+      renderVersionExport();
     }
+    updateLaunchState();
   }
 
-  function renderVersionsList(container, versions) {
+  function versionSourceLabel(source) {
+    return VERSION_SOURCE_LABELS[source] || String(source || '—');
+  }
+
+  function updateVersionEditorNote(version) {
+    const note = $('#version-editor-note');
+    if (!note) return;
+    const base = 'Правка текста в редакторе не меняет уже сохранённые версии и уже начатые запуски: сохранение создаёт новую версию.';
+    if (!version) {
+      note.textContent = base + ' Выберите версию выше, чтобы загрузить её текст.';
+      return;
+    }
+    note.textContent = 'Редактор версии №' + (version.version_number || '—')
+      + ' (источник: ' + versionSourceLabel(version.source) + '). ' + base;
+  }
+
+  function renderVersionsList() {
+    const container = $('#versions-list');
+    if (!container) return;
     clear(container);
+    const versions = appState.versions || [];
+    if (!versions.length) {
+      container.append(el('p', { class: 'muted small', text: 'Версий пока нет: сгенерируйте промпт или сохраните первую версию вручную.' }));
+      return;
+    }
     const list = el('ul', { class: 'item-list' });
     versions.forEach((version) => {
-      const item = el('li', { class: 'item-card' });
+      const selected = version.version_id === appState.promptVersionId;
+      const item = el('li', { class: 'item-card version-card' + (selected ? ' selected' : '') });
+      const radioId = safeDomId('version-pick', version.version_id);
+      const radio = el('input', {
+        type: 'radio',
+        name: 'prompt-version',
+        id: radioId,
+        checked: selected,
+        'aria-label': 'Выбрать версию №' + version.version_number + ' для запуска',
+      });
+      radio.addEventListener('change', () => selectVersion(version.version_id));
       item.append(el('div', { class: 'row-gap' },
-        el('strong', { text: 'Версия ' + (version.version_number || '—') }),
-        version.needs_review ? badge('требует проверки: требования задачи изменились', 'warn') : badge('актуальна', 'ok')));
-      item.append(el('div', { class: 'muted small', text: 'Источник: ' + (version.source || '—') + ' · ' + fmtDate(version.created_at) }));
+        radio,
+        el('label', { class: 'version-pick-label', for: radioId, text: 'Версия ' + (version.version_number || '—') + ' — выбрать для запуска' }),
+        version.needs_review
+          ? badge('требует проверки: требования задачи изменились', 'warn')
+          : badge('актуальна', 'ok'),
+        selected ? badge('выбрана для запуска', 'ok') : null));
+      item.append(el('div', { class: 'muted small', text: 'Источник: ' + versionSourceLabel(version.source)
+        + ' · ' + fmtDate(version.created_at) }));
+      item.append(el('div', { class: 'muted small', text: 'Длина: '
+        + (version.length === undefined || version.length === null ? '—' : version.length) + ' символов' }));
+      if (version.note) {
+        item.append(el('div', { class: 'muted small', text: 'Примечание: ' + version.note }));
+      }
+      if (version.preview) {
+        item.append(el('p', { class: 'muted small wrap-text', text: 'Превью: ' + version.preview }));
+      }
       const actions = el('div', { class: 'row-gap' });
+      actions.append(el('button', {
+        class: 'btn btn-ghost btn-small', type: 'button', text: 'Открыть в редакторе',
+        onclick: () => selectVersion(version.version_id, true),
+      }));
       actions.append(el('button', {
         class: 'btn btn-ghost btn-small', type: 'button', text: 'Восстановить как новую версию',
         onclick: () => restoreVersion(version),
       }));
-      actions.append(el('button', {
-        class: 'btn btn-ghost btn-small', type: 'button', text: 'Сравнить',
-        onclick: () => compareVersion(version),
-      }));
       item.append(actions);
+      const exportRow = el('div', { class: 'row-gap' });
+      [['txt', 'Скачать txt'], ['md', 'Скачать md'], ['json', 'Скачать json']].forEach((pair) => {
+        exportRow.append(el('a', {
+          class: 'btn btn-ghost btn-small',
+          href: 'api/versions/' + encodeURIComponent(version.version_id) + '/export?format=' + pair[0],
+          download: '',
+        }, pair[1]));
+      });
+      item.append(exportRow);
       list.append(item);
     });
     container.replaceChildren(list);
   }
 
-  async function restoreVersion(version) {
+  async function selectVersion(versionId, focusEditor) {
+    appState.promptVersionId = versionId;
+    renderVersionsList();
+    renderVersionExport();
+    renderVersionCompareControls();
+    updateLaunchState();
+    const editor = $('#version-editor');
+    const status = $('#versions-status');
     try {
-      await api('api/versions/' + encodeURIComponent(version.version_id) + '/restore', {
+      const data = await api('api/versions/' + encodeURIComponent(versionId));
+      if (editor) {
+        editor.value = data.text || '';
+        appState.editorDirty = false;
+        if (focusEditor) editor.focus();
+      }
+      updateVersionEditorNote(data);
+      if (status) status.textContent = 'Выбрана версия №' + (data.version_number || '—') + ': она будет исходником запуска.';
+    } catch (err) {
+      if (status) status.textContent = 'Не удалось открыть версию: ' + err.message;
+    }
+  }
+
+  function renderVersionExport() {
+    const row = $('#version-export');
+    if (!row) return;
+    clear(row);
+    const versionId = appState.promptVersionId;
+    if (!versionId) {
+      row.append(el('span', { class: 'muted small', text: 'Экспорт: сначала выберите версию промпта.' }));
+      return;
+    }
+    row.append(el('span', { class: 'muted small', text: 'Экспорт выбранной версии: ' }));
+    [['txt', 'Скачать txt'], ['md', 'Скачать md'], ['json', 'Скачать json']].forEach((pair) => {
+      row.append(el('a', {
+        class: 'btn btn-ghost btn-small',
+        href: 'api/versions/' + encodeURIComponent(versionId) + '/export?format=' + pair[0],
+        download: '',
+      }, pair[1]));
+    });
+  }
+
+  function renderVersionCompareControls() {
+    const aSelect = $('#compare-a');
+    const bSelect = $('#compare-b');
+    if (!aSelect || !bSelect) return;
+    const versions = appState.versions || [];
+    const fill = (select) => {
+      const previous = select.value || '';
+      select.replaceChildren(el('option', { value: '', text: '— выберите версию —' }));
+      versions.forEach((version) => {
+        select.append(el('option', {
+          value: version.version_id,
+          text: 'Версия №' + (version.version_number || '—')
+            + ' · ' + versionSourceLabel(version.source)
+            + ' · ' + fmtDate(version.created_at),
+        }));
+      });
+      if (previous && versions.some((version) => version.version_id === previous)) {
+        select.value = previous;
+      } else {
+        select.value = '';
+      }
+    };
+    fill(aSelect);
+    fill(bSelect);
+  }
+
+  async function restoreVersion(version) {
+    const status = $('#versions-status');
+    try {
+      const created = await api('api/versions/' + encodeURIComponent(version.version_id) + '/restore', {
         method: 'POST', body: {},
       });
       showToast('Версия восстановлена как новая.', 'success');
-      loadVersions();
+      appState.promptVersionId = created.version_id;
+      if (status) status.textContent = 'Создана новая версия №' + (created.version_number || '—') + '.';
+      await loadVersions();
+      const editor = $('#version-editor');
+      if (editor && created.text !== undefined) editor.value = created.text || '';
+      updateVersionEditorNote(created);
+      updateLaunchState();
     } catch (err) {
-      showToast('Не удалось восстановить версию: ' + err.message, 'error');
+      if (status) status.textContent = 'Не удалось восстановить версию: ' + err.message;
+      showToast(err.message, 'error');
     }
   }
 
-  // Saving a version keeps the user's text intact: the note is read from
-  // the field, the prompt text from the current task's generated prompt.
+  // Saving a version takes the text from the editor (not from the generated
+  // prompt): the note is optional, saving always appends a NEW version.
   async function saveVersionNote() {
     const status = $('#versions-status');
     const noteInput = $('#versions-note');
+    const editor = $('#version-editor');
+    const taskId = appState.currentTaskId;
     const note = (noteInput && noteInput.value ? noteInput.value : '').trim();
-    const promptText = (appState.generated[appState.currentTaskId] || {}).prompt_text || '';
+    const text = editor ? editor.value : '';
+    if (!taskId) {
+      if (status) status.textContent = 'Сначала выберите задачу.';
+      return;
+    }
+    if (!text.trim()) {
+      if (status) status.textContent = 'Текст версии пуст: введите промпт в редакторе версии.';
+      return;
+    }
     try {
-      await api('api/versions', {
+      const created = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions', {
         method: 'POST',
         body: {
-          text: promptText,
+          text: text,
           source: 'manual',
-          note,
+          note: note,
         },
       });
-      showToast('Версия сохранена.', 'success');
-      loadVersions();
+      appState.promptVersionId = created.version_id;
+      appState.editorDirty = false;
+      if (noteInput) noteInput.value = '';
+      if (status) status.textContent = 'Сохранено: новая версия №' + (created.version_number || '—') + ' выбрана для запуска.';
+      showToast('Сохранена новая версия промпта.', 'success');
+      await loadVersions();
+      updateVersionEditorNote(created);
+      updateLaunchState();
     } catch (err) {
-      status.textContent = 'Не удалось сохранить версию: ' + err.message;
+      if (status) status.textContent = 'Не удалось сохранить версию: ' + err.message;
     }
   }
 
-  function compareVersion(version) {
-    // Side-by-side comparison of two selected versions (contract C4).
-    const box = $('#versions-list');
-    const compare = el('div', { class: 'compare-grid' },
-      el('div', {}, el('h4', { text: 'Выбранная версия' }), codeBlock(version.text || '')),
-      el('div', {}, el('h4', { text: 'Текущий промпт' }), codeBlock(appState.generated[appState.currentTaskId] ? appState.generated[appState.currentTaskId].prompt_text : '')));
-    box.prepend(compare);
+  function splitLines(text) {
+    return String(text === null || text === undefined ? '' : text).replace(/\r\n/g, '\n').split('\n');
+  }
+
+  function lineDiff(aLines, bLines) {
+    const aSet = new Set(aLines.map((line) => line.trim()));
+    const bSet = new Set(bLines.map((line) => line.trim()));
+    return {
+      a: aLines.map((line) => ({ text: line, changed: line.trim() !== '' && !bSet.has(line.trim()) })),
+      b: bLines.map((line) => ({ text: line, changed: line.trim() !== '' && !aSet.has(line.trim()) })),
+    };
+  }
+
+  function diffBlock(title, lines, kind) {
+    const block = el('div', { class: 'diff-block' });
+    lines.forEach((line) => {
+      block.append(el('div', {
+        class: 'diff-line' + (line.changed ? (kind === 'a' ? ' diff-removed' : ' diff-added') : ''),
+        text: line.text === '' ? ' ' : line.text,
+      }));
+    });
+    return el('div', {}, el('h4', { text: title }), block);
+  }
+
+  function renderVersionDiff(container, a, b) {
+    clear(container);
+    const diff = lineDiff(splitLines(a.text), splitLines(b.text));
+    container.append(el('div', { class: 'compare-grid' },
+      diffBlock('Версия A — №' + (a.version_number || '—') + (a.note ? ' (' + a.note + ')' : ''), diff.a, 'a'),
+      diffBlock('Версия B — №' + (b.version_number || '—') + (b.note ? ' (' + b.note + ')' : ''), diff.b, 'b')));
+    container.append(el('p', { class: 'muted small', text: 'Подсвечены строки, которых нет в другой версии (построчное сравнение, пробелы по краям не учитываются).' }));
+  }
+
+  async function compareSelectedVersions() {
+    const box = $('#compare-result');
+    const aId = $('#compare-a').value;
+    const bId = $('#compare-b').value;
+    if (!box) return;
+    clear(box);
+    if (!aId || !bId) {
+      box.append(el('p', { class: 'muted small', text: 'Выберите две версии для сравнения.' }));
+      return;
+    }
+    if (aId === bId) {
+      box.append(el('p', { class: 'muted small', text: 'Выбраны одинаковые версии — выберите разные.' }));
+      return;
+    }
+    renderLoading(box, 'Загружаем тексты версий…');
+    try {
+      const a = await api('api/versions/' + encodeURIComponent(aId));
+      const b = await api('api/versions/' + encodeURIComponent(bId));
+      renderVersionDiff(box, a, b);
+    } catch (err) {
+      clear(box);
+      box.append(errorBox('Сравнение недоступно: ' + err.message));
+    }
   }
 
   // ============================================================
   // 12. Model selection for the run (roles -> concrete models)
   // ============================================================
 
-  let launchChoices = []; // available (connection, model) pairs from the API
+  function choiceValue(choice) {
+    return String(choice.connection_id || '') + '|' + String(choice.model_id || '');
+  }
 
-  // The role -> selection map the launch sends to the backend (only roles
-  // with a chosen model are included).
+  function choiceDisabledReason(choice) {
+    if (choice.enabled === false) return 'отключено';
+    if (choice.model_enabled === false) return 'модель отключена';
+    if (choice.adapter_supported === false) return 'адаптер не реализован';
+    return '';
+  }
+
+  function choiceLabel(choice) {
+    const parts = [(choice.connection_name || choice.connection_id || '—')
+      + ' · ' + (choice.model_id || '?')];
+    if (choice.demo) parts.push('ДЕМО');
+    const reason = choiceDisabledReason(choice);
+    if (reason) parts.push(reason);
+    return parts.join(' · ');
+  }
+
+  function choicePriceText(choice) {
+    if (choice.price_state === 'declared') {
+      const input = choice.price_input_per_1m === null || choice.price_input_per_1m === undefined
+        ? 'неизвестна' : fmtUsd(choice.price_input_per_1m);
+      const output = choice.price_output_per_1m === null || choice.price_output_per_1m === undefined
+        ? 'неизвестна' : fmtUsd(choice.price_output_per_1m);
+      return 'заявленная цена (не подтверждена биллингом): вход ' + input + ', выход ' + output + ' за 1 млн';
+    }
+    return 'цена неизвестна: вызов блокируется политикой неизвестных цен';
+  }
+
+  function choiceByValue(value) {
+    if (!value) return null;
+    return (appState.launchChoices || []).find((choice) => choiceValue(choice) === value) || null;
+  }
+
+  // Роли, для которых не выбрана пара «подключение + модель».
+  function missingRoles() {
+    const roles = ROLES_BY_MODE[appState.mode || 'QUICK'] || [];
+    const selection = collectLaunchSelection();
+    return roles.filter((role) => !selection[role]);
+  }
+
+  // The role -> selection map the launch sends to the backend: ONLY the roles
+  // of the current mode with a chosen pair (QUICK sends nothing).
   function collectLaunchSelection() {
     const selection = {};
-    launchChoices.forEach(() => {});
-    document.querySelectorAll('#launch-roles select').forEach((select) => {
-      if (select.value) selection[select.dataset.role || ''] = {
-        connection_id: select.value.split('|')[0] || '',
-        model_id: select.value.split('|')[1] || '',
-      };
+    const roles = ROLES_BY_MODE[appState.mode || 'QUICK'] || [];
+    roles.forEach((role) => {
+      const select = document.getElementById('launch-role-' + role);
+      const value = select ? select.value : (appState.launchSelection[role] || '');
+      if (!value) return;
+      const parts = value.split('|');
+      if (!parts[0] || !parts[1]) return;
+      selection[role] = { connection_id: parts[0], model_id: parts[1] };
     });
     return selection;
   }
@@ -2476,56 +3299,163 @@
   async function loadLaunchChoices() {
     try {
       const data = await api('api/launch/choices');
-      launchChoices = (data && data.choices) || [];
+      appState.launchChoices = (data && data.choices) || [];
     } catch (err) {
-      launchChoices = [];
+      appState.launchChoices = [];
     }
     renderLaunchRoles();
+    renderChainTaskModelSelect();
+    updateLaunchState();
   }
 
   function renderLaunchRoles() {
     const box = $('#launch-roles');
     if (!box) return;
     clear(box);
-    const roles = ['task', 'reflection', 'evaluator'];
+    const mode = appState.mode || 'QUICK';
+    const roles = ROLES_BY_MODE[mode] || [];
+    if (!roles.length) {
+      box.append(el('p', { class: 'muted small', text: 'Режим QUICK не вызывает модели: выбор моделей не требуется.' }));
+      return;
+    }
+    if (!(appState.launchChoices || []).length) {
+      box.append(el('p', { class: 'muted small', text: 'Нет доступных пар «подключение + модель»: добавьте модель в разделе «ИИ-провайдеры и модели» (в деморежиме доступны ДЕМО-модели).' }));
+      return;
+    }
     roles.forEach((role) => {
       const select = el('select', {
-        class: 'input', id: 'launch-role-' + role,
+        class: 'input',
+        id: 'launch-role-' + role,
         'aria-label': 'Модель для роли ' + role,
         'data-role': role,
       });
       select.append(el('option', { value: '', text: '— модель не выбрана —' }));
-      launchChoices.forEach((choice) => {
-        const label = (choice.connection_name || choice.connection_id)
-          + ' · ' + (choice.model_id || '?');
-        const option = el('option', { value: choice.connection_id + '|' + choice.model_id, text: label });
+      (appState.launchChoices || []).forEach((choice) => {
+        const reason = choiceDisabledReason(choice);
+        const option = el('option', { value: choiceValue(choice), text: choiceLabel(choice) });
+        if (reason) option.disabled = true;
         if (choice.demo) option.setAttribute('data-demo', '1');
         select.append(option);
       });
-      select.value = appState.launchSelection[role] || '';
+      let saved = appState.launchSelection[role] || '';
+      const savedChoice = choiceByValue(saved);
+      if (!savedChoice || choiceDisabledReason(savedChoice)) {
+        saved = '';
+        delete appState.launchSelection[role];
+      }
+      select.value = saved;
+      const priceHint = el('p', { class: 'field-hint' });
+      const syncHint = () => {
+        const choice = choiceByValue(select.value);
+        priceHint.textContent = choice ? choicePriceText(choice) : '';
+        priceHint.hidden = !choice;
+      };
+      syncHint();
       select.addEventListener('change', () => {
         appState.launchSelection[role] = select.value;
+        // Смена выбора модели сбрасывает подтверждение плана.
+        appState.pendingConfirm = null;
+        appState.confirmKey = null;
+        $('#confirm-row').hidden = true;
+        $('#confirm-paid').checked = false;
+        $('#btn-launch').textContent = 'Запустить эксперимент';
+        syncHint();
+        updateLaunchState();
       });
       const wrap = el('div', { class: 'field' },
-        el('label', { for: 'launch-role-' + role, text: 'Роль: ' + role }),
-        select);
+        el('label', { for: 'launch-role-' + role, text: 'Роль: ' + (ROLE_LABELS[role] || role) + ' (' + role + ')' }),
+        select,
+        priceHint);
       box.append(wrap);
     });
   }
 
+  // Селект модели роли task для цепочки (только роль task).
+  function renderChainTaskModelSelect() {
+    const select = $('#chain-task-model');
+    if (!select) return;
+    const previous = select.value || appState.launchSelection.task || '';
+    select.replaceChildren(el('option', { value: '', text: '— модель не выбрана —' }));
+    (appState.launchChoices || []).forEach((choice) => {
+      const reason = choiceDisabledReason(choice);
+      const option = el('option', { value: choiceValue(choice), text: choiceLabel(choice) });
+      if (reason) option.disabled = true;
+      if (choice.demo) option.setAttribute('data-demo', '1');
+      select.append(option);
+    });
+    const previousChoice = choiceByValue(previous);
+    select.value = (previousChoice && !choiceDisabledReason(previousChoice)) ? previous : '';
+    select.onchange = () => {
+      appState.launchSelection.task = select.value;
+      // Смена модели сбрасывает подтверждение плана цепочки.
+      appState.chainPendingConfirm = null;
+      hideChainConfirm();
+      updateChainTaskModelHint();
+      updateChainRunButtons();
+    };
+    updateChainTaskModelHint();
+  }
+
+  function updateChainTaskModelHint() {
+    const hint = $('#chain-task-model-hint');
+    const select = $('#chain-task-model');
+    if (!hint || !select) return;
+    const choice = choiceByValue(select.value);
+    hint.textContent = choice ? choicePriceText(choice) : '';
+    hint.hidden = !choice;
+  }
+
   // ============================================================
-  // 13. Global state, demo banner, init
+  // 13. Auth gate, global state, demo/live banners, init
   // ============================================================
+
+  async function checkAuthGate() {
+    let status = null;
+    try {
+      status = await api('api/auth/status');
+    } catch (err) {
+      // Локальная сборка без входа: эндпоинт может отсутствовать.
+      status = null;
+    }
+    if (status && status.auth_required) {
+      appState.authRequired = true;
+      if (!status.authenticated) {
+        window.location.href = '/login';
+        return false;
+      }
+    }
+    const logout = $('#btn-logout');
+    if (logout) logout.hidden = !appState.authRequired;
+    return true;
+  }
+
+  async function logout() {
+    try {
+      await api('api/auth/logout', { method: 'POST', body: {} });
+    } catch (err) {
+      // Выход всё равно уводит на страницу входа.
+    }
+    window.location.href = '/login';
+  }
 
   function applyAppState(state) {
     if (!state) return;
     appState.demoMode = Boolean(state.demo_mode);
     $('#demo-banner').hidden = !appState.demoMode;
     appState.liveCallsEnabled = Boolean(state.live_calls_enabled);
+    const liveOff = !appState.demoMode && !appState.liveCallsEnabled;
+    const liveBanner = $('#live-off-banner');
+    if (liveBanner) liveBanner.hidden = !liveOff;
+    if (state.auth_required) {
+      appState.authRequired = true;
+      const logoutBtn = $('#btn-logout');
+      if (logoutBtn) logoutBtn.hidden = false;
+    }
     $('#app-version').textContent = (state.app ? 'Приложение: ' + state.app : 'GEPA Prompt Studio')
       + (state.version ? ' · версия ' + state.version : '');
     appState.activeRun = state.active_run || null;
     renderActiveRunNote();
+    updateLaunchState();
   }
 
   function renderActiveRunNote() {
@@ -2561,6 +3491,7 @@
     $('#btn-launch').addEventListener('click', () => launchRun());
     $('#btn-stop').addEventListener('click', () => stopRun());
     $('#confirm-paid').addEventListener('change', () => updateLaunchState());
+    $('#btn-refresh-launch-choices').addEventListener('click', () => loadLaunchChoices());
     $('#btn-refresh-history').addEventListener('click', () => loadHistory());
     $('#history-task-filter').addEventListener('change', () => renderHistoryRuns());
     $('#connection-form').addEventListener('submit', onConnectionFormSubmit);
@@ -2568,27 +3499,54 @@
     $('#btn-reset-connection-form').addEventListener('click', clearFormFields);
     $('#btn-save-version').addEventListener('click', () => saveVersionNote());
     $('#btn-refresh-versions').addEventListener('click', () => loadVersions());
+    $('#btn-compare').addEventListener('click', () => compareSelectedVersions());
+    const editor = $('#version-editor');
+    if (editor) {
+      editor.addEventListener('input', () => { appState.editorDirty = true; });
+    }
     $('#btn-create-chain').addEventListener('click', () => createChain(true));
     $('#btn-create-empty-chain').addEventListener('click', () => createChain(false));
     $('#btn-chain-add-step').addEventListener('click', () => {
+      if (!chainDraft) return;
       chainDraft.steps.push({ title: '', goal: '', prompt_text: '' });
       renderChainSteps();
     });
     $('#btn-chain-validate').addEventListener('click', () => validateChainDraft());
+    const runValidate = $('#btn-chain-run-validate');
+    if (runValidate) runValidate.addEventListener('click', () => validateChainDraft());
     $('#btn-chain-save').addEventListener('click', () => saveChainDraft());
-    $('#btn-chain-run').addEventListener('click', () => runChainDraft());
+    $('#btn-chain-run').addEventListener('click', () => runChainDraft(false));
+    $('#btn-chain-run-start').addEventListener('click', () => runChainDraft(false));
+    $('#btn-chain-stop').addEventListener('click', () => stopChainRun());
+    $('#btn-chain-resume').addEventListener('click', () => runChainDraft(true));
+    $('#chain-confirm-paid').addEventListener('change', () => updateChainRunButtons());
+    ['#chain-budget-calls', '#chain-budget-cost'].forEach((selector) => {
+      const node = $(selector);
+      if (!node) return;
+      node.addEventListener('input', () => {
+        // Смена бюджета сбрасывает подтверждение плана цепочки.
+        appState.chainPendingConfirm = null;
+        hideChainConfirm();
+        updateChainRunButtons();
+      });
+    });
+    const logoutBtn = $('#btn-logout');
+    if (logoutBtn) logoutBtn.addEventListener('click', () => logout());
   }
 
   function init() {
     wireStaticHandlers();
-    renderModes($('#modes-list'));
-    window.addEventListener('hashchange', () => showSection(currentSectionName()));
-    showSection(currentSectionName());
-    loadLaunchChoices();
-    api('api/state').then((state) => {
-      applyAppState(state);
-    }).catch((err) => {
-      showToast(err.message, 'error');
+    checkAuthGate().then((allowed) => {
+      if (!allowed) return; // редирект на /login уже выполнен
+      renderModes($('#modes-list'));
+      window.addEventListener('hashchange', () => showSection(currentSectionName()));
+      showSection(currentSectionName());
+      loadLaunchChoices();
+      api('api/state').then((state) => {
+        applyAppState(state);
+      }).catch((err) => {
+        showToast(err.message, 'error');
+      });
     });
   }
 
