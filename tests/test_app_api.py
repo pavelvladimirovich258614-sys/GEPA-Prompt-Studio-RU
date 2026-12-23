@@ -399,13 +399,15 @@ class TestTaskFlow:
 # ============================================================================
 
 class TestPromptEndpoint:
-    def test_provider_generator_501(self, tmp_path):
+    def test_provider_generator_gate_closed_400(self, tmp_path):
+        # The 501 stub is gone: model generation exists but stays behind the
+        # live gate; with the gate closed the answer is an honest 400.
         client, _ = make_client(tmp_path)
         task_id = submit_ready_task(client)
         response = sec_post(client, f"/api/tasks/{task_id}/prompt", {
             "generator": "provider",
         })
-        assert response.status_code == 501
+        assert response.status_code == 400
         assert "живые вызовы отключены" in response.json()["detail"].lower()
 
     def test_prompt_not_ready_400(self, tmp_path):

@@ -31,6 +31,7 @@ runtime classes (string annotations would degrade them to query params).
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -52,7 +53,7 @@ from gepa_studio.task import TaskPreparationService, TaskSpecError
 from gepa_studio.task.service import TaskPreparationError
 from gepa_studio.task.spec import requirements_signature
 from gepa_studio.pricing import CostTracker
-from gepa_studio.types import AuthType, BudgetConfig
+from gepa_studio.types import AuthType, BudgetConfig, BudgetExceededError, UnknownCostError
 
 from .demo import (
     DEMO_EXAMPLES,
@@ -438,6 +439,36 @@ def create_app(
     def api_examples(request: Request):
         return {"examples": [dict(example) for example in DEMO_EXAMPLES]}
 
+    # ------------------------------------------------------------------
+    # Favicon / touch icons: PUBLIC (no login) but only these exact files;
+    # everything else stays behind authentication. Versioned URLs in the
+    # markup + Cache-Control/ETag give sane browser caching.
+    # ------------------------------------------------------------------
+
+    _ICONS = (
+        ("/favicon.ico", "favicon.ico", "image/x-icon"),
+        ("/favicon.svg", "favicon.svg", "image/svg+xml"),
+        ("/apple-touch-icon.png", "apple-touch-icon.png", "image/png"),
+    )
+
+    def _icon_response(filename: str, media: str):
+        path = STATIC_DIR / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Файл не найден.")
+        return FileResponse(
+            path, media_type=media,
+            headers={"Cache-Control": "public, max-age=604800"},
+        )
+
+    def _register_icon_route(path: str, filename: str, media: str):
+        def endpoint():
+            return _icon_response(filename, media)
+
+        app.add_api_route(path, endpoint, methods=["GET"], include_in_schema=False)
+
+    for _icon_path, _icon_file, _icon_media in _ICONS:
+        _register_icon_route(_icon_path, _icon_file, _icon_media)
+
     @app.get("/", include_in_schema=False)
     def root():
         index = STATIC_DIR / "index.html"
@@ -615,6 +646,11 @@ def create_app(
     class PromptBody(BaseModel):
         generator: str = "template"
         allow_not_ready: bool = False
+        # Provider (model) generation: concrete (connection_id, model_id)
+        # pair + the launch-plan confirmation (declared price above zero).
+        selection: Optional[dict[str, Any]] = None
+        confirm_paid: bool = False
+        confirm_hash: Optional[str] = None
 
     @app.post("/api/tasks/{task_id}/prompt")
     def api_task_prompt(task_id: str, body: PromptBody, request: Request):
@@ -625,28 +661,115 @@ def create_app(
             raise HTTPException(status_code=404, detail=(
                 "Задача не найдена или недоступна после перезапуска приложения."
             ))
-        if body.generator == "provider":
-            raise HTTPException(status_code=501, detail=(
-                "Генерация промпта моделью недоступна: живые вызовы отключены "
-                "до отдельного решения владельца."
-            ))
-        if body.generator != "template":
+        if body.generator not in ("template", "provider"):
             raise HTTPException(status_code=400, detail=(
-                "Неизвестный генератор: доступен template."
+                "Неизвестный генератор: доступны template и provider."
             ))
         if not state.ready and not body.allow_not_ready:
             raise HTTPException(status_code=400, detail=(
                 "Задача не готова к генерации промпта. "
                 + (state.status_note or "Ответьте на обязательные вопросы.")
             ))
-        prompt_payload = _generate_template_prompt(state, body.allow_not_ready)
-        # A generated prompt becomes an immutable version (source=template);
-        # runs reference versions instead of loose text.
+        version_source = "template"
+        version_note = "Сгенерирован шаблонным генератором"
+        if body.generator == "provider":
+            from . import bindings
+            from gepa_studio.prompt_gen import (
+                GenerationError,
+                PromptGenerator,
+                PromptNotReadyError,
+            )
+
+            if not bindings.live_calls_enabled(ctx):
+                raise HTTPException(status_code=400, detail=_live_gate_closed_detail())
+            selection = body.selection
+            if not isinstance(selection, dict) or not selection:
+                raise HTTPException(status_code=400, detail=(
+                    "Выберите подключение и модель для генерации промпта моделью."
+                ))
+            try:
+                bindings.validate_selection(ctx, selection)
+                snapshot = bindings.plan_snapshot(
+                    ctx, mode="PROMPT",
+                    selection_by_role={"prompt_generator": selection},
+                    budget={},
+                )
+            except bindings.BindingError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            _refuse_unknown_price(snapshot)
+            if _snapshot_needs_confirmation(snapshot):
+                if not body.confirm_paid:
+                    return JSONResponse(status_code=403, content={
+                        "detail": (
+                            "Генерация промпта моделью затрагивает модель с "
+                            "объявленной ценой выше нуля. Подтвердите запрос "
+                            "(confirm_paid=true и confirm_hash из плана)."
+                        ),
+                        "planned": snapshot,
+                    })
+                if not body.confirm_hash:
+                    return JSONResponse(status_code=403, content={
+                        "detail": (
+                            "Подтверждение устарело или не передано: подтвердите "
+                            "актуальный план запроса (confirm_hash)."
+                        ),
+                        "planned": snapshot,
+                    })
+                try:
+                    bindings.assert_confirmation(snapshot["hash"], body.confirm_hash)
+                except bindings.BindingError as exc:
+                    return JSONResponse(status_code=409, content={
+                        "detail": str(exc), "planned": snapshot,
+                    })
+            tracker = CostTracker(budget=BudgetConfig(max_calls=1))
+            try:
+                provider = bindings.resolve_provider(
+                    ctx, selection, tracker=tracker, role="prompt_generator",
+                )
+            except bindings.BindingError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            try:
+                prompt = PromptGenerator(
+                    provider=provider, method="provider",
+                ).generate(
+                    state.spec, state.classification,
+                    allow_not_ready=body.allow_not_ready,
+                )
+            except PromptNotReadyError as exc:
+                raise HTTPException(status_code=400, detail=(
+                    str(exc) or "Задача не готова к генерации промпта."
+                ))
+            except (BudgetExceededError, UnknownCostError) as exc:
+                raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
+            except GenerationError as exc:
+                message = str(exc)
+                logger.info("provider prompt generation failed: %s", type(exc).__name__)
+                if message.startswith("Модельная генерация промпта не удалась"):
+                    raise HTTPException(status_code=502, detail=(
+                        "Не удалось получить ответ модели от провайдера: проверьте "
+                        "подключение (кнопка «Проверить подключение»), ключ и лимиты."
+                    ))
+                raise HTTPException(status_code=502, detail=message[:300])
+            except Exception as exc:
+                logger.exception("provider prompt generation failed unexpectedly")
+                raise HTTPException(status_code=502, detail=_ru_provider_live_error(exc))
+            prompt_payload = prompt_to_dict(prompt)
+            prompt_payload["task_id"] = task_id
+            prompt_payload["model_id"] = selection.get("model_id")
+            prompt_payload["connection_id"] = selection.get("connection_id")
+            version_source = "model"
+            version_note = (
+                "Сгенерирован моделью " + str(selection.get("model_id") or "")
+            )
+        else:
+            prompt_payload = _generate_template_prompt(state, body.allow_not_ready)
+        # A generated prompt becomes an immutable version
+        # (source=template|model); runs reference versions instead of text.
         _version = ctx.history.save_prompt_version(
             task_id,
             prompt_payload.get("prompt_text", ""),
-            source="template",
-            note="Сгенерирован шаблонным генератором",
+            source=version_source,
+            note=version_note,
             task_signature=requirements_signature(state.spec),
         )
         prompt_payload = dict(prompt_payload)
@@ -694,7 +817,7 @@ def create_app(
             "planned": planned,
             "limits": _mode_limits(mode),
             "estimate_usd": estimate,
-            "note": _budget_note(mode, ctx.demo_mode),
+            "note": _budget_note(mode, ctx.demo_mode, bool(ctx.allow_live)),
         }
 
     # ------------------------------------------------------------------
@@ -894,12 +1017,14 @@ def create_app(
         registry = ProviderRegistry()  # honest env-based statuses
         items = []
         for name, spec in sorted(registry.all_specs().items()):
-            items.append({
+            item = {
                 "name": name,
                 "title": _PROVIDER_TITLES_RU.get(name, name),
                 "status": registry.status_of(name).value,
                 "notes": _provider_notes_ru(spec),
-            })
+            }
+            item.update(_provider_catalog_fields(spec))
+            items.append(item)
         return {"providers": items}
 
     @app.get("/api/connections")
@@ -1112,6 +1237,100 @@ def create_app(
             ]
         }
 
+    # ------------------------------------------------------------------
+    # Live operations on a saved connection (explicit user action only)
+    # ------------------------------------------------------------------
+
+    def _live_connection_or_error(ctx: AppContext, connection_id: str):
+        if is_demo_connection_id(connection_id):
+            raise HTTPException(status_code=400, detail=(
+                "Демо-подключение доступно только для просмотра: сетевые "
+                "проверки для него не выполняются."
+            ))
+        try:
+            cfg = ctx.connections.get(connection_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Подключение не найдено.")
+        from .bindings import live_calls_enabled
+
+        if not live_calls_enabled(ctx):
+            raise HTTPException(status_code=400, detail=_live_gate_closed_detail())
+        if not _adapter_supported_for_connection(cfg):
+            raise HTTPException(status_code=400, detail=(
+                "Провайдер этого подключения не поддерживается: адаптер не "
+                "реализован (добавление ключа не делает его рабочим)."
+            ))
+        if not cfg.enabled:
+            raise HTTPException(status_code=400, detail=(
+                "Подключение отключено: включите его перед проверкой."
+            ))
+        if cfg.auth_type != AuthType.NONE and not ctx.connections.get_api_key(cfg.id):
+            raise HTTPException(status_code=400, detail=(
+                "Сначала сохраните API-ключ для этого подключения."
+            ))
+        return cfg
+
+    @app.post("/api/connections/{connection_id}/check")
+    def api_check_connection(connection_id: str, request: Request):
+        ctx: AppContext = request.app.state.context
+        cfg = _live_connection_or_error(ctx, connection_id)
+        started = time.monotonic()
+        tracker = _metadata_live_tracker()
+        try:
+            provider = _build_connection_metadata_provider(ctx, cfg, tracker=tracker)
+            models = provider.list_models()
+        except (BudgetExceededError, UnknownCostError) as exc:
+            raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
+        except Exception as exc:
+            logger.info(
+                "connection %s check failed: %s", connection_id, type(exc).__name__
+            )
+            return {
+                "ok": False,
+                "detail": _ru_provider_live_error(exc),
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+        return {
+            "ok": True,
+            "models_count": len(models),
+            "sample": list(models[:8]),
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "note": (
+                "Провайдер ответил на запрос списка моделей (метаданные, без "
+                "генерации токенов). Ключ и Base URL приняты на момент проверки."
+            ),
+        }
+
+    @app.post("/api/connections/{connection_id}/fetch-models")
+    def api_fetch_connection_models(connection_id: str, request: Request):
+        ctx: AppContext = request.app.state.context
+        cfg = _live_connection_or_error(ctx, connection_id)
+        tracker = _metadata_live_tracker()
+        try:
+            provider = _build_connection_metadata_provider(ctx, cfg, tracker=tracker)
+            models = provider.list_models()
+        except (BudgetExceededError, UnknownCostError) as exc:
+            raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
+        except Exception as exc:
+            logger.info(
+                "connection %s fetch-models failed: %s",
+                connection_id, type(exc).__name__,
+            )
+            raise HTTPException(status_code=502, detail=_ru_provider_live_error(exc))
+        limit = 500
+        truncated = len(models) > limit
+        return {
+            "connection_id": cfg.id,
+            "models": list(models[:limit]),
+            "count": len(models),
+            "truncated": truncated,
+            "note": (
+                "Список получен запросом к провайдеру (метаданные, без генерации "
+                "токенов). Модели не добавлены в каталог автоматически — "
+                "добавьте нужные."
+            ),
+        }
+
     return app
 
 
@@ -1291,6 +1510,8 @@ def _connection_item(ctx: AppContext, connection_id: str) -> dict:
     # the SecretStore); the UI needs it to edit custom_header auth
     # (defect fix 2026-12-24).
     item["auth_header_name"] = cfg.auth_header_name
+    # Whether the adapter exists (GigaChat/YandexGPT: declared, unsupported).
+    item["adapter_supported"] = _adapter_supported_for_connection(cfg)
     return item
 
 
@@ -1320,16 +1541,146 @@ def _connection_config_from_body(body) -> ConnectionConfig:
     return cfg
 
 
+_AUTH_TYPE_FROM_STYLE = {
+    "bearer": "bearer",
+    "x_api_key": "x-api-key",
+    "custom_header": "custom_header",
+    "none": "none",
+}
+
+#: Providers whose protocol has no adapter in this build (declared, never
+#: silently simulated).
+_UNSUPPORTED_ADAPTER_PROVIDERS = frozenset({"gigachat", "yandexgpt"})
+
+
+def _live_gate_closed_detail() -> str:
+    return (
+        "Живые вызовы отключены: облачный режим выключен на этом экземпляре "
+        "(запустите приложение с флагом --enable-live)."
+    )
+
+
+def _provider_catalog_fields(spec) -> dict:
+    """Autofill metadata for the provider catalog (no secrets)."""
+    protocol = getattr(spec, "protocol", "") or ""
+    price_in = getattr(spec, "price_input_per_1m", None)
+    price_out = getattr(spec, "price_output_per_1m", None)
+    style = getattr(spec, "auth_style", "bearer") or "bearer"
+    return {
+        "protocol": protocol,
+        "adapter_supported": protocol == "openai_compatible",
+        "base_url": getattr(spec, "base_url", None) or "",
+        "default_model": getattr(spec, "default_model", None) or "",
+        "auth_type": _AUTH_TYPE_FROM_STYLE.get(style, "bearer"),
+        "auth_header_name": getattr(spec, "auth_header_name", None),
+        "default_headers": dict(getattr(spec, "default_headers", {}) or {}),
+        "price_input_per_1m": price_in,
+        "price_output_per_1m": price_out,
+        "price_state": (
+            "declared" if (price_in is not None and price_out is not None)
+            else "unknown"
+        ),
+    }
+
+
+def _adapter_supported_for_connection(cfg) -> bool:
+    return (cfg.provider or "").strip().lower() not in _UNSUPPORTED_ADAPTER_PROVIDERS
+
+
+def _ru_provider_live_error(exc: Exception) -> str:
+    """Short sanitized Russian message for a failed live provider request.
+
+    Never includes the underlying exception text: provider bodies and
+    headers must not leak into the browser (a key could be echoed there).
+    """
+    from gepa_studio import errors as perr
+
+    if isinstance(exc, BudgetExceededError):
+        return (
+            "Запрос заблокирован бюджетом подключения или модели: проверьте "
+            "лимиты вызовов и стоимости."
+        )
+    if isinstance(exc, UnknownCostError):
+        return (
+            "Запрос заблокирован политикой неизвестной стоимости: укажите "
+            "заявленную цену в подключении."
+        )
+    if isinstance(exc, perr.AuthenticationError):
+        return (
+            "Провайдер отклонил авторизацию (нет ключа или ключ неверен): "
+            "проверьте API-ключ и тип авторизации."
+        )
+    if isinstance(exc, perr.RateLimitError):
+        return (
+            "Провайдер сообщил о превышении лимита запросов (429). "
+            "Повторите позже."
+        )
+    if isinstance(exc, perr.TimeoutError):
+        return (
+            "Провайдер не ответил вовремя (таймаут): проверьте Base URL и "
+            "доступность сети."
+        )
+    if isinstance(exc, perr.ServerError):
+        return "Ошибка на стороне провайдера (5xx). Повторите позже."
+    if isinstance(exc, perr.ProviderError):
+        if exc.status_code in (401, 403):
+            return (
+                "Провайдер отклонил авторизацию (401/403): проверьте API-ключ "
+                "и тип авторизации."
+            )
+        if exc.status_code == 404:
+            return (
+                "Провайдер вернул 404: проверьте Base URL или доступность "
+                "запрошенного эндпоинта."
+            )
+        return "Провайдер вернул ошибку: проверьте Base URL, ключ и лимиты."
+    return (
+        "Не удалось связаться с провайдером: проверьте Base URL и "
+        "доступность сети."
+    )
+
+
+def _metadata_live_tracker() -> CostTracker:
+    """Isolated tracker for ONE metadata request (GET /models).
+
+    The metadata call returns no tokens; the adapter records it as declared
+    non-billable. Unknown-price policy is relaxed ONLY for this isolated
+    tracker (generation calls and runs keep the default "block"); max_calls=1
+    keeps the request single, and connection/model call limits still apply
+    through the scoped budgets attached by the factory.
+    """
+    return CostTracker(
+        budget=BudgetConfig(max_calls=1, unknown_cost_policy="allow")
+    )
+
+
+def _build_connection_metadata_provider(ctx: AppContext, cfg, *, tracker: CostTracker):
+    """Build the provider for a metadata call via the EXISTING factory."""
+    from gepa_studio.factory import build_provider
+
+    transport = async_transport = None
+    tf = getattr(ctx, "provider_transport_factory", None)
+    if callable(tf):
+        transport = tf()
+        async_transport = tf()
+    return build_provider(
+        cfg, ctx.connections, tracker=tracker,
+        transport=transport, async_transport=async_transport,
+    )
+
+
 def _provider_notes_ru(spec) -> str:
     if getattr(spec, "protocol", "") == "custom_required":
         return (
             "Проприетарный протокол: свой адаптер не реализован, статус не "
-            "выше «NOT CONFIGURED». Живые проверки отключены в этой сборке."
+            "выше «NOT CONFIGURED». Запуск и проверка недоступны — добавление "
+            "ключа не делает провайдера рабочим."
         )
     return (
-        "OpenAI-совместимый протокол. Ключ хранится в подключениях через "
-        "SecretStore. «CONFIGURED» означает только наличие ключа, а не "
-        "проверенный вызов; живые проверки отключены в этой сборке."
+        "OpenAI-совместимый протокол. «CONFIGURED» означает только наличие "
+        "ключа в переменных окружения, а не проверенный вызов. В своих "
+        "подключениях доступны проверка соединения и генерация по явному "
+        "действию."
     )
 
 
@@ -1618,7 +1969,7 @@ def _resolve_launch_plan(
                     continue  # unknown connection → honest "not found" below
                 raise bindings.LiveCallsDisabledError(
                     "Живые вызовы отключены: запуск на реальных подключениях "
-                    "недоступен до отдельного решения владельца."
+                    "недоступен, пока облачный режим выключен (флаг --enable-live)."
                 )
         for sel in selections.values():
             bindings.validate_selection(ctx, sel)  # includes the live gate
@@ -1766,7 +2117,7 @@ def _mode_limits(mode: str) -> dict:
     }
 
 
-def _budget_note(mode: str, demo_mode: bool) -> str:
+def _budget_note(mode: str, demo_mode: bool, live_enabled: bool = False) -> str:
     spec = STRATEGIES[StrategyLevel(mode)]
     note = (
         f"Режим {mode}: {spec.description} Гарантированного жёсткого лимита "
@@ -1782,8 +2133,16 @@ def _budget_note(mode: str, demo_mode: bool) -> str:
         )
     if demo_mode:
         note += " ДЕМО: модели подменены, вызовы бесплатны и не выходят в сеть."
+    elif live_enabled:
+        note += (
+            " Облачный режим включён: запросы к моделям выполняются только по "
+            "вашему явному действию; перед платным запуском подтвердите план."
+        )
     else:
-        note += " Живые вызовы отключены в этой сборке: запуск возможен только в деморежиме."
+        note += (
+            " Живые вызовы моделей отключены (запуск без флага --enable-live): "
+            "запуск на реальных моделях недоступен."
+        )
     return note
 
 

@@ -59,7 +59,10 @@ KEY_UI_STRINGS = (
     "Добавить подключение",
     "Сменить ключ",
     "В каталоге",
-    "Живые проверки отключены до отдельного решения владельца",
+    "Живые вызовы моделей отключены",
+    "Заполнить форму подключения",
+    "Добавить выбранную модель",
+    "Подтвердить и сгенерировать",
     # Блок «Модели» у подключения (задача C)
     "Модели",
     "Не проверена",
@@ -143,6 +146,9 @@ class TestFilesExistAndUtf8:
             target = url.split("#")[0].split("?")[0]
             if not target:
                 continue
+            # Root-absolute local URLs (e.g. /favicon.svg) live in STATIC_DIR.
+            if target.startswith("/"):
+                target = target.lstrip("/")
             assert (STATIC_DIR / target).is_file(), f"локальная ссылка {url} не существует"
 
 
@@ -191,18 +197,39 @@ class TestSecurityAndLocalOnly:
         assert "document.write" not in js
 
 
-class TestDisabledLiveChecks:
-    def test_disabled_buttons_and_explanation_present(self, html, js):
+class TestLiveConnectionActions:
+    """Кнопки проверки/моделей подключены к живым endpoint-ам (не заглушки)."""
+
+    def test_buttons_wired_to_live_endpoints(self, html, js):
         combined = html + js
         assert "Проверить подключение" in combined
         assert "Получить модели" in combined
-        assert "Живые проверки отключены до отдельного решения владельца" in combined
+        assert "/check" in js
+        assert "/fetch-models" in js
+        assert "checkConnectionLive" in js
+        assert "fetchConnectionModels" in js
+        # Никаких «вечных» disabled-заглушек для этих кнопок.
+        assert "Живые проверки отключены до отдельного решения владельца" not in combined
+        assert "LIVE_CHECK_EXPLANATION" not in js
+        assert "connectionLiveDisabledReason" in js
 
-    def test_buttons_are_created_disabled_in_app_js(self, js):
-        assert "disabled: true" in js
+    def test_disabled_reasons_are_honest(self, js):
+        assert "облачный режим не включён" in js
+        assert "Сначала сохраните API-ключ" in js
+        assert "адаптер" in js and "не реализован" in js
 
-    def test_static_info_box_in_html(self, html):
-        assert "Живые проверки отключены" in html
+    def test_live_note_is_dynamic(self, html, js):
+        assert 'id="providers-live-note"' in html
+        assert "updateProvidersLiveNote" in js
+        assert "Облачный режим включён" in js
+        assert "Живые вызовы моделей отключены" in html + js
+
+    def test_no_stale_local_computer_claims(self, html, js):
+        combined = html + js
+        assert "на этом компьютере" not in combined
+        assert "не покидают ваш компьютер" not in combined
+        assert "до отдельного решения владельца" not in combined
+        assert "хранятся на сервере" in combined
 
 
 class TestKeyRussianStrings:
@@ -473,8 +500,8 @@ class TestLaunchSelectionAndConfirmation:
 
     def test_launch_hint_reasons(self, js):
         assert "Выберите версию промпта" in js
-        assert ("Живые вызовы отключены: запуск на реальных моделях недоступен, "
-                "доступен только деморежим") in js
+        assert ("Живые вызовы отключены: облачный режим не включён, "
+                "запуск на реальных моделях недоступен") in js
         assert "Выберите модели для ролей" in js
 
     def test_refresh_launch_choices_button(self, html, js):

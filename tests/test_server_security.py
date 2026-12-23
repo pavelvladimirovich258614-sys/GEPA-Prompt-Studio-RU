@@ -447,7 +447,17 @@ class TestAuthPathHelpers:
     def test_public_paths_constant(self):
         assert auth_mod.AUTH_PUBLIC_PATHS == frozenset({
             "/login", "/api/auth/login", "/api/auth/status", "/api/auth/logout",
+            # Favicon assets are public so tabs/login load them without a session.
+            "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png",
         })
+
+    def test_only_exact_icon_paths_are_public(self):
+        # Anything else stays closed — including other static paths.
+        for public in ("/favicon.ico", "/favicon.svg", "/apple-touch-icon.png"):
+            assert auth_mod.auth_required_for_path(public) is False
+        for closed in ("/", "/app.js", "/static/favicon.svg", "/favicons/x.ico",
+                       "/api/state", "/login/extra"):
+            assert auth_mod.auth_required_for_path(closed) is True
 
 
 # ===========================================================================

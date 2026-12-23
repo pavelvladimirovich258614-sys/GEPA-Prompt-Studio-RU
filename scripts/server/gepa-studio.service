@@ -7,7 +7,7 @@ Type=simple
 WorkingDirectory=%h/gepa-studio/app
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=%h/gepa-studio/env
-ExecStart=%h/gepa-studio/venv/bin/python -m gepa_studio.app --port 8765 --data-dir %h/gepa-studio-data --public-url https://gepa-studio.cc.cd --secret-store fernet
+ExecStart=%h/gepa-studio/venv/bin/python -m gepa_studio.app --port 8765 --data-dir %h/gepa-studio-data --public-url https://gepa-studio.cc.cd --secret-store fernet --enable-live
 Restart=on-failure
 RestartSec=5
 UMask=0077

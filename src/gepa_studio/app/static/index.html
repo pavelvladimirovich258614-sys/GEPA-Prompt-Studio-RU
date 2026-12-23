@@ -4,9 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="GEPA Prompt Studio — локальная студия промптов: подготовка задачи, генерация промпта, эксперименты, история и подключения ИИ-провайдеров.">
+  <meta name="theme-color" content="#7c3aed">
+  <meta name="description" content="GEPA Prompt Studio — студия промптов: подготовка задачи, генерация промпта, эксперименты, история и подключения ИИ-провайдеров.">
   <title>GEPA Prompt Studio — студия промптов</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" href="/favicon.ico?v=1" sizes="16x16 32x32 48x48">
+  <link rel="icon" href="/favicon.svg?v=1" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
+  <link rel="shortcut icon" href="/favicon.ico?v=1">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -18,7 +22,7 @@
         <span class="brand-mark" aria-hidden="true">G</span>
         <span class="brand-text">
           <strong>GEPA Prompt Studio</strong>
-          <span class="brand-sub">локальная студия промптов</span>
+          <span class="brand-sub">студия промптов</span>
         </span>
       </div>
       <nav class="app-nav" aria-label="Разделы приложения">
@@ -39,14 +43,14 @@
       <strong>ДЕМОНСТРАЦИОННЫЙ РЕЖИМ:</strong> модели подменены, результаты не подтверждают качество реальных моделей.
     </div>
     <div id="live-off-banner" class="banner-warn" role="note" hidden>
-      <strong>Живые вызовы отключены.</strong> Запуск на реальных моделях недоступен до отдельного решения владельца: доступны деморежим (--demo) и действия без вызовов моделей.
+      <strong>Живые вызовы моделей отключены.</strong> Облачный режим выключен на этом экземпляре (запуск без флага --enable-live): доступны деморежим (--demo) и действия без вызовов моделей.
     </div>
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
   </div>
 
   <main id="main" class="container">
     <noscript>
-      <div class="error-box">Для работы студии нужен включённый JavaScript: интерфейс общается с локальным сервером приложения.</div>
+      <div class="error-box">Для работы студии нужен включённый JavaScript: интерфейс общается с сервером приложения.</div>
     </noscript>
 
     <!-- ================= Раздел 1: Новая задача ================= -->
@@ -108,8 +112,13 @@
           <label for="generator-kind">Способ генерации</label>
           <select id="generator-kind" class="input">
             <option value="template" selected>Шаблонный — офлайн, детерминированный, без моделей</option>
-            <option value="provider">Модельный — требуется подключённый провайдер</option>
+            <option value="provider">Модельный — один запрос к выбранному подключению (провайдеру)</option>
           </select>
+        </div>
+        <div class="field" id="prompt-gen-model-field" hidden>
+          <label for="prompt-gen-model">Подключение и модель для модельной генерации</label>
+          <select id="prompt-gen-model" class="input"></select>
+          <p class="field-hint" id="prompt-gen-model-hint">Модельная генерация — один платный запрос к выбранному провайдеру: при объявленной цене выше нуля потребуется подтвердить план запроса, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.</p>
         </div>
         <div class="field-check">
           <input type="checkbox" id="allow-not-ready">
@@ -120,6 +129,11 @@
           <button id="btn-generate" class="btn btn-primary" type="button">Сгенерировать промпт</button>
         </div>
         <div id="prompt-error" class="error-box" role="alert" hidden></div>
+        <div id="prompt-plan-preview" aria-live="polite"></div>
+        <div id="prompt-confirm-row" class="field-check confirm-row" hidden>
+          <input type="checkbox" id="prompt-confirm-paid">
+          <label for="prompt-confirm-paid">Подтверждаю запрос к модели: объявленная цена выше нуля — расход средств возможен</label>
+        </div>
         <div id="prompt-output" aria-live="polite"></div>
       </div>
 
@@ -197,7 +211,7 @@
     <!-- ================= Раздел 3: История ================= -->
     <section id="section-history" class="app-section" aria-labelledby="title-history" hidden>
       <h2 id="title-history">История</h2>
-      <p class="section-lead">Задачи, запуски экспериментов, версии промптов (кандидаты) и их оценки — всё сохраняется локально.</p>
+      <p class="section-lead">Задачи, запуски экспериментов, версии промптов (кандидаты) и их оценки — всё сохраняется на сервере студии.</p>
 
       <div class="card">
         <div class="toolbar">
@@ -227,11 +241,10 @@
     <!-- ================= Раздел 4: ИИ-провайдеры и модели ================= -->
     <section id="section-providers" class="app-section" aria-labelledby="title-providers" hidden>
       <h2 id="title-providers">ИИ-провайдеры и модели</h2>
-      <p class="section-lead">Каталог провайдеров и ваши локальные подключения. Ключи хранятся только в защищённом хранилище приложения на этом компьютере и никогда не возвращаются в интерфейс.</p>
+      <p class="section-lead">Каталог провайдеров и ваши подключения. Ключи хранятся в защищённом хранилище приложения на сервере и никогда не возвращаются в интерфейс. Задачи, версии промптов и история тоже хранятся на сервере; выбранному провайдеру передаются только необходимые данные при выполнении запроса.</p>
 
-      <div class="info-box">
-        <strong>Живые проверки отключены до отдельного решения владельца.</strong>
-        Поэтому кнопки «Проверить подключение» и «Получить модели» выключены: никаких запросов к провайдерам интерфейс не отправляет. Ключи можно добавить и изменить — это локальное сохранение, а не сетевой вызов.
+      <div class="info-box" id="providers-live-note">
+        <strong>Живые вызовы моделей.</strong> Проверка подключения, получение списка моделей, генерация промпта и запуски PRO/DEEP выполняются только по вашему явному действию в интерфейсе. Сохранение ключа само по себе сетевых запросов не делает.
       </div>
 
       <details class="card form-card" id="connection-form-card">
@@ -244,8 +257,10 @@
             </div>
             <div class="field">
               <label for="conn-provider">Провайдер (из каталога)</label>
-              <input id="conn-provider" class="input" type="text" list="provider-names" autocomplete="off">
-              <datalist id="provider-names"></datalist>
+              <select id="conn-provider" class="input">
+                <option value="">— выберите провайдера из каталога —</option>
+              </select>
+              <p class="field-hint" id="conn-provider-hint">При выборе провайдера известные Base URL, тип авторизации и модель по умолчанию заполнятся автоматически — их можно изменить.</p>
             </div>
             <div class="field">
               <label for="conn-base-url">Base URL (адрес API)</label>
@@ -255,7 +270,7 @@
             <div class="field">
               <label for="conn-default-model">Model ID по умолчанию</label>
               <input id="conn-default-model" class="input" type="text" autocomplete="off">
-              <p class="field-hint">Идентификатор модели, например mistral-large-latest (не переводится).</p>
+              <p class="field-hint">Заполняется из каталога; можно изменить. Идентификатор модели не переводится.</p>
             </div>
             <div class="field">
               <label for="conn-auth-type">Тип авторизации</label>
@@ -274,7 +289,7 @@
             <div class="field">
               <label for="conn-api-key">API-ключ (необязательно)</label>
               <input id="conn-api-key" class="input" type="password" autocomplete="new-password">
-              <p class="field-hint">Отправляется один раз в локальное приложение и не сохраняется в браузере.</p>
+              <p class="field-hint">Отправляется один раз в приложение на сервере и не сохраняется в браузере.</p>
             </div>
             <div class="field">
               <label for="conn-secret-headers">Секретные заголовки (необязательно)</label>
@@ -394,7 +409,7 @@
 
   <footer class="app-footer">
     <div class="container">
-      <p>GEPA Prompt Studio — локальное приложение. Задачи, результаты и ключи не покидают ваш компьютер.</p>
+      <p>GEPA Prompt Studio: данные хранятся на сервере студии; выбранному провайдеру передаются только необходимые данные при выполнении запроса.</p>
       <p id="app-version" class="muted small"></p>
     </div>
   </footer>

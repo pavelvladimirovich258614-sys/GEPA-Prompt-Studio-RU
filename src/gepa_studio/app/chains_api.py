@@ -521,7 +521,7 @@ def start_chain_run_ctx(
                     continue  # unknown connection → honest "not found" below
                 raise bindings.LiveCallsDisabledError(
                     "Живые вызовы отключены: запуск на реальных подключениях "
-                    "недоступен до отдельного решения владельца."
+                    "недоступен, пока облачный режим выключен (--enable-live)."
                 )
         for selection in roles_plan.values():
             bindings.validate_selection(ctx, selection)

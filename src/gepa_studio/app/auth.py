@@ -80,6 +80,11 @@ AUTH_PUBLIC_PATHS = frozenset({
     "/api/auth/login",
     "/api/auth/status",
     "/api/auth/logout",
+    # Icons are PUBLIC so browser tabs/login page can load them without a
+    # session; everything else stays behind authentication.
+    "/favicon.ico",
+    "/favicon.svg",
+    "/apple-touch-icon.png",
 })
 
 
@@ -351,7 +356,12 @@ _LOGIN_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#7c3aed">
 <title>Вход — GEPA-Prompt-Studio-RU</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="shortcut icon" href="/favicon.ico">
 <style>
   * { box-sizing: border-box; }
   body {
