@@ -39,6 +39,11 @@ MULTI_VALUE_FIELDS = frozenset(
     {TaskField.SOURCE_DATA, TaskField.CONSTRAINTS, TaskField.EVALUATION_CRITERIA}
 )
 
+#: Fields whose values are SOURCE MATERIALS (code, documents, structured
+#: data): whitespace, newlines and indentation are meaningful and are
+#: preserved VERBATIM (revision 1). Prose fields are whitespace-collapsed.
+PRESERVE_WHITESPACE_FIELDS = frozenset({TaskField.SOURCE_DATA})
+
 #: Field titles in Russian (user-facing).
 FIELD_TITLES_RU: dict[TaskField, str] = {
     TaskField.GOAL: "Цель",
@@ -97,7 +102,29 @@ def _clean_single(value, field_name: str) -> str:
     return cleaned
 
 
-def _clean_value(value, field: TaskField) -> FieldValue:
+def _clean_preserved(value, field_name: str) -> str:
+    """Clean a SOURCE-MATERIAL value WITHOUT destroying its formatting.
+
+    Code, documents and structured data keep their newlines, indentation
+    and significant internal spaces (revision 1). Only line endings are
+    normalized and outer whitespace is trimmed.
+    """
+    if not isinstance(value, str):
+        raise TaskSpecError(
+            f"{field_name} must be a string, got {type(value).__name__}"
+        )
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        raise TaskSpecError(f"{field_name} must not be empty")
+    return cleaned
+
+
+def clean_field_value(value, field: TaskField) -> FieldValue:
+    """Validate and normalize a value according to the field's semantics.
+
+    Public on purpose: the service pre-validates answer values WITHOUT
+    mutating the spec (revision 1: validate the whole package, then apply).
+    """
     if field in MULTI_VALUE_FIELDS:
         if isinstance(value, str):
             items = (value,)
@@ -108,10 +135,15 @@ def _clean_value(value, field: TaskField) -> FieldValue:
                 f"{field.value} must be a string or a sequence of strings, "
                 f"got {type(value).__name__}"
             )
-        cleaned = tuple(_clean_single(v, field.value) for v in items)
+        clean_one = (
+            _clean_preserved if field in PRESERVE_WHITESPACE_FIELDS else _clean_single
+        )
+        cleaned = tuple(clean_one(v, field.value) for v in items)
         if not cleaned:
             raise TaskSpecError(f"{field.value} must contain at least one value")
         return cleaned
+    if field in PRESERVE_WHITESPACE_FIELDS:
+        return _clean_preserved(value, field.value)
     return _clean_single(value, field.value)
 
 
@@ -141,7 +173,7 @@ class TaskSpec:
         """Record a user-stated value. Replaces any assumption on the field."""
         if origin not in ("request", "answer"):
             raise TaskSpecError(f"origin must be 'request' or 'answer', got {origin!r}")
-        cleaned = _clean_value(value, field)
+        cleaned = clean_field_value(value, field)
         fact = UserFact(field=field, value=cleaned, origin=origin, evidence=evidence)
         self.user_facts[field] = fact
         # A user fact supersedes the assumption: separate storage means the
@@ -162,7 +194,7 @@ class TaskSpec:
             raise TaskSpecError("inferred_by must be a non-empty string")
         if field in self.user_facts:
             return None
-        cleaned = _clean_value(value, field)
+        cleaned = clean_field_value(value, field)
         assumption = Assumption(
             field=field, value=cleaned, inferred_by=inferred_by, reason=reason
         )

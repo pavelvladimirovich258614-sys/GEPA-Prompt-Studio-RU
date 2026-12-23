@@ -78,7 +78,11 @@ class TaskAnalyzer(Protocol):
 # ---------------------------------------------------------------------------
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?;])\s+|\n+")
-_CLAUSE_END = re.compile(r"[,;.!?\n]")
+
+# Revision 1: a punctuation mark ends the clause only when followed by
+# whitespace or end of text. A dot INSIDE an identifier/number/URL
+# ("qwen2.5-coder", "0.5", "example.com") is not a boundary.
+_CLAUSE_END = re.compile(r"[,.!?;](?=\s|$)|\n")
 
 _GOAL_STARTERS = (
     "сделай", "напиши", "создай", "подготовь", "составь", "разработай",
@@ -137,6 +141,73 @@ _FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 _CYRILLIC_RE = re.compile(r"[а-яё]", re.IGNORECASE)
 _LATIN_WORD_RE = re.compile(r"\b[a-z]{3,}\b", re.IGNORECASE)
 
+# Model IDs / versions: dotted identifiers ("qwen2.5-coder",
+# "gemini-2.5-pro", "gpt-4o-mini-2024-07-18", "org/model"). The dot must be
+# BETWEEN identifier characters — a trailing dot (sentence end) is excluded.
+_MODEL_ID_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_\-]|\.(?=[A-Za-z0-9_]))*[A-Za-z0-9_]|[A-Za-z0-9_]")
+
+
+def _balanced_block(text: str, start: int) -> Optional[str]:
+    """Return the balanced {...} / [...] block starting at `start`, or None.
+
+    Pure character scanning (strings and escapes are tracked) — user code is
+    NEVER executed. Used to keep structured source data (inline JSON)
+    verbatim instead of clipping it at the first comma/period.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+            if depth < 0:
+                return None
+    return None
+
+
+def _extract_model_id(raw: str) -> str:
+    """Extract a model identifier from captured marker text (revision 1).
+
+    Keeps the FULL id including dots, dashes, slashes and versions; never
+    clips at an internal dot. Falls back to clause clipping for free-form
+    names ("Claude Sonnet 4.5").
+    """
+    candidate = raw.strip().rstrip(".,;:!?)")
+    match = _MODEL_ID_RE.match(candidate)
+    if match is None:
+        return " ".join(candidate.split())
+    return match.group(0)
+
+
+def _normalize_model_value(value: str) -> str:
+    """Normalize a target-model value (revision 1).
+
+    The clause clip (sentence-boundary aware) already keeps dotted ids
+    whole. This normalizer only removes junk when the captured fragment
+    contains characters outside a model identifier (e.g. a comma glued to
+    the id); a clean multi-word name ("Claude Sonnet 4.5") is kept as is.
+    """
+    cleaned = " ".join(value.split()).strip(" .")
+    if cleaned and re.fullmatch(r"[A-Za-z0-9._/\- ]+", cleaned):
+        return cleaned
+    match = _MODEL_ID_RE.match(cleaned)
+    return match.group(0) if match else cleaned
+
 
 def _clip_to_clause(text: str, start: int) -> str:
     """Value = from `start` to the end of the current clause/sentence."""
@@ -179,7 +250,9 @@ class RuleIntentAnalyzer:
         output_language = self._extract_marker(
             text, TaskField.OUTPUT_LANGUAGE, normalizer=_norm_language
         )
-        target_model = self._extract_marker(text, TaskField.TARGET_MODEL)
+        target_model = self._extract_marker(
+            text, TaskField.TARGET_MODEL, normalizer=_normalize_model_value
+        )
         source_data = self._extract_source_data(text)
         constraints = self._extract_constraints(text)
         evaluation = self._extract_all(text, TaskField.EVALUATION_CRITERIA)
@@ -268,7 +341,37 @@ class RuleIntentAnalyzer:
         return None
 
     def _extract_source_data(self, text: str) -> tuple[Extracted, ...]:
-        found = list(self._extract_all(text, TaskField.SOURCE_DATA))
+        found: list[Extracted] = []
+        seen: set[str] = set()
+        for marker_field, pattern in _MARKER_PATTERNS:
+            if marker_field is not TaskField.SOURCE_DATA:
+                continue
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                # Structured data (inline JSON) is captured VERBATIM with a
+                # balanced scan across lines — never clipped at a
+                # comma/period (revision 1). Character counting only: user
+                # code is never executed.
+                lead = match.start("v")
+                while lead < len(text) and text[lead].isspace():
+                    lead += 1
+                if lead < len(text) and text[lead] in "{[":
+                    block = _balanced_block(text, lead)
+                    if block is not None and block not in seen:
+                        seen.add(block)
+                        found.append(Extracted(
+                            value=block,
+                            evidence=match.group(0).strip(),
+                            from_user_text=True,
+                        ))
+                        continue
+                raw = match.group("v")
+                value = _clip_to_clause(raw, 0) if raw else ""
+                if value and value.lower() not in seen:
+                    seen.add(value.lower())
+                    found.append(Extracted(
+                        value=value, evidence=match.group(0).strip(),
+                        from_user_text=True,
+                    ))
         for fence in _FENCE_RE.finditer(text):
             code = fence.group(1).strip()
             if code:
@@ -368,9 +471,16 @@ def _parse_string_list(data: dict, key: str) -> tuple[Extracted, ...]:
         raise AnalysisError(
             f"Модельный анализатор вернул некорректный список для '{key}'"
         )
-    return tuple(
-        Extracted(value=" ".join(v.split()), from_user_text=False) for v in value
-    )
+    # Revision 1: source materials (code, structured data) keep their
+    # newlines and indentation verbatim; prose lists are collapsed.
+    preserve = key == "source_data"
+
+    def clean(v: str) -> str:
+        if preserve:
+            return v.replace("\r\n", "\n").replace("\r", "\n").strip()
+        return " ".join(v.split())
+
+    return tuple(Extracted(value=clean(v), from_user_text=False) for v in value)
 
 
 class ProviderTaskAnalyzer:

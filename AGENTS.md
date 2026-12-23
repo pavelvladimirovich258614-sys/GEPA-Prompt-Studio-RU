@@ -82,7 +82,7 @@ D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение (не коммитить)
 ├── docs\                   # Документация (вкл. research/ — сырые материалы)
 ├── src\gepa_studio\        # Код студии: Provider Manager, подготовка задачи, профили, стратегии
-├── tests\                  # Тесты (pytest, 357 шт.; conftest блокирует внешнюю сеть)
+├── tests\                  # Тесты (pytest, 376 шт.; conftest блокирует внешнюю сеть)
 ├── gepa-official\          # Клон GEPA для изучения (не коммитить)
 ├── .env.example            # Шаблон переменных окружения
 ├── .gitignore
@@ -139,7 +139,7 @@ mock = MockProvider(response_text="...", fail_with="rate_limit")  # инъекц
 - `gepa_studio.providers.mock` — MockProvider (детერმинированный, инъекция ошибок)
 - `gepa_studio.pricing` — CostTracker (RLock, preflight+резервирование, unknown-cost block, attempts)
 - `gepa_studio.gepa_bridge` — GepaReflectionLM / GepaTaskLM (протоколы GEPA)
-- `gepa_studio.task` — ЭТАП 3.1: TaskSpec (факты/предположения РАЗДЕЛЬНО), RuleIntentAnalyzer (без придумывания, с evidence) + ProviderTaskAnalyzer (модельный анализ через переданный провайдер, строгий JSON, ошибки → AnalysisError), RuleTaskClassifier (каталог 22+2 категорий, multi-label/ambiguous/unknown), ClarificationEngine (обязательные/необязательные вопросы, без повторов, «не знаю» = declined), TaskPreparationService (статусы needs_clarification/ready/analysis_failed; модельные значения — только предположения; скрытых облачных вызовов нет)
+- `gepa_studio.task` — ЭТАП 3.1 (+rev.1): TaskSpec (факты/предположения РАЗДЕЛЬНО; SOURCE_DATA хранится дословно — код/JSON с переносами; Model ID с точками не рвётся), RuleIntentAnalyzer (без придумывания, с evidence) + ProviderTaskAnalyzer (модельный анализ через переданный провайдер, строгий JSON, ошибки → AnalysisError), RuleTaskClassifier (каталог 22+2 категорий, multi-label/ambiguous/unknown), ClarificationEngine (обязательные/необязательные вопросы, без повторов), TaskPreparationService — валидация ВСЕГО пакета ответов до применения; статусы needs_clarification / incomplete / ready / analysis_failed; обязательное поле удовлетворено ТОЛЬКО фактом пользователя (предположение требует подтверждения, отказ = incomplete со списком блокеров, ready считается по всей спецификации); скрытых облачных вызовов нет
 - `gepa_studio.profiles` — ModelProfileRegistry + 7 STUB-профилей
 - `gepa_studio.strategies` — QUICK/PRO/DEEP с правилами заявлений об улучшении
 
@@ -247,7 +247,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **357 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2, 61 — ЭТАП 3.1). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
+Ожидаемый результат: **376 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2, 61 — ЭТАП 3.1, 19 — ЭТАП 3.1 rev. 1). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
 
 ---
 

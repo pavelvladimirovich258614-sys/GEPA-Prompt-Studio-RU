@@ -267,7 +267,11 @@ class TestProviderTaskAnalyzer:
             analyzer=ProviderTaskAnalyzer(FakeModelProvider(GOOD_JSON), label="fake")
         )
         state = service.submit("составь рассылку")
-        assert state.status == TaskPreparationStatus.READY
+        # ИЗМЕНЕНО в revision 1 (раскрытие семантики): раньше ожидался
+        # READY, когда обязательные поля заполнены ТОЛЬКО предположениями
+        # модели — это закрепляло ошибочное поведение. Обязательное поле,
+        # не подтверждённое пользователем, теперь блокирует готовность.
+        assert state.status == TaskPreparationStatus.NEEDS_CLARIFICATION
         assert state.analysis_kind == "provider:fake"
         # Все модельные значения — в предположениях, ни одного «факта».
         assert state.spec.user_facts == {}
@@ -640,9 +644,12 @@ class TestTaskPreparationService:
         assert state.declined_fields == ("source_data",)
         assert all(q.question_id != "q:source_data" for q in state.questions)
         assert state.spec.value(TaskField.SOURCE_DATA) is None
-        # Обязательное поле, отклонённое пользователем, не блокирует.
-        assert state.status == TaskPreparationStatus.READY
-        assert "source_data" in state.status_note  # пропуск отражён в статусе
+        # ИЗМЕНЕНО в revision 1 (раскрытие семантики): раньше ожидался READY
+        # после отклонения обязательного поля — это закрепляло ошибочное
+        # поведение («отказ = готовность»). Теперь отказ от обязательного
+        # поля даёт явный статус incomplete со списком препятствий.
+        assert state.status == TaskPreparationStatus.INCOMPLETE
+        assert "source_data" in state.status_note
 
     def test_none_answer_is_decline(self):
         state = self.service.submit(PYTHON_TASK)
