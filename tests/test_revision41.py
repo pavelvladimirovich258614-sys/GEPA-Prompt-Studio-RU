@@ -159,11 +159,18 @@ class TestR9ExtraBodyBypass:
 
     def test_max_completion_tokens_kwarg_counts_in_budget(self, tmp_path):
         """max_completion_tokens (typed SDK param) also affects the wire's
-        output limit — the budget check must use it, not the named max_tokens."""
+        output limit — the budget check must use it, not the named max_tokens.
+
+        Revision 4.2 semantic change (disclosed in STAGE_02_REPORT.md):
+        max_tokens=1 + max_completion_tokens=99999 are two DIFFERENT
+        spellings of one limit that would both reach the body — the request
+        is now REFUSED as a conflict before sending (was: resolved by max
+        and blocked as BudgetExceededError). The protection goal (no bypass)
+        is unchanged; the refusal now happens earlier and explicitly."""
         provider, bodies = make_provider(
             tmp_path, SUCCESS_BODY, budget=BudgetConfig(max_completion_tokens=100),
         )
-        with pytest.raises(BudgetExceededError):
+        with pytest.raises(ProviderError):
             provider.chat(
                 [{"role": "user", "content": "test"}],
                 max_tokens=1, max_completion_tokens=99999,

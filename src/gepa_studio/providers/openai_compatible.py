@@ -336,11 +336,14 @@ class OpenAICompatibleProvider(BaseProvider):
     # ------------------------------------------------------------------
 
     def _build_kwargs(self, model: str, max_tokens, temperature, kwargs) -> dict:
+        """Build SDK parameters. max_tokens here is the wire value resolved
+        by _resolve_request_extras (named value or connection default when
+        no max_completion_tokens is present); extra_body and typed
+        max_completion_tokens travel inside kwargs."""
         params = {"model": model}
-        eff_max_tokens = max_tokens if max_tokens is not None else self.default_max_tokens
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
         eff_temperature = temperature if temperature is not None else self.default_temperature
-        if eff_max_tokens is not None:
-            params["max_tokens"] = eff_max_tokens
         if eff_temperature is not None:
             params["temperature"] = eff_temperature
         params.update(kwargs)
@@ -368,37 +371,49 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
     def _resolve_request_extras(self, model: str, max_tokens: Optional[int],
-                                kwargs: dict) -> tuple[str, Optional[int]]:
-        """Resolve the parameters the request will ACTUALLY carry (rev. 4.1).
+                                kwargs: dict) -> tuple[str, Optional[int], Optional[int]]:
+        """Resolve completion limits EXACTLY as the SDK merges the body (rev. 4.2).
 
-        The SDK merges `extra_body` OVER the typed parameters, so a request
-        could leave with a different model id / completion limit than the
-        ones the pre-send checks evaluated. Resolve the effective values
-        BEFORE preflight:
+        Wire semantics (verified against the openai SDK with a capturing
+        transport):
+        - extra_body[key], when the key is present, overrides the typed
+          parameter of the same name (per key);
+        - a typed parameter explicitly set to None reaches the body as null
+          (None is NOT absence);
+        - max_tokens and max_completion_tokens are two spellings of one
+          output limit; when both remain in the body with different values,
+          which one the provider applies is provider-defined.
 
-        - a foreign Model ID in extra_body is REFUSED (the instance is bound
-          to one model; build a separate provider for another model);
-        - the effective completion limit is taken from whatever will hit the
-          wire — extra_body['max_tokens'] overrides the named max_tokens,
-          and max_completion_tokens (typed SDK param, another spelling of
-          the output limit) is honored too; the LARGEST present limit is
-          used so the budget/context checks stay conservative;
-        - harmless extra_body keys (seed, top_k, ...) pass through
-          untouched.
+        Rule:
+        1. Wire value per key = extra_body value if the key is present
+           there, else the typed value. Presence is checked by `in`, never
+           by truthiness (0/None/"" must not masquerade as absence).
+        2. Explicit null (extra_body null, or typed max_completion_tokens
+           explicitly None) reaches the body as null — REFUSED: null is not
+           absence and cannot be budget-checked.
+        3. Invalid values (bool / non-int / < 1) — refused (named,
+           kwargs and extra_body spellings alike).
+        4. Both spellings in the body with DIFFERENT values — refused
+           BEFORE sending instead of an ambiguous resolution.
+        5. Budget/context checks use the limit that actually remains in the
+           body (the max of the remaining, equal after rule 4). The
+           connection default (default_max_tokens) is merged into the body
+           only when no max_completion_tokens is present (the modern
+           spelling supersedes the deprecated one) — no artificial conflict.
+
+        Returns (model, check_limit_for_budget, max_tokens_for_params).
+        Harmless extra_body keys pass through; Model ID binding and usage
+        handling are unchanged (rev. 4 / 4.1).
         """
         extra_body = kwargs.get("extra_body")
         if extra_body is None:
-            # Still honor max_completion_tokens passed as a typed param.
-            mct = kwargs.get("max_completion_tokens")
-            if mct is not None:
-                self._validate_completion_limit(mct, model, "max_completion_tokens")
-                max_tokens = max(max_tokens or 0, mct)
-            return model, max_tokens
-        if not isinstance(extra_body, dict):
+            extra_body = {}
+        elif not isinstance(extra_body, dict):
             raise ProviderError(
                 f"extra_body must be a dict, got {type(extra_body).__name__}",
                 provider=self.config.name, model=model,
             )
+        # Model ID binding (rev. 4, unchanged).
         eb_model = extra_body.get("model")
         if eb_model is not None and eb_model != model:
             raise ProviderError(
@@ -409,16 +424,60 @@ class OpenAICompatibleProvider(BaseProvider):
                 f"another model.",
                 provider=self.config.name, model=eb_model,
             )
-        eb_max_tokens = extra_body.get("max_tokens")
-        if eb_max_tokens is not None:
-            self._validate_completion_limit(eb_max_tokens, model, "extra_body['max_tokens']")
-            max_tokens = eb_max_tokens  # the wire value wins over the named one
-        for key in ("max_completion_tokens",):
-            value = kwargs.get(key) or extra_body.get(key)
-            if value is not None:
-                self._validate_completion_limit(value, model, key)
-                max_tokens = max(max_tokens or 0, value)
-        return model, max_tokens
+
+        # Per-key wire resolution (presence by `in`, never truthiness).
+        mct_in_kwargs = "max_completion_tokens" in kwargs
+        mct_present = ("max_completion_tokens" in extra_body) or mct_in_kwargs
+        wire: dict[str, object] = {}
+        if "max_tokens" in extra_body:
+            wire["max_tokens"] = extra_body["max_tokens"]
+        elif max_tokens is not None:
+            wire["max_tokens"] = max_tokens  # explicit named argument
+        elif not mct_present and self.default_max_tokens is not None:
+            wire["max_tokens"] = self.default_max_tokens  # our default only without mct
+        if "max_completion_tokens" in extra_body:
+            wire["max_completion_tokens"] = extra_body["max_completion_tokens"]
+        elif mct_in_kwargs:
+            wire["max_completion_tokens"] = kwargs["max_completion_tokens"]
+
+        # Validate every value that would reach the body.
+        for key, value in wire.items():
+            if value is None:
+                raise ProviderError(
+                    f"{key}: explicit null would reach the request body; null is "
+                    f"not absence — omit the key or pass a positive integer",
+                    provider=self.config.name, model=model,
+                )
+            self._validate_completion_limit(value, model, key)
+
+        # Ambiguous spellings: refuse instead of guessing.
+        if "max_tokens" in wire and "max_completion_tokens" in wire \
+                and wire["max_tokens"] != wire["max_completion_tokens"]:
+            raise ProviderError(
+                f"Conflicting output limits: the request body would contain both "
+                f"max_tokens={wire['max_tokens']} and max_completion_tokens="
+                f"{wire['max_completion_tokens']}; which one the provider applies is "
+                f"provider-defined, so the request is refused before sending. "
+                f"Send one spelling (or equal values).",
+                provider=self.config.name, model=model,
+            )
+
+        present = [wire[k] for k in ("max_tokens", "max_completion_tokens") if k in wire]
+        check_limit = (
+            max(present)
+            if present
+            else (self.default_max_tokens if self.default_max_tokens is not None else 256)
+        )
+        # What goes into params["max_tokens"]: the named value, or our
+        # default when no max_completion_tokens is present. extra_body's
+        # max_tokens travels inside extra_body (the SDK merge applies it).
+        if max_tokens is not None:
+            params_max_tokens = max_tokens
+        elif self.default_max_tokens is not None and not mct_present:
+            params_max_tokens = self.default_max_tokens
+        else:
+            params_max_tokens = None
+        return model, check_limit, params_max_tokens
 
     def _validate_completion_limit(self, value, model: str, name: str) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -544,9 +603,10 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
         model = self._resolve_model(model)  # refuse foreign model ids (rev. 4)
-        # Resolve what the request will ACTUALLY carry (extra_body may
-        # override model/max_tokens at the SDK level) BEFORE any checks.
-        model, max_tokens = self._resolve_request_extras(model, max_tokens, kwargs)
+        # Resolve what the request will ACTUALLY carry (extra_body merge,
+        # limit conflicts, nulls) BEFORE any checks — identically for
+        # sync and async (rev. 4.2).
+        model, max_tokens, params_max_tokens = self._resolve_request_extras(model, max_tokens, kwargs)
         self.require_configured()  # fail fast on config errors, before any reservation
         reservation = self._preflight(messages, max_tokens, model=model)  # call slot reserved
         start = self._now()
@@ -554,7 +614,7 @@ class OpenAICompatibleProvider(BaseProvider):
         recorded = False  # a per-attempt record exists for this logical call
         try:
             client = self._get_sync_client()
-            params = self._build_kwargs(model, max_tokens, temperature, kwargs)
+            params = self._build_kwargs(model, params_max_tokens, temperature, kwargs)
 
             @retry(
                 retry=retry_if_exception(lambda e: isinstance(e, ProviderError) and e.retryable),
@@ -625,9 +685,10 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
         model = self._resolve_model(model)  # refuse foreign model ids (rev. 4)
-        # Resolve what the request will ACTUALLY carry (extra_body may
-        # override model/max_tokens at the SDK level) BEFORE any checks.
-        model, max_tokens = self._resolve_request_extras(model, max_tokens, kwargs)
+        # Resolve what the request will ACTUALLY carry (extra_body merge,
+        # limit conflicts, nulls) BEFORE any checks — identically for
+        # sync and async (rev. 4.2).
+        model, max_tokens, params_max_tokens = self._resolve_request_extras(model, max_tokens, kwargs)
         self.require_configured()
         reservation = self._preflight(messages, max_tokens, model=model)
         start = self._now()
@@ -636,7 +697,7 @@ class OpenAICompatibleProvider(BaseProvider):
         sent = False  # an HTTP request may be in flight (cancellation window)
         try:
             client = self._get_async_client()
-            params = self._build_kwargs(model, max_tokens, temperature, kwargs)
+            params = self._build_kwargs(model, params_max_tokens, temperature, kwargs)
 
             @retry(
                 retry=retry_if_exception(lambda e: isinstance(e, ProviderError) and e.retryable),

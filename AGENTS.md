@@ -72,7 +72,7 @@ D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение (не коммитить)
 ├── docs\                   # Документация (вкл. research/ — сырые материалы)
 ├── src\gepa_studio\        # Код студии: Provider Manager, профили, стратегии
-├── tests\                  # Тесты (pytest, 267 шт.; conftest блокирует внешнюю сеть)
+├── tests\                  # Тесты (pytest, 296 шт.; conftest блокирует внешнюю сеть)
 ├── gepa-official\          # Клон GEPA для изучения (не коммитить)
 ├── .env.example            # Шаблон переменных окружения
 ├── .gitignore
@@ -236,7 +236,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **267 passed** (43 — ЭТАП 1, 199 — ЭТАП 2 rev. 1–4, 25 — rev. 4.1). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
+Ожидаемый результат: **296 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
 
 ---
 
