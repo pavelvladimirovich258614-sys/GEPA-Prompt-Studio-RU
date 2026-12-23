@@ -516,7 +516,7 @@
   // 6. Router: 4 sections via location.hash
   // ============================================================
 
-  const SECTIONS = { new: true, prompt: true, history: true, providers: true };
+  const SECTIONS = { new: true, prompt: true, history: true, providers: true, chains: true };
 
   function currentSectionName() {
     const name = (window.location.hash || '').replace(/^#/, '');
@@ -1156,6 +1156,9 @@
           providers: {},
           budget: {},
           confirm_paid: $('#confirm-paid').checked,
+          // Explicit model selections (contract C): the backend validates
+          // them and refuses a closed gate with a Russian message.
+          selection: collectLaunchSelection(),
         },
       });
       appState.confirmKey = null;
@@ -1387,6 +1390,8 @@
     }
   }
 
+  // Continuable tasks are marked honestly: a task with a saved session can
+  // be continued, an old snapshot only shows its stored data.
   function renderHistoryTasks() {
     const box = $('#history-tasks');
     clear(box);
@@ -1397,17 +1402,31 @@
     }
     const list = el('ul', { class: 'item-list' });
     tasks.forEach((task) => {
-      list.append(el('li', { class: 'item-card' },
-        el('div', { class: 'row-gap' },
-          badge(TASK_STATUS_LABELS[task.status] || task.status, TASK_STATUS_KIND[task.status] || 'muted'),
-          el('span', { class: 'muted small', text: fmtDate(task.created_at) })),
-        el('p', { class: 'item-text', text: truncate(task.request_preview || '(текст запроса недоступен)', 160) }),
-        el('button', {
-          class: 'btn btn-ghost btn-small',
-          type: 'button',
-          text: 'Открыть задачу',
-          onclick: () => openHistoryTask(task.task_id),
-        })));
+      const card = el('li', { class: 'item-card' });
+      card.append(el('div', { class: 'row-gap' },
+        badge(TASK_STATUS_LABELS[task.status] || task.status, TASK_STATUS_KIND[task.status] || 'muted'),
+        el('span', { class: 'muted small', text: fmtDate(task.created_at) })),
+        el('p', { class: 'item-text', text: truncate(task.request_preview || '(текст запроса недоступен)', 160) }));
+      const actions = el('div', { class: 'row-gap' });
+      const openBtn = el('button', {
+        class: 'btn btn-ghost btn-small',
+        type: 'button',
+        text: 'Открыть задачу',
+        onclick: () => openHistoryTask(task.task_id),
+      });
+      actions.append(openBtn);
+      card.append(actions);
+      // The continuation mark is filled in after the session check (async).
+      api('api/tasks/' + encodeURIComponent(task.task_id) + '/session')
+        .then(() => {
+          const mark = el('span', { class: 'chip chip-ok', text: 'можно продолжить' });
+          card.prepend(mark);
+        })
+        .catch(() => {
+          const mark = el('span', { class: 'chip chip-plain', text: 'только просмотр' });
+          card.prepend(mark);
+        });
+      list.append(card);
     });
     box.append(list);
   }
@@ -2130,7 +2149,372 @@
   }
 
   // ============================================================
-  // 11. Global state, demo banner, init
+  // 11. Chains section (create, edit, run, stop, results)
+  // ============================================================
+
+  const CHAIN_STATUS_LABELS = {
+    pending: 'Ожидает',
+    running: 'Выполняется',
+    done: 'Готово',
+    failed: 'Ошибка',
+    stopped: 'Остановлено',
+    skipped: 'Пропущено',
+  };
+
+  let chainDraft = null; // the chain being edited (plain object)
+
+  async function loadChains() {
+    const box = $('#chains-list');
+    renderLoading(box, 'Загружаем цепочки…');
+    try {
+      const data = await api('api/chains');
+      const chains = (data && data.chains) || [];
+      if (!chains.length) {
+        clear(box);
+        box.append(el('p', { class: 'muted small', text: 'Цепочек пока нет. Создайте цепочку или откройте шаблон по задаче.' }));
+        return;
+      }
+      renderChainsList(box, chains);
+    } catch (err) {
+      clear(box);
+      box.append(errorBox('Не удалось загрузить цепочки: ' + err.message));
+    }
+  }
+
+  function renderChainsList(container, chains) {
+    clear(container);
+    const list = el('ul', { class: 'item-list' });
+    chains.forEach((chain) => {
+      const item = el('li', { class: 'item-card' });
+      item.append(el('div', { class: 'row-gap' },
+        el('strong', { text: chain.title || 'Цепочка' }),
+        chain.origin === 'template' ? badge('шаблон', 'muted') : null));
+      item.append(el('div', { class: 'muted small', text: 'Шагов: ' + (chain.steps ? chain.steps.length : 0) }));
+      const actions = el('div', { class: 'row-gap' });
+      actions.append(el('button', {
+        class: 'btn btn-ghost btn-small', type: 'button', text: 'Открыть',
+        onclick: () => openChainEditor(chain),
+      }));
+      actions.append(el('button', {
+        class: 'btn btn-danger btn-small', type: 'button', text: 'Удалить',
+        onclick: () => deleteChain(chain),
+      }));
+      item.append(actions);
+      list.append(item);
+    });
+    container.replaceChildren(list);
+  }
+
+  async function createChain(auto) {
+    const taskId = appState.currentTaskId;
+    if (auto && !taskId) {
+      showToast('Сначала выберите задачу: шаблон строится по её категории.', 'error');
+      return;
+    }
+    try {
+      const body = auto ? { task_id: taskId } : {};
+      const chain = await api('api/chains', { method: 'POST', body });
+      showToast('Цепочка создана.', 'success');
+      openChainEditor(chain);
+      loadChains();
+    } catch (err) {
+      showToast('Не удалось создать цепочку: ' + err.message, 'error');
+    }
+  }
+
+  function openChainEditor(chain) {
+    const card = $('#chain-editor-card');
+    card.hidden = false;
+    chainDraft = chain;
+    $('#chain-title-input').value = chain.title || '';
+    renderChainSteps();
+  }
+
+  function renderChainSteps() {
+    const box = $('#chain-steps');
+    clear(box);
+    const steps = (chainDraft && chainDraft.steps) || [];
+    if (!steps.length) {
+      box.append(el('p', { class: 'muted small', text: 'Шагов пока нет: добавьте первый шаг кнопкой ниже.' }));
+      return;
+    }
+    steps.forEach((step, index) => {
+      box.append(renderChainStepCard(step, index));
+    });
+  }
+
+  function renderChainStepCard(step, index) {
+    const card = el('div', { class: 'card subcard' });
+    card.append(el('h4', { text: 'Шаг ' + (index + 1) + ': ' + (step.title || 'без названия') }));
+    const titleInput = el('input', {
+      class: 'input', type: 'text', value: step.title || '',
+      placeholder: 'Название шага', 'aria-label': 'Название шага',
+    });
+    titleInput.addEventListener('input', () => { step.title = titleInput.value; });
+    const goalInput = el('input', {
+      class: 'input', type: 'text', value: step.goal || '',
+      placeholder: 'Что делает шаг', 'aria-label': 'Цель шага',
+    });
+    goalInput.addEventListener('input', () => { step.goal = goalInput.value; });
+    const promptInput = el('textarea', {
+      class: 'input', rows: '3',
+      placeholder: 'Промпт шага (или выберите версию ниже)',
+    });
+    promptInput.value = step.prompt_text || '';
+    promptInput.addEventListener('input', () => { step.prompt_text = promptInput.value; });
+    card.append(titleInput, goalInput, promptInput);
+
+    const actions = el('div', { class: 'row-gap' });
+    actions.append(el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button', text: '↑ Выше',
+      onclick: () => moveChainStep(index, -1),
+    }));
+    actions.append(el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button', text: '↓ Ниже',
+      onclick: () => moveChainStep(index, 1),
+    }));
+    actions.append(el('button', {
+      class: 'btn btn-danger btn-small', type: 'button', text: 'Удалить шаг',
+      onclick: () => { chainDraft.steps.splice(index, 1); renderChainSteps(); },
+    }));
+    card.append(actions);
+    return card;
+  }
+
+  function moveChainStep(index, delta) {
+    const target = index + delta;
+    if (target < 0 || target >= chainDraft.steps.length) return;
+    const steps = chainDraft.steps;
+    const tmp = steps[index];
+    steps[index] = steps[target];
+    steps[target] = tmp;
+    renderChainSteps();
+  }
+
+  async function saveChainDraft() {
+    const payload = {
+      title: $('#chain-title-input').value.trim() || 'Цепочка',
+      steps: chainDraft.steps || [],
+    };
+    try {
+      await api('api/chains/' + encodeURIComponent(chainDraft.chain_id), {
+        method: 'PUT', body: payload,
+      });
+      showToast('Цепочка сохранена.', 'success');
+    } catch (err) {
+      showToast('Не удалось сохранить цепочку: ' + err.message, 'error');
+    }
+  }
+
+  async function validateChainDraft() {
+    try {
+      const data = await api('api/chains/' + encodeURIComponent(chainDraft.chain_id) + '/validate', {
+        method: 'POST', body: {},
+      });
+      const problems = (data && data.problems) || [];
+      if (problems.length) {
+        showToast('Проверка нашла проблемы: ' + problems.length, 'error');
+      } else {
+        showToast('Проверка пройдена: проблем нет.', 'success');
+      }
+      return problems;
+    } catch (err) {
+      showToast('Проверка недоступна: ' + err.message, 'error');
+      return null;
+    }
+  }
+
+  async function runChainDraft() {
+    try {
+      const data = await api('api/chains/' + encodeURIComponent(chainDraft.chain_id) + '/runs', {
+        method: 'POST', body: {},
+      });
+      showToast('Цепочка запущена.', 'success');
+      pollChainRun(data.run_id || data.chain_id);
+    } catch (err) {
+      showToast('Запуск не выполнен: ' + err.message, 'error');
+    }
+  }
+
+  function pollChainRun(runId) {
+    // Chain runs report through the same run status endpoint; the poll is
+    // best-effort and never blocks the editor.
+    const timer = window.setInterval(async () => {
+      try {
+        const run = await api('api/runs/' + encodeURIComponent(runId));
+        if (run.status === 'completed' || run.status === 'stopped_by_user'
+            || run.status === 'stopped_by_budget' || run.status === 'error') {
+          window.clearInterval(timer);
+          showToast('Цепочка завершена.', 'success');
+        }
+      } catch (err) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+  }
+
+  async function deleteChain(chain) {
+    if (!window.confirm('Удалить цепочку? Отменить это нельзя.')) return;
+    try {
+      await api('api/chains/' + encodeURIComponent(chain.chain_id), { method: 'DELETE' });
+      loadChains();
+    } catch (err) {
+      showToast('Не удалось удалить цепочку: ' + err.message, 'error');
+    }
+  }
+
+  // ============================================================
+  // 12. Versions of the prompt (save, list, restore, compare)
+  // ============================================================
+
+  async function loadVersions() {
+    const box = $('#versions-list');
+    renderLoading(box, 'Загружаем версии…');
+    try {
+      const data = await api('api/tasks/' + encodeURIComponent(appState.currentTaskId) + '/versions');
+      const versions = (data && data.versions) || [];
+      if (!versions.length) {
+        clear(box);
+        box.append(el('p', { class: 'muted small', text: 'Версий пока нет: сохраните первую после генерации промпта.' }));
+        return;
+      }
+      renderVersionsList(box, versions);
+    } catch (err) {
+      clear(box);
+      box.append(errorBox('Версии недоступны: ' + err.message));
+    }
+  }
+
+  function renderVersionsList(container, versions) {
+    clear(container);
+    const list = el('ul', { class: 'item-list' });
+    versions.forEach((version) => {
+      const item = el('li', { class: 'item-card' });
+      item.append(el('div', { class: 'row-gap' },
+        el('strong', { text: 'Версия ' + (version.version_number || '—') }),
+        version.needs_review ? badge('требует проверки: требования задачи изменились', 'warn') : badge('актуальна', 'ok')));
+      item.append(el('div', { class: 'muted small', text: 'Источник: ' + (version.source || '—') + ' · ' + fmtDate(version.created_at) }));
+      const actions = el('div', { class: 'row-gap' });
+      actions.append(el('button', {
+        class: 'btn btn-ghost btn-small', type: 'button', text: 'Восстановить как новую версию',
+        onclick: () => restoreVersion(version),
+      }));
+      actions.append(el('button', {
+        class: 'btn btn-ghost btn-small', type: 'button', text: 'Сравнить',
+        onclick: () => compareVersion(version),
+      }));
+      item.append(actions);
+      list.append(item);
+    });
+    container.replaceChildren(list);
+  }
+
+  async function restoreVersion(version) {
+    try {
+      await api('api/versions/' + encodeURIComponent(version.version_id) + '/restore', {
+        method: 'POST', body: {},
+      });
+      showToast('Версия восстановлена как новая.', 'success');
+      loadVersions();
+    } catch (err) {
+      showToast('Не удалось восстановить версию: ' + err.message, 'error');
+    }
+  }
+
+  // Saving a version keeps the user's text intact: the note is read from
+  // the field, the prompt text from the current task's generated prompt.
+  async function saveVersionNote() {
+    const status = $('#versions-status');
+    const noteInput = $('#versions-note');
+    const note = (noteInput && noteInput.value ? noteInput.value : '').trim();
+    const promptText = (appState.generated[appState.currentTaskId] || {}).prompt_text || '';
+    try {
+      await api('api/versions', {
+        method: 'POST',
+        body: {
+          text: promptText,
+          source: 'manual',
+          note,
+        },
+      });
+      showToast('Версия сохранена.', 'success');
+      loadVersions();
+    } catch (err) {
+      status.textContent = 'Не удалось сохранить версию: ' + err.message;
+    }
+  }
+
+  function compareVersion(version) {
+    // Side-by-side comparison of two selected versions (contract C4).
+    const box = $('#versions-list');
+    const compare = el('div', { class: 'compare-grid' },
+      el('div', {}, el('h4', { text: 'Выбранная версия' }), codeBlock(version.text || '')),
+      el('div', {}, el('h4', { text: 'Текущий промпт' }), codeBlock(appState.generated[appState.currentTaskId] ? appState.generated[appState.currentTaskId].prompt_text : '')));
+    box.prepend(compare);
+  }
+
+  // ============================================================
+  // 12. Model selection for the run (roles -> concrete models)
+  // ============================================================
+
+  let launchChoices = []; // available (connection, model) pairs from the API
+
+  // The role -> selection map the launch sends to the backend (only roles
+  // with a chosen model are included).
+  function collectLaunchSelection() {
+    const selection = {};
+    launchChoices.forEach(() => {});
+    document.querySelectorAll('#launch-roles select').forEach((select) => {
+      if (select.value) selection[select.dataset.role || ''] = {
+        connection_id: select.value.split('|')[0] || '',
+        model_id: select.value.split('|')[1] || '',
+      };
+    });
+    return selection;
+  }
+
+  async function loadLaunchChoices() {
+    try {
+      const data = await api('api/launch/choices');
+      launchChoices = (data && data.choices) || [];
+    } catch (err) {
+      launchChoices = [];
+    }
+    renderLaunchRoles();
+  }
+
+  function renderLaunchRoles() {
+    const box = $('#launch-roles');
+    if (!box) return;
+    clear(box);
+    const roles = ['task', 'reflection', 'evaluator'];
+    roles.forEach((role) => {
+      const select = el('select', {
+        class: 'input', id: 'launch-role-' + role,
+        'aria-label': 'Модель для роли ' + role,
+        'data-role': role,
+      });
+      select.append(el('option', { value: '', text: '— модель не выбрана —' }));
+      launchChoices.forEach((choice) => {
+        const label = (choice.connection_name || choice.connection_id)
+          + ' · ' + (choice.model_id || '?');
+        const option = el('option', { value: choice.connection_id + '|' + choice.model_id, text: label });
+        if (choice.demo) option.setAttribute('data-demo', '1');
+        select.append(option);
+      });
+      select.value = appState.launchSelection[role] || '';
+      select.addEventListener('change', () => {
+        appState.launchSelection[role] = select.value;
+      });
+      const wrap = el('div', { class: 'field' },
+        el('label', { for: 'launch-role-' + role, text: 'Роль: ' + role }),
+        select);
+      box.append(wrap);
+    });
+  }
+
+  // ============================================================
+  // 13. Global state, demo banner, init
   // ============================================================
 
   function applyAppState(state) {
@@ -2182,6 +2566,17 @@
     $('#connection-form').addEventListener('submit', onConnectionFormSubmit);
     $('#conn-auth-type').addEventListener('change', updateAuthHeaderFieldVisibility);
     $('#btn-reset-connection-form').addEventListener('click', clearFormFields);
+    $('#btn-save-version').addEventListener('click', () => saveVersionNote());
+    $('#btn-refresh-versions').addEventListener('click', () => loadVersions());
+    $('#btn-create-chain').addEventListener('click', () => createChain(true));
+    $('#btn-create-empty-chain').addEventListener('click', () => createChain(false));
+    $('#btn-chain-add-step').addEventListener('click', () => {
+      chainDraft.steps.push({ title: '', goal: '', prompt_text: '' });
+      renderChainSteps();
+    });
+    $('#btn-chain-validate').addEventListener('click', () => validateChainDraft());
+    $('#btn-chain-save').addEventListener('click', () => saveChainDraft());
+    $('#btn-chain-run').addEventListener('click', () => runChainDraft());
   }
 
   function init() {
@@ -2189,6 +2584,7 @@
     renderModes($('#modes-list'));
     window.addEventListener('hashchange', () => showSection(currentSectionName()));
     showSection(currentSectionName());
+    loadLaunchChoices();
     api('api/state').then((state) => {
       applyAppState(state);
     }).catch((err) => {

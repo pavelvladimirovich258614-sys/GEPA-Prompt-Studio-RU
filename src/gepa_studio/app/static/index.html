@@ -128,6 +128,9 @@
         </div>
         <div id="budget-preview" aria-live="polite"></div>
 
+        <h4>Модели для запуска</h4>
+        <div id="launch-roles" class="launch-roles" aria-live="polite"></div>
+
         <div id="confirm-row" class="field-check confirm-row" hidden>
           <input type="checkbox" id="confirm-paid">
           <label for="confirm-paid">Подтверждаю запуск: на подключениях с платными или неизвестными ценами расход средств возможен</label>
@@ -140,6 +143,21 @@
         <p id="launch-hint" class="muted small">Сначала сгенерируйте промпт: он станет исходным (seed) для эксперимента.</p>
         <div id="run-progress" class="run-progress" role="status" aria-live="polite"></div>
         <div id="run-result" aria-live="polite"></div>
+      </div>
+
+      <div class="card" id="versions-card">
+        <h3>Версии промпта</h3>
+        <p class="muted small">Каждое сохранение — отдельная версия. Сравнение двух версий показывает различия рядом; восстановление создаёт новую версию, старые не изменяются.</p>
+        <div class="field">
+          <label for="versions-note">Примечание к новой версии (необязательно)</label>
+          <input id="versions-note" class="input" type="text" autocomplete="off" placeholder="Например: уточнена формулировка цели">
+        </div>
+        <div class="row-gap">
+          <button id="btn-save-version" class="btn btn-primary btn-small" type="button">Сохранить как новую версию</button>
+          <button id="btn-refresh-versions" class="btn btn-ghost btn-small" type="button">Обновить список версий</button>
+        </div>
+        <div id="versions-status" class="inline-status" role="status" aria-live="polite"></div>
+        <div id="versions-list" aria-live="polite"></div>
       </div>
     </section>
 
@@ -267,6 +285,49 @@
       <h3 class="block-title">Ваши подключения</h3>
       <div id="connections-list" class="connections"></div>
     </section>
+    <!-- ================= Раздел 4: Цепочки ================= -->
+    <section id="section-chains" class="app-section" aria-labelledby="title-chains" hidden>
+      <h2 id="title-chains">Цепочки</h2>
+      <p class="section-lead">Последовательность шагов: результат предыдущего шага передаётся следующему как данные. Создание цепочки не запускает модели — шаги выполняются только по явному запуску.</p>
+
+      <div class="card">
+        <h3>Создать цепочку</h3>
+        <p class="muted small">Шаблонная декомпозиция строит шаги по категории задачи (помечена как шаблон). Пустая цепочка — список шагов, который вы заполните сами.</p>
+        <div class="row-gap">
+          <button id="btn-create-chain" class="btn btn-primary btn-small" type="button">Создать по задаче</button>
+          <button id="btn-create-empty-chain" class="btn btn-ghost btn-small" type="button">Пустая цепочка</button>
+        </div>
+        <div id="chains-status" class="inline-status" role="status" aria-live="polite"></div>
+      </div>
+
+      <div class="card">
+        <h3>Мои цепочки</h3>
+        <div id="chains-list" aria-live="polite"></div>
+      </div>
+
+      <div class="card" id="chain-editor-card" hidden>
+        <h3 id="chain-editor-title">Редактор цепочки</h3>
+        <div class="field">
+          <label for="chain-title-input">Название цепочки</label>
+          <input id="chain-title-input" class="input" type="text" autocomplete="off">
+        </div>
+        <div id="chain-steps"></div>
+        <div class="row-gap">
+          <button id="btn-chain-add-step" class="btn btn-ghost btn-small" type="button">Добавить шаг</button>
+          <button id="btn-chain-validate" class="btn btn-ghost btn-small" type="button">Проверить</button>
+          <button id="btn-chain-save" class="btn btn-primary btn-small" type="button">Сохранить цепочку</button>
+          <button id="btn-chain-run" class="btn btn-primary btn-small" type="button">Запустить</button>
+        </div>
+        <div id="chain-editor-status" class="inline-status" role="status" aria-live="polite"></div>
+        <div id="chain-editor-error" class="error-box" role="alert" hidden></div>
+      </div>
+
+      <div class="card" id="chain-run-card" hidden>
+        <h3>Выполнение цепочки</h3>
+        <div id="chain-run-progress" aria-live="polite"></div>
+      </div>
+    </section>
+
   </main>
 
   <footer class="app-footer">

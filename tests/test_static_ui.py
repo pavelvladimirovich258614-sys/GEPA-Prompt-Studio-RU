@@ -346,3 +346,64 @@ class TestStyles:
 
     def test_hidden_attribute_enforced(self, css):
         assert "[hidden]" in css
+
+
+# ---------------------------------------------------------------------------
+# Задача C (bindings/runs): цепочки, версии, выбор модели (2026-12-24)
+# ---------------------------------------------------------------------------
+
+class TestChainsBlock:
+    """Блок «Цепочки»: создание, редактор, проверка, запуск."""
+
+    def test_chains_section_exists_in_html(self, html):
+        assert 'id="section-chains"' in html
+        assert "Цепочки" in html
+
+    def test_chain_editor_elements(self, html):
+        assert 'id="chain-steps"' in html
+        assert 'id="chain-title-input"' in html
+
+    def test_chains_actions_in_js(self, js):
+        # Создание/сохранение/проверка/удаление — явные действия.
+        assert "api/chains" in js
+        assert "deleteChain" in js
+
+    def test_chain_create_handlers(self, js):
+        assert "btn-create-chain" in js
+        assert "btn-chain-add-step" in js
+
+
+class TestVersionsBlock:
+    """Блок версий промпта: сохранение, сравнение, восстановление."""
+
+    def test_versions_list_element(self, html):
+        assert 'id="versions-list"' in html
+        assert 'id="versions-note"' in html
+
+    def test_versions_api_paths(self, js):
+        assert "/versions" in js
+
+    def test_needs_review_label(self, js):
+        # Честная пометка о требованиях задачи.
+        assert "требует проверки" in js
+
+    def test_save_version_button(self, js):
+        assert "btn-save-version" in js
+
+
+class TestLaunchSelection:
+    """Точный выбор модели для роли запуска (подключение + модель)."""
+
+    def test_launch_roles_element(self, html):
+        assert 'id="launch-roles"' in html
+
+    def test_launch_choices_loaded(self, js):
+        # Список доступных (connection, model) пар читается из API.
+        assert "api/launch/choices" in js
+
+    def test_role_selects_rendered(self, js):
+        assert "renderLaunchRoles" in js
+
+    def test_selection_sent_with_run(self, js):
+        # Запуск передаёт выбранные роли (collectLaunchSelection).
+        assert "collectLaunchSelection" in js

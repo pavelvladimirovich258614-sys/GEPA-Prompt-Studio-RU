@@ -29,9 +29,11 @@ __all__ = [
     "RunManager",
     "ActiveRunExistsError",
     "ExperimentsUnavailableError",
+    "ChainsUnavailableError",
     "RUN_STATUS_QUEUED",
     "RUN_STATUS_RUNNING",
     "TERMINAL_RUN_STATUSES",
+    "mark_interrupted_runs",
 ]
 
 RUN_STATUS_QUEUED = "queued"
@@ -39,6 +41,11 @@ RUN_STATUS_RUNNING = "running"
 TERMINAL_RUN_STATUSES = (
     "completed", "stopped_by_user", "stopped_by_budget", "error", "unsupported",
 )
+
+#: A run left in queued/running by a restart is interrupted: nothing will
+#: ever finish it (the worker thread died with the process). The rerun is
+#: an explicit user action, never automatic.
+RUN_STATUS_INTERRUPTED = "interrupted"
 
 #: Statuses produced by the ExperimentRunner (contract A) map 1:1 by string.
 _STATUS_ALIASES = {
@@ -63,6 +70,10 @@ class ExperimentsUnavailableError(RuntimeError):
     """gepa_studio.experiments (workstream A) is not importable yet."""
 
 
+class ChainsUnavailableError(RuntimeError):
+    """gepa_studio.chains (workstream B) is not importable yet."""
+
+
 def default_runner_factory(
     *, providers: dict, budget: BudgetConfig, demo: bool,
     stop_event: threading.Event, run_dir: Path,
@@ -85,6 +96,30 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def mark_interrupted_runs(history: HistoryStore) -> list[str]:
+    """Flag runs left non-terminal by a restart as ``interrupted``.
+
+    A queued/running record in a FRESH process means the app was restarted
+    mid-run: its worker thread is gone and nothing will ever finish it.
+    Marking it keeps the history honest (no phantom "running" rows) and the
+    explicit rerun is the only way to continue. Returns the interrupted ids.
+    """
+    interrupted: list[str] = []
+    for record in history.list_runs():
+        if record.get("status") not in (RUN_STATUS_QUEUED, RUN_STATUS_RUNNING):
+            continue
+        history.update_run(
+            record["run_id"],
+            status=RUN_STATUS_INTERRUPTED,
+            error=(
+                "Приложение было перезапущено во время запуска; "
+                "автоматический повтор не выполнялся."
+            ),
+        )
+        interrupted.append(record["run_id"])
+    return interrupted
+
+
 @dataclass
 class _Job:
     """Everything the worker thread needs; built once, immutable afterwards."""
@@ -93,14 +128,17 @@ class _Job:
     task_id: str
     mode: str
     demo: bool
-    seed_prompt_text: str
-    spec: Any
-    classification: Any
-    providers_factory: Callable[[CostTracker], dict]
-    budget: BudgetConfig
-    max_metric_calls: Optional[int]
-    run_dir: Path
+    seed_prompt_text: str = ""
+    spec: Any = None
+    classification: Any = None
+    providers_factory: Optional[Callable[[CostTracker], dict]] = None
+    budget: Optional[Any] = None
+    max_metric_calls: Optional[int] = None
+    run_dir: Optional[Path] = None
     stop_event: threading.Event = field(default_factory=threading.Event)
+    runner_kind: str = "experiment"
+    chain: Any = None
+    provider_resolver: Any = None
 
 
 @dataclass
@@ -170,18 +208,26 @@ class RunManager:
         task_id: str,
         mode: str,
         demo: bool,
-        seed_prompt_text: str,
-        spec: Any,
-        classification: Any,
-        providers_factory: Callable[[CostTracker], dict],
-        budget: BudgetConfig,
+        seed_prompt_text: str = "",
+        spec: Any = None,
+        classification: Any = None,
+        providers_factory: Optional[Callable[[CostTracker], dict]] = None,
+        budget: Optional[BudgetConfig] = None,
         max_metric_calls: Optional[int] = None,
         params: Optional[dict] = None,
+        runner_kind: str = "experiment",
+        chain: Any = None,
     ) -> str:
         """Register and launch a run; returns its id.
 
-        Raises ActiveRunExistsError when an experiment is already active.
+        ``runner_kind``: "experiment" (default) or "chain" — a chain run is
+        executed by the chains package (workstream B); the single active
+        slot, stop handling and history recording are shared by both.
+
+        Raises ActiveRunExistsError when a run is already active.
         """
+        if runner_kind == "chain":
+            self._require_chains_importable()
         with self._lock:
             if self._active is not None:
                 raise ActiveRunExistsError(self._active.run_id)
@@ -194,7 +240,8 @@ class RunManager:
                 classification=classification,
                 providers_factory=providers_factory, budget=budget,
                 max_metric_calls=max_metric_calls, run_dir=run_dir,
-                stop_event=stop_event,
+                stop_event=stop_event, runner_kind=runner_kind,
+                chain=chain,
             )
             self._active = ActiveRun(
                 run_id=run_id, task_id=task_id,
@@ -246,6 +293,46 @@ class RunManager:
             return None
         return False
 
+    @staticmethod
+    def _require_chains_importable() -> None:
+        """Chain runs need the chains package; fail fast with a RU message."""
+        try:
+            import gepa_studio.chains.executor  # noqa: F401
+        except ImportError as exc:
+            raise ChainsUnavailableError(
+                "Исполнитель цепочек (gepa_studio.chains) ещё не подключён: "
+                "запуск цепочек недоступен до интеграции."
+            ) from exc
+
+    def rerun(self, run_id: str, *, providers_factory=None, spec_loader=None) -> str:
+        """Re-launch a stored run as a NEW run (explicit action only).
+
+        ``spec_loader(record)`` optionally resolves the run's inputs (spec,
+        classification) for the new attempt; the old record is never
+        modified. Raises KeyError when the run is unknown.
+        """
+        record = self._history.get_run(run_id)
+        if record is None:
+            raise KeyError(f"Unknown run_id: {run_id!r}")
+        stored = dict(record.get("params") or {})
+        budget_kwargs = stored.get("budget") or {}
+        budget = BudgetConfig(**budget_kwargs) if isinstance(budget_kwargs, dict) and budget_kwargs else None
+        spec = classification = None
+        if spec_loader is not None:
+            spec, classification = spec_loader(record) or (None, None)
+        return self.start(
+            task_id=record.get("task_id"),
+            mode=record.get("mode"),
+            demo=bool(record.get("demo")),
+            seed_prompt_text=record.get("seed_prompt_text") or None,
+            spec=spec,
+            classification=classification,
+            providers_factory=providers_factory,
+            budget=budget,
+            params={"rerun_of": record.get("run_id")},
+            runner_kind="experiment",
+        )
+
     def active_run(self) -> Optional[dict]:
         with self._lock:
             active = self._active
@@ -258,18 +345,21 @@ class RunManager:
     # ------------------------------------------------------------------
 
     def _worker(self, job: _Job) -> None:
-        tracker = CostTracker(budget=job.budget)
+        tracker = CostTracker(budget=job.budget or BudgetConfig())
         try:
             self._mark_running(job.run_id)
-            providers = job.providers_factory(tracker)
-            runner = self._runner_factory(
-                providers=providers, budget=job.budget, demo=job.demo,
-                stop_event=job.stop_event, run_dir=job.run_dir,
-            )
-            result = runner.run(
-                job.spec, job.classification, job.seed_prompt_text, job.mode,
-                max_metric_calls=job.max_metric_calls,
-            )
+            if job.runner_kind == "chain":
+                result = self._run_chain(job, tracker)
+            else:
+                providers = job.providers_factory(tracker)
+                runner = self._runner_factory(
+                    providers=providers, budget=job.budget, demo=job.demo,
+                    stop_event=job.stop_event, run_dir=job.run_dir,
+                )
+                result = runner.run(
+                    job.spec, job.classification, job.seed_prompt_text, job.mode,
+                    max_metric_calls=job.max_metric_calls,
+                )
             self._store_result(job, tracker, result)
         except (BudgetExceededError, UnknownCostError):
             self._log.info("run %s stopped by budget", job.run_id)
@@ -278,6 +368,8 @@ class RunManager:
                 "(неизвестная стоимость не считается бесплатной)."
             ), tracker=tracker)
         except ExperimentsUnavailableError as exc:
+            self._finish(job, status="error", error=str(exc), tracker=tracker)
+        except ChainsUnavailableError as exc:
             self._finish(job, status="error", error=str(exc), tracker=tracker)
         except Exception:
             self._log.exception("run %s failed with an unexpected error", job.run_id)
@@ -288,6 +380,17 @@ class RunManager:
             with self._lock:
                 if self._active is not None and self._active.run_id == job.run_id:
                     self._active = None
+
+    def _run_chain(self, job: _Job, tracker: CostTracker):
+        """Execute a chain run through the chains package (workstream B)."""
+        from gepa_studio.chains.executor import ChainExecutor
+
+        return ChainExecutor(
+            stop_event=job.stop_event,
+            tracker=tracker,
+            task_provider_resolver=job.provider_resolver,
+            task_spec=job.spec,
+        ).run(job.chain)
 
     def _mark_running(self, run_id: str) -> None:
         with self._lock:

@@ -272,6 +272,12 @@ def create_app(
     register_models_routes(app)
     register_sessions_routes(app)
     register_chains_routes(app)
+    # Launch routes (bindings: available choices + plan preview) — read-only
+    # endpoints on top of the current app state; the run creation keeps its
+    # own endpoint below.
+    from .bindings import register_launch_routes
+
+    register_launch_routes(app)
 
     # ------------------------------------------------------------------
     # Local CSRF protection: origin check + X-Studio-Request header
