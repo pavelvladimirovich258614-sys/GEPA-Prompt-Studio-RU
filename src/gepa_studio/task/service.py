@@ -48,13 +48,20 @@ Honesty and safety rules:
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import uuid
 from dataclasses import dataclass, field as dc_field
 from typing import Optional
 
-from .spec import TaskField, TaskSpec, TaskSpecError, clean_field_value
+from .spec import (
+    MULTI_VALUE_FIELDS,
+    TaskField,
+    TaskSpec,
+    TaskSpecError,
+    clean_field_value,
+)
 from .intent import (
     AnalysisError,
     Extracted,
@@ -64,6 +71,7 @@ from .intent import (
 )
 from .classify import (
     UNKNOWN_CATEGORY,
+    CategoryScore,
     TaskClassification,
     RuleTaskClassifier,
     resolve_ambiguity,
@@ -76,6 +84,15 @@ from .clarify import (
     is_decline,
 )
 from ..errors import ProviderError
+
+
+class TaskPreparationError(ValueError):
+    """Invalid preparation data (e.g. a damaged session snapshot).
+
+    A ValueError subclass carrying a RUSSIAN, user-facing message: callers
+    (API endpoints) may show it as-is. Restoration NEVER turns damaged
+    data into an empty task — the error is the outcome.
+    """
 
 
 class TaskPreparationStatus:
@@ -152,6 +169,162 @@ class _Session:
     category_declined: bool = False
     answered_question_ids: set[str] = dc_field(default_factory=set)
     question_by_id: dict[str, ClarificationQuestion] = dc_field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Session snapshots (workstream A, task A1): export / restore
+# ---------------------------------------------------------------------------
+
+#: Current snapshot format version (schema_version field of the snapshot).
+SESSION_SNAPSHOT_VERSION = 1
+
+#: Allowed keys of a session snapshot (strict validation: unknown or
+#: missing keys mean DAMAGED data, never a silently emptied task).
+_SNAPSHOT_TOP_KEYS = frozenset({
+    "schema_version", "task_id", "raw_request", "analysis_kind",
+    "analysis_error", "category_declined", "answered_question_ids",
+    "spec", "classification",
+})
+_SNAPSHOT_SPEC_KEYS = frozenset({"user_facts", "assumptions", "declined", "values"})
+_USER_FACT_KEYS = frozenset({"field", "value", "origin", "evidence"})
+_ASSUMPTION_KEYS = frozenset({"field", "value", "inferred_by", "reason"})
+_CLASSIFICATION_KEYS = frozenset({
+    "primary", "selected", "scores", "artifacts", "is_ambiguous",
+    "ambiguity_between", "confidence", "analyzer_kind", "category_resolved_by",
+})
+_SCORE_KEYS = frozenset({"category_id", "score"})
+
+
+def _damaged(reason: str) -> TaskPreparationError:
+    """The single error factory for damaged session snapshots (RU message)."""
+    return TaskPreparationError(f"Снимок сессии повреждён: {reason}")
+
+
+def _require_dict(value, what: str) -> dict:
+    if not isinstance(value, dict):
+        raise _damaged(f"{what} должен быть JSON-объектом")
+    return value
+
+
+def _check_unknown_keys(block: dict, allowed: frozenset, what: str) -> None:
+    unknown = sorted(str(key) for key in block if key not in allowed)
+    if unknown:
+        raise _damaged(f"неизвестные поля в {what}: {', '.join(unknown)}")
+
+
+def _check_missing_keys(block: dict, required: frozenset, what: str) -> None:
+    missing = sorted(required - set(block))
+    if missing:
+        raise _damaged(f"отсутствуют поля {what}: {', '.join(missing)}")
+
+
+def _parse_field_name(raw) -> TaskField:
+    try:
+        return TaskField(raw)
+    except ValueError:
+        raise _damaged(f"неизвестное поле задачи: {raw!r}") from None
+
+
+def _parse_snapshot_value(raw, field_name: str):
+    """Validate/normalize a field value of the snapshot WITHOUT inventing.
+
+    Strings and lists of strings only (multi-value fields are lists in
+    JSON); the value is cleaned exactly as live answers are (clean_field_value).
+    """
+    if isinstance(raw, str):
+        candidate = raw
+    elif isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        candidate = tuple(raw)
+    else:
+        raise _damaged(f"некорректное значение поля {field_name}")
+    try:
+        return clean_field_value(candidate, TaskField(field_name))
+    except TaskSpecError as exc:
+        raise _damaged(f"некорректное значение поля {field_name}: {exc}") from None
+
+
+def _parse_classification_block(block) -> TaskClassification:
+    block = _require_dict(block, "блок classification")
+    _check_unknown_keys(block, _CLASSIFICATION_KEYS, "classification")
+    _check_missing_keys(block, _CLASSIFICATION_KEYS, "classification")
+    primary = block["primary"]
+    if not isinstance(primary, str) or not primary.strip():
+        raise _damaged("некорректный primary в classification")
+    for list_key in ("selected", "ambiguity_between", "artifacts"):
+        value = block[list_key]
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) and item.strip() for item in value
+        ):
+            raise _damaged(f"некорректный {list_key} в classification")
+    scores_raw = block["scores"]
+    if not isinstance(scores_raw, list):
+        raise _damaged("некорректный блок scores в classification")
+    scores: list[CategoryScore] = []
+    for item in scores_raw:
+        item = _require_dict(item, "элемент scores")
+        _check_unknown_keys(item, _SCORE_KEYS, "scores")
+        _check_missing_keys(item, _SCORE_KEYS, "scores")
+        category_id = item["category_id"]
+        if not isinstance(category_id, str) or not category_id.strip():
+            raise _damaged("некорректный category_id в scores")
+        score = item["score"]
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            raise _damaged("некорректный score в classification")
+        scores.append(CategoryScore(category_id, float(score)))
+    is_ambiguous = block["is_ambiguous"]
+    if not isinstance(is_ambiguous, bool):
+        raise _damaged("некорректный is_ambiguous в classification")
+    confidence = block["confidence"]
+    if not isinstance(confidence, str) or not confidence.strip():
+        raise _damaged("некорректный confidence в classification")
+    analyzer_kind = block["analyzer_kind"]
+    if not isinstance(analyzer_kind, str) or not analyzer_kind.strip():
+        raise _damaged("некорректный analyzer_kind в classification")
+    category_resolved_by = block["category_resolved_by"]
+    if not isinstance(category_resolved_by, str):
+        raise _damaged("некорректный category_resolved_by в classification")
+    return TaskClassification(
+        primary=primary,
+        scores=tuple(scores),
+        selected=tuple(block["selected"]),
+        artifacts=tuple(block["artifacts"]),
+        is_ambiguous=is_ambiguous,
+        ambiguity_between=tuple(block["ambiguity_between"]),
+        confidence=confidence,
+        analyzer_kind=analyzer_kind,
+        category_resolved_by=category_resolved_by,
+    )
+
+
+def _json_value(value) -> object:
+    """TaskField value -> JSON-safe: str stays str, tuple -> list."""
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        return [str(item) for item in value]
+    return str(value)
+
+
+def _classification_snapshot(
+    classification: Optional[TaskClassification],
+) -> Optional[dict]:
+    """Full classification view for the snapshot (scores included)."""
+    if classification is None:
+        return None
+    return {
+        "primary": classification.primary,
+        "selected": list(classification.selected),
+        "scores": [
+            {"category_id": score.category_id, "score": score.score}
+            for score in classification.scores
+        ],
+        "artifacts": list(classification.artifacts),
+        "is_ambiguous": classification.is_ambiguous,
+        "ambiguity_between": list(classification.ambiguity_between),
+        "confidence": classification.confidence,
+        "analyzer_kind": classification.analyzer_kind,
+        "category_resolved_by": classification.category_resolved_by,
+    }
 
 
 def _merge_analysis(
@@ -313,6 +486,237 @@ class TaskPreparationService:
             if session is None:
                 raise KeyError(f"Unknown task_id: {task_id!r}")
             return self._rebuild(task_id, session)
+
+    # -- session snapshots (task A1: continuation after a restart) ----------
+
+    def export_session(self, task_id: str) -> dict:
+        """JSON-safe snapshot of the CURRENT preparation session.
+
+        Shape (schema_version=1): raw_request, analysis_kind/analysis_error,
+        category_declined, answered_question_ids, spec (user_facts with
+        evidence/origin, assumptions, declined, resolved values) and the
+        FULL classification (scores included). Questions are NOT stored:
+        they are rebuilt by _rebuild from the restored state.
+
+        The result contains only str/list/bool/None/number values — safe
+        for json.dumps and for the history state_json blob. Raises KeyError
+        for an unknown task_id (same contract as get()).
+        """
+        with self._lock:
+            session = self._sessions.get(task_id)
+            if session is None:
+                raise KeyError(f"Unknown task_id: {task_id!r}")
+            spec = session.spec
+            return {
+                "schema_version": SESSION_SNAPSHOT_VERSION,
+                "task_id": task_id,
+                "raw_request": spec.raw_request,
+                "analysis_kind": session.analysis_kind,
+                "analysis_error": session.analysis_error,
+                "category_declined": session.category_declined,
+                "answered_question_ids": sorted(session.answered_question_ids),
+                "spec": {
+                    "user_facts": [
+                        {
+                            "field": fact.field.value,
+                            "value": _json_value(fact.value),
+                            "origin": fact.origin,
+                            "evidence": fact.evidence,
+                        }
+                        for fact in spec.user_facts.values()
+                    ],
+                    "assumptions": [
+                        {
+                            "field": assumption.field.value,
+                            "value": _json_value(assumption.value),
+                            "inferred_by": assumption.inferred_by,
+                            "reason": assumption.reason,
+                        }
+                        for assumption in spec.assumptions.values()
+                    ],
+                    "declined": sorted(
+                        item.value for item in spec.declined_fields
+                    ),
+                    "values": {
+                        field.value: _json_value(spec.value(field))
+                        for field in TaskField
+                    },
+                },
+                "classification": _classification_snapshot(session.classification),
+            }
+
+    def restore_session(self, snapshot, task_id: Optional[str] = None) -> str:
+        """Restore a session from a snapshot; returns the task_id to use.
+
+        STRICT validation BEFORE any state change: a damaged snapshot raises
+        :class:`TaskPreparationError` with a Russian message and NOTHING is
+        stored (a damaged snapshot is never silently turned into an empty
+        task). ``snapshot`` may be the dict itself or its JSON text (a broken
+        JSON string is reported as a damaged snapshot, not a crash).
+
+        ``task_id`` overrides the snapshot's task_id (explicit None takes the
+        snapshot's value). Questions are NOT restored: they are rebuilt by
+        _rebuild from the restored spec/classification, so the same open
+        questions appear with the same stable ids. Stage 3.1 semantics are
+        untouched: the restored session answers through the same validated
+        apply-path as a live one.
+        """
+        if isinstance(snapshot, str):
+            try:
+                snapshot = json.loads(snapshot)
+            except json.JSONDecodeError:
+                raise TaskPreparationError(
+                    "Снимок сессии повреждён: некорректный JSON"
+                ) from None
+        if not isinstance(snapshot, dict):
+            raise _damaged(
+                f"ожидался JSON-объект, получено {type(snapshot).__name__}"
+            )
+        _check_unknown_keys(snapshot, _SNAPSHOT_TOP_KEYS, "снимка сессии")
+
+        version = snapshot.get("schema_version")
+        if version != SESSION_SNAPSHOT_VERSION:
+            raise _damaged(
+                f"неподдерживаемая schema_version: {version!r} "
+                f"(ожидается {SESSION_SNAPSHOT_VERSION})"
+            )
+
+        if task_id is None:
+            task_id = snapshot.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise _damaged("некорректный task_id (ожидается непустая строка)")
+        task_id = task_id.strip()
+
+        raw_request = snapshot.get("raw_request")
+        if not isinstance(raw_request, str) or not raw_request.strip():
+            raise _damaged(
+                "некорректный raw_request (ожидается непустая строка)"
+            )
+        analysis_kind = snapshot.get("analysis_kind")
+        if not isinstance(analysis_kind, str) or not analysis_kind.strip():
+            raise _damaged("некорректный analysis_kind (ожидается непустая строка)")
+        analysis_error = snapshot.get("analysis_error")
+        if analysis_error is not None and not isinstance(analysis_error, str):
+            raise _damaged("некорректный analysis_error (ожидается строка или null)")
+        category_declined = snapshot.get("category_declined")
+        if not isinstance(category_declined, bool):
+            raise _damaged("некорректный category_declined (ожидается true/false)")
+        answered_raw = snapshot.get("answered_question_ids")
+        if not isinstance(answered_raw, list) or not all(
+            isinstance(item, str) and item.strip() for item in answered_raw
+        ):
+            raise _damaged(
+                "некорректный answered_question_ids (ожидается список строк)"
+            )
+        # These two must be EXPLICIT (export always writes them): a missing
+        # key could otherwise silently hide a failed analysis or a
+        # classification.
+        for required_key in ("analysis_error", "classification"):
+            if required_key not in snapshot:
+                raise _damaged(f"отсутствует поле снимка сессии: {required_key}")
+
+        spec_block = _require_dict(snapshot.get("spec"), "блок spec")
+        _check_unknown_keys(spec_block, _SNAPSHOT_SPEC_KEYS, "spec")
+        _check_missing_keys(spec_block, _SNAPSHOT_SPEC_KEYS, "spec")
+
+        facts: list[tuple[TaskField, object, str, str]] = []
+        facts_raw = spec_block.get("user_facts")
+        if not isinstance(facts_raw, list):
+            raise _damaged("некорректный блок user_facts (ожидается список)")
+        for item in facts_raw:
+            item = _require_dict(item, "элемент user_facts")
+            _check_unknown_keys(item, _USER_FACT_KEYS, "user_facts")
+            _check_missing_keys(item, _USER_FACT_KEYS, "user_facts")
+            field = _parse_field_name(item["field"])
+            origin = item["origin"]
+            if origin not in ("request", "answer"):
+                raise _damaged(
+                    f"некорректный origin у поля {field.value!r}: {origin!r}"
+                )
+            evidence = item["evidence"]
+            if not isinstance(evidence, str):
+                raise _damaged(f"некорректный evidence у поля {field.value!r}")
+            value = _parse_snapshot_value(item["value"], field.value)
+            facts.append((field, value, origin, evidence))
+
+        assumptions: list[tuple[TaskField, object, str, str]] = []
+        assumptions_raw = spec_block.get("assumptions")
+        if not isinstance(assumptions_raw, list):
+            raise _damaged("некорректный блок assumptions (ожидается список)")
+        for item in assumptions_raw:
+            item = _require_dict(item, "элемент assumptions")
+            _check_unknown_keys(item, _ASSUMPTION_KEYS, "assumptions")
+            _check_missing_keys(item, _ASSUMPTION_KEYS, "assumptions")
+            field = _parse_field_name(item["field"])
+            inferred_by = item["inferred_by"]
+            if not isinstance(inferred_by, str) or not inferred_by.strip():
+                raise _damaged(f"некорректный inferred_by у поля {field.value!r}")
+            reason = item["reason"]
+            if not isinstance(reason, str):
+                raise _damaged(f"некорректный reason у поля {field.value!r}")
+            value = _parse_snapshot_value(item["value"], field.value)
+            assumptions.append((field, value, inferred_by, reason))
+
+        declined_raw = spec_block.get("declined")
+        if not isinstance(declined_raw, list):
+            raise _damaged("некорректный блок declined (ожидается список)")
+        declined = [_parse_field_name(name) for name in declined_raw]
+
+        # `values` is the resolved-value view (informational); its structure
+        # is validated (list only for multi-value fields), but the session
+        # is rebuilt from facts/assumptions, never from `values`.
+        values_raw = spec_block.get("values")
+        if not isinstance(values_raw, dict):
+            raise _damaged("некорректный блок values (ожидается объект)")
+        for name, value in values_raw.items():
+            field = _parse_field_name(name)
+            if value is None:
+                continue
+            if field in MULTI_VALUE_FIELDS:
+                if isinstance(value, str):
+                    continue
+                if isinstance(value, list) and all(
+                    isinstance(item, str) for item in value
+                ):
+                    continue
+            elif isinstance(value, str):
+                continue
+            raise _damaged(f"некорректное значение в values для поля {name!r}")
+
+        classification_raw = snapshot.get("classification")
+        classification = (
+            _parse_classification_block(classification_raw)
+            if classification_raw is not None
+            else None
+        )
+
+        # ---- everything validated: build and store the restored session ----
+        spec = TaskSpec(raw_request=raw_request)
+        for field, value, origin, evidence in facts:
+            try:
+                spec.set_user_fact(field, value, origin=origin, evidence=evidence)
+            except TaskSpecError as exc:  # pragma: no cover - pre-validated
+                raise _damaged(str(exc)) from None
+        for field, value, inferred_by, reason in assumptions:
+            spec.add_assumption(field, value, inferred_by=inferred_by, reason=reason)
+        for field in declined:
+            spec.declare_declined(field)
+        session = _Session(
+            spec=spec,
+            classification=classification,
+            analysis_kind=analysis_kind,
+            analysis_error=analysis_error,
+            category_declined=category_declined,
+            answered_question_ids=set(answered_raw),
+            question_by_id={},  # rebuilt right below, like submit() does
+        )
+        with self._lock:
+            self._sessions[task_id] = session
+        # Rebuild the open questions NOW (same pattern as submit()): the
+        # restored session must accept answers to open questions immediately,
+        # without requiring an intermediate get().
+        self._rebuild(task_id, session)
+        return task_id
 
     # -- validation (no mutation) -------------------------------------------
 

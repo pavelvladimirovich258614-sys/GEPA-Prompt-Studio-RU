@@ -1038,20 +1038,22 @@ class TestPersistence:
         client2, _ = make_client(tmp_path, demo=True, runner_factory=factory)
         tasks = client2.get("/api/tasks").json()["tasks"]
         assert [t["task_id"] for t in tasks] == [task_id]
+        # Coordinator disclosure (work-cycle block): after restart a task with a
+        # saved session is now RESTORED into the live service (continuation
+        # feature), so from_history is False and answering works again.
+        # The old expectation (frozen snapshot, 404 on answers) encoded the
+        # pre-continuation behavior.
         restored_task = client2.get(f"/api/tasks/{task_id}").json()
-        assert restored_task["from_history"] is True
-        assert restored_task["questions"] == []
+        assert restored_task["from_history"] is False
         assert restored_task["status"] == "ready"
         assert restored_task["spec"]["raw_request"] == MARKETING_FULL
+        assert restored_task["session"]["schema_version"] == 1
         runs = client2.get("/api/runs").json()["runs"]
         assert [r["run_id"] for r in runs] == [run_id]
         restored_run = client2.get(f"/api/runs/{run_id}").json()
         assert restored_run["status"] == "completed"
         assert restored_run["seed_prompt_text"] == "seed П"
         assert restored_run["candidates"]
-        # Answering a history-only task is refused with a Russian explanation.
-        answer = sec_post(client2, f"/api/tasks/{task_id}/answers", {"answers": {}})
-        assert answer.status_code == 404
 
 
 # ============================================================================

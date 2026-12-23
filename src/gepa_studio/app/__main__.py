@@ -42,6 +42,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"порт локального сервера (по умолчанию {DEFAULT_PORT})",
     )
     parser.add_argument(
+        "--enable-live",
+        action="store_true",
+        help=(
+            "Разрешить живые вызовы облачных моделей (ТОЛЬКО по явному "
+            "решению владельца; по умолчанию запрещены). Добавление ключа "
+            "само по себе расходы не разрешает."
+        ),
+    )
+    parser.add_argument(
         "--demo",
         action="store_true",
         help="демонстрационный режим: подменённые модели без сети и ключей",
@@ -75,7 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     # Imports stay inside main() so --help and the port check stay cheap.
     from .main import create_app
 
-    app = create_app(demo_mode=args.demo, port=args.port)
+    app = create_app(
+        demo_mode=args.demo,
+        port=args.port,
+        allow_live=bool(getattr(args, "enable_live", False)),
+    )
     print(f"Локальное приложение: http://127.0.0.1:{args.port} (остановка — Ctrl+C)")
     if args.demo:
         print(

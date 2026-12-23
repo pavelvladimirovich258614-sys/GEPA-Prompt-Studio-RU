@@ -14,6 +14,8 @@ Honesty rules encoded here:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field as dc_field
 from enum import Enum
 from typing import Iterable, Optional, Union
@@ -239,3 +241,62 @@ class TaskSpec:
             for f in required
             if not self.has_value(f) and f not in self._declined
         )
+
+
+# ---------------------------------------------------------------------------
+# Requirements signature (workstream A, task A2)
+# ---------------------------------------------------------------------------
+
+#: Fields that define the SIGNIFICANT REQUIREMENTS of a prompt task. The
+#: requirements signature hashes these resolved values TOGETHER with their
+#: provenance: changing either a value or where it came from changes the
+#: signature (and flags older prompt versions for review).
+SIGNATURE_FIELDS: tuple[TaskField, ...] = (
+    TaskField.GOAL,
+    TaskField.AUDIENCE,
+    TaskField.CONSTRAINTS,
+    TaskField.OUTPUT_FORMAT,
+    TaskField.OUTPUT_LANGUAGE,
+    TaskField.EVALUATION_CRITERIA,
+)
+
+#: Version tag of the signature format (a format change must change signatures).
+_SIGNATURE_PREFIX = "sig1:"
+
+
+def requirements_signature(spec: TaskSpec) -> str:
+    """Deterministic string hash of the significant requirement fields.
+
+    Hashed per field: the field name, its provenance state ("user_fact",
+    "assumption", "declined" or "missing") and the resolved value (multi-
+    value fields keep their value order). The same value therefore hashes
+    differently as a USER FACT vs a labeled analyzer ASSUMPTION, and a
+    declined field differs from a simply missing one.
+
+    Two specs with equal significant requirements always produce the same
+    signature; any change to a significant requirement (value or
+    provenance) changes it. Non-significant fields (target_model,
+    source_data, raw_request wording) do NOT affect the signature.
+
+    Returns a short string like ``"sig1:3f9c2a1b7d4e5f60"`` suitable for
+    the ``task_signature`` column of prompt_versions.
+    """
+    parts: list[list] = []
+    for field in SIGNATURE_FIELDS:
+        if spec.is_declined(field):
+            state, value = "declined", None
+        else:
+            fact = spec.user_facts.get(field)
+            assumption = spec.assumptions.get(field)
+            if fact is not None:
+                state, value = "user_fact", fact.value
+            elif assumption is not None:
+                state, value = "assumption", assumption.value
+            else:
+                state, value = "missing", None
+        if isinstance(value, tuple):
+            value = list(value)
+        parts.append([field.value, state, value])
+    payload = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return _SIGNATURE_PREFIX + digest[:16]

@@ -21,11 +21,17 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-__all__ = ["HistoryStore", "HistoryCorruptedError", "make_request_preview"]
+__all__ = [
+    "HistoryStore",
+    "HistoryCorruptedError",
+    "make_request_preview",
+    "PROMPT_VERSION_SOURCES",
+]
 
 
 class HistoryCorruptedError(RuntimeError):
@@ -39,7 +45,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL,
     status TEXT NOT NULL,
     raw_request TEXT NOT NULL,
-    state_json TEXT NOT NULL
+    state_json TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
@@ -56,7 +63,41 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at TEXT,
     cost_json TEXT
 );
+CREATE TABLE IF NOT EXISTS prompt_versions (
+    version_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    version_number INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    note TEXT,
+    parent_version_id TEXT,
+    task_signature TEXT,
+    created_at TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_versions_task
+    ON prompt_versions (task_id, version_number);
+CREATE TABLE IF NOT EXISTS chains (
+    chain_id TEXT PRIMARY KEY,
+    task_id TEXT,
+    title TEXT,
+    origin TEXT,
+    status TEXT,
+    data_json TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+#: Allowed prompt-version sources (workstream A, task A2). ``template`` and
+#: ``model`` are written by prompt generation, ``experiment`` by experiment
+#: runs, ``manual`` by the user, ``restore`` when an old version is copied
+#: forward as a new one. The version history is APPEND-ONLY: no row is ever
+#: rewritten or deleted by saving.
+PROMPT_VERSION_SOURCES = frozenset(
+    {"template", "model", "manual", "experiment", "restore"}
+)
 
 #: Fields accepted by save_run()/update_run() (semantic names; "params",
 #: "result" and "cost" are dicts serialized to JSON automatically).
@@ -128,7 +169,27 @@ class HistoryStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Idempotent additive migration (workstream A).
+
+        Only ADDS what is missing: the ``schema_version`` column of ``tasks``
+        for databases created before it existed. Existing rows and their
+        state_json blobs are never rewritten; the new column materializes
+        with its default value 1. Safe to run on every open (CREATE TABLE IF
+        NOT EXISTS in _SCHEMA covers the prompt_versions table).
+        """
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        if columns and "schema_version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN "
+                "schema_version INTEGER NOT NULL DEFAULT 1"
+            )
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -160,11 +221,13 @@ class HistoryStore:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO tasks "
-                "(task_id, created_at, updated_at, status, raw_request, state_json) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
+                "(task_id, created_at, updated_at, status, raw_request, "
+                " state_json, schema_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, 1) "
                 "ON CONFLICT(task_id) DO UPDATE SET "
                 "updated_at=excluded.updated_at, status=excluded.status, "
-                "raw_request=excluded.raw_request, state_json=excluded.state_json",
+                "raw_request=excluded.raw_request, state_json=excluded.state_json, "
+                "schema_version=1",
                 (task_id, now, now, status, raw_request, state_json),
             )
             self._conn.commit()
@@ -207,6 +270,7 @@ class HistoryStore:
             "raw_request": row["raw_request"],
             "state": state,
             "request_preview": make_request_preview(row["raw_request"]),
+            "schema_version": row["schema_version"],
         }
 
     # ------------------------------------------------------------------
@@ -346,3 +410,279 @@ class HistoryStore:
             "finished_at": row["finished_at"],
             "cost": parsed["cost_json"],
         }
+
+    # ------------------------------------------------------------------
+    # Prompt versions (workstream A, task A2)
+    # ------------------------------------------------------------------
+
+    def save_prompt_version(
+        self,
+        task_id: str,
+        text: str,
+        *,
+        source: str,
+        note: Optional[str] = None,
+        parent_version_id: Optional[str] = None,
+        task_signature: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> dict:
+        """Append ONE new version row for the task; returns the stored row.
+
+        Append-only contract: a save NEVER rewrites or deletes an existing
+        version. ``version_number`` is continuous within the task (MAX+1,
+        assigned inside the same locked transaction as the INSERT, so
+        concurrent saves cannot take the same number). ``created_at`` of
+        past rows is never touched.
+        """
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty string")
+        if source not in PROMPT_VERSION_SOURCES:
+            raise ValueError(
+                f"source must be one of {sorted(PROMPT_VERSION_SOURCES)}, "
+                f"got {source!r}"
+            )
+        if note is not None and not isinstance(note, str):
+            raise ValueError("note must be a string or None")
+        if task_signature is not None and not isinstance(task_signature, str):
+            raise ValueError("task_signature must be a string or None")
+        if parent_version_id is not None and not isinstance(parent_version_id, str):
+            raise ValueError("parent_version_id must be a string or None")
+        version_id = uuid.uuid4().hex
+        with self._lock:
+            if parent_version_id is not None:
+                parent = self._conn.execute(
+                    "SELECT task_id FROM prompt_versions WHERE version_id = ?",
+                    (parent_version_id,),
+                ).fetchone()
+                if parent is None:
+                    raise ValueError(
+                        f"Unknown parent_version_id: {parent_version_id!r}"
+                    )
+                if parent["task_id"] != task_id:
+                    raise ValueError(
+                        "parent_version_id belongs to a different task"
+                    )
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(version_number), 0) FROM prompt_versions "
+                "WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            version_number = int(row[0]) + 1
+            self._conn.execute(
+                "INSERT INTO prompt_versions "
+                "(version_id, task_id, version_number, text, source, note, "
+                " parent_version_id, task_signature, created_at, schema_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                (
+                    version_id, task_id, version_number, text, source, note,
+                    parent_version_id, task_signature,
+                    created_at or _utcnow(),
+                ),
+            )
+            self._conn.commit()
+        return self.get_prompt_version(version_id)
+
+    def get_prompt_version(self, version_id: str) -> Optional[dict]:
+        """Full version row; ``None`` when unknown."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM prompt_versions WHERE version_id = ?", (version_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return self._version_from_row(row)
+
+    def list_prompt_versions(self, task_id: str) -> list[dict]:
+        """All versions of one task, ascending by version_number."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM prompt_versions WHERE task_id = ? "
+                "ORDER BY version_number ASC, rowid ASC",
+                (task_id,),
+            ).fetchall()
+        return [self._version_from_row(row) for row in rows]
+
+    @staticmethod
+    def _version_from_row(row: sqlite3.Row) -> dict:
+        return {
+            "version_id": row["version_id"],
+            "task_id": row["task_id"],
+            "version_number": int(row["version_number"]),
+            "text": row["text"],
+            "source": row["source"],
+            "note": row["note"],
+            "parent_version_id": row["parent_version_id"],
+            "task_signature": row["task_signature"],
+            "created_at": row["created_at"],
+            "schema_version": int(row["schema_version"]),
+        }
+
+    # ------------------------------------------------------------------
+    # Chains (workstream B persistence; table + methods owned by A per §B)
+    # ------------------------------------------------------------------
+    # These five methods implement B's ChainStore protocol (see
+    # gepa_studio/chains/store.py): flat, JSON-serializable dicts, upsert
+    # by chain_id, brief list records, KeyError for unknown ids on
+    # delete/status updates, and HistoryCorruptedError for a damaged
+    # data_json (never a silently emptied chain).
+
+    def save_chain(self, chain_dict: dict) -> None:
+        """Upsert one chain dict (B's ChainStore protocol)."""
+        if not isinstance(chain_dict, dict):
+            raise ValueError("chain_dict must be a dict")
+        chain_id = str(chain_dict.get("chain_id") or "").strip()
+        if not chain_id:
+            raise ValueError("chain_dict must contain a non-empty 'chain_id'")
+        task_id = chain_dict.get("task_id")
+        if task_id is not None and not isinstance(task_id, str):
+            raise ValueError("chain task_id must be a string or None")
+        title = chain_dict.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("chain title must be a string or None")
+        origin = chain_dict.get("origin")
+        if origin is not None and not isinstance(origin, str):
+            raise ValueError("chain origin must be a string or None")
+        status = chain_dict.get("status") or "pending"
+        if not isinstance(status, str):
+            raise ValueError("chain status must be a string")
+        schema_version = chain_dict.get("schema_version")
+        if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+            schema_version = 1
+        now = _utcnow()
+        created_at = chain_dict.get("created_at")
+        data_json = _dump(chain_dict)
+        with self._lock:
+            previous = self._conn.execute(
+                "SELECT created_at FROM chains WHERE chain_id = ?", (chain_id,)
+            ).fetchone()
+            # Same created_at resolution as B's in-memory reference store:
+            # the dict's own value wins, then the stored one, then now.
+            if not isinstance(created_at, str) or not created_at:
+                created_at = previous["created_at"] if previous is not None else now
+            self._conn.execute(
+                "INSERT INTO chains "
+                "(chain_id, task_id, title, origin, status, data_json, "
+                " schema_version, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(chain_id) DO UPDATE SET "
+                "task_id=excluded.task_id, title=excluded.title, "
+                "origin=excluded.origin, status=excluded.status, "
+                "data_json=excluded.data_json, "
+                "schema_version=excluded.schema_version, "
+                "updated_at=excluded.updated_at",
+                (
+                    chain_id, task_id, title, origin, status, data_json,
+                    schema_version, created_at, now,
+                ),
+            )
+            self._conn.commit()
+
+    def get_chain(self, chain_id: str) -> Optional[dict]:
+        """The stored chain dict (column values merged over data_json)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM chains WHERE chain_id = ?", (chain_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        data = _loads_json(
+            row["data_json"], what=f"data of chain '{row['chain_id']}'"
+        )
+        if not isinstance(data, dict):
+            raise HistoryCorruptedError(
+                f"Stored data of chain '{row['chain_id']}' is corrupted "
+                "(expected a JSON object)"
+            )
+        # Authoritative column values win over the stored dict; extra keys
+        # (e.g. "status") are allowed and ignored by Chain.from_dict.
+        data.update({
+            "chain_id": row["chain_id"],
+            "task_id": row["task_id"],
+            "title": row["title"],
+            "origin": row["origin"],
+            "status": row["status"],
+            "schema_version": int(row["schema_version"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        })
+        return data
+
+    def list_chains(self, task_id: Optional[str] = None) -> list[dict]:
+        """BRIEF chain records, newest first; optional task filter."""
+        query = (
+            "SELECT chain_id, task_id, title, origin, status, data_json, "
+            "created_at, updated_at FROM chains"
+        )
+        params: tuple = ()
+        if task_id is not None:
+            query += " WHERE task_id = ?"
+            params = (task_id,)
+        query += " ORDER BY created_at DESC, rowid DESC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        items: list[dict] = []
+        for row in rows:
+            data = _loads_json(
+                row["data_json"], what=f"data of chain '{row['chain_id']}'"
+            )
+            steps = data.get("steps") if isinstance(data, dict) else None
+            items.append({
+                "chain_id": row["chain_id"],
+                "task_id": row["task_id"],
+                "title": row["title"],
+                "origin": row["origin"],
+                "status": row["status"],
+                "steps_count": len(steps) if isinstance(steps, list) else 0,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            })
+        return items
+
+    def delete_chain(self, chain_id: str) -> None:
+        """Delete one chain; unknown id raises KeyError (B's protocol)."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM chains WHERE chain_id = ?", (chain_id,)
+            )
+            self._conn.commit()
+            if cursor.rowcount == 0:
+                raise KeyError(f"Unknown chain_id: {chain_id!r}")
+
+    def update_chain_status(
+        self, chain_id: str, status: str, steps_json: Any,
+        error: Optional[str] = None,
+    ) -> None:
+        """Run-state update (B's protocol): steps/results into data_json.
+
+        Mirrors the in-memory reference store: ``status`` is stringified,
+        ``steps`` is replaced only when ``steps_json`` is not None, ``error``
+        is always set (None clears it), ``updated_at`` is refreshed.
+        """
+        now = _utcnow()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data_json FROM chains WHERE chain_id = ?", (chain_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown chain_id: {chain_id!r}")
+            data = _loads_json(
+                row["data_json"], what=f"data of chain '{chain_id}'"
+            )
+            if not isinstance(data, dict):
+                raise HistoryCorruptedError(
+                    f"Stored data of chain '{chain_id}' is corrupted "
+                    "(expected a JSON object)"
+                )
+            data["status"] = str(status)
+            if steps_json is not None:
+                data["steps"] = steps_json
+            data["error"] = error
+            data["updated_at"] = now
+            self._conn.execute(
+                "UPDATE chains SET status = ?, data_json = ?, updated_at = ? "
+                "WHERE chain_id = ?",
+                (str(status), _dump(data), now, chain_id),
+            )
+            self._conn.commit()

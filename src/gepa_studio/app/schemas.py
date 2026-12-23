@@ -17,6 +17,7 @@ __all__ = [
     "state_to_dict",
     "spec_from_state_dict",
     "classification_from_state_dict",
+    "attach_session",
     "prompt_to_dict",
     "run_to_response",
     "connection_to_dict",
@@ -143,6 +144,28 @@ def classification_to_dict(
 
 
 # ---------------------------------------------------------------------------
+# Session snapshot attachment (workstream A, task A1)
+# ---------------------------------------------------------------------------
+
+def attach_session(payload: dict, service, task_id=None) -> dict:
+    """Add the session snapshot under ``payload["session"]``.
+
+    Workstream A helper for the coordinator's main.py wiring: the endpoints
+    that persist a task state (task submit, answers, prompt generation) call
+    this right before ``history.save_task_snapshot(payload)``, so the stored
+    state_json carries a restorable session snapshot and the task survives
+    an application restart (continue-clarifications flow).
+
+    ``task_id`` defaults to ``payload["task_id"]``. The service must hold
+    the live session (export_session raises KeyError otherwise) — a
+    from-history payload has no live session and must not be re-attached.
+    """
+    resolved = task_id if task_id is not None else payload.get("task_id")
+    payload["session"] = service.export_session(resolved)
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # Rebuilding domain objects from the serialized state (for run threads)
 # ---------------------------------------------------------------------------
 
@@ -261,6 +284,13 @@ def run_to_response(run: dict) -> dict:
         "claim_note": result.get("claim_note", ""),
         "error": run.get("error"),
         "cost": cost,
+        # Prompt-version binding (workstream A, task A2): runs stored before
+        # versioning carry their prompt text directly and have no version —
+        # an honest "legacy" marker, never a silent rewrite of history.
+        "prompt_version_id": (run.get("params") or {}).get("prompt_version_id"),
+        "prompt_version_legacy": (
+            run.get("params") or {}
+        ).get("prompt_version_id") is None,
     }
 
 

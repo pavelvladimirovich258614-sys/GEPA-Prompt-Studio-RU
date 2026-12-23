@@ -29,6 +29,7 @@ runtime classes (string annotations would degrade them to query params).
 """
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -48,6 +49,8 @@ from gepa_studio.secrets import SecretStore, default_secret_store
 from gepa_studio.storage import HistoryStore, UnsupportedExportFormat, export_run
 from gepa_studio.strategies import STRATEGIES, StrategyLevel
 from gepa_studio.task import TaskPreparationService, TaskSpecError
+from gepa_studio.task.service import TaskPreparationError
+from gepa_studio.task.spec import requirements_signature
 from gepa_studio.pricing import CostTracker
 from gepa_studio.types import AuthType, BudgetConfig
 
@@ -64,6 +67,7 @@ from .runs import (
     RunManager,
 )
 from .schemas import (
+    attach_session,
     classification_from_state_dict,
     connection_to_dict,
     prompt_to_dict,
@@ -172,9 +176,15 @@ class AppContext:
         connections: ConnectionStore,
         model_registry: ModelRegistry,
         runs: RunManager,
+        allow_live: bool = False,
+        provider_transport_factory: Optional[Callable[[], Any]] = None,
     ):
         self.data_dir = data_dir
         self.demo_mode = demo_mode
+        # Live-call gate: OFF by default; enabling is an explicit owner
+        # decision (--enable-live / GEPA_STUDIO_ENABLE_LIVE=1).
+        self.allow_live = allow_live
+        self.provider_transport_factory = provider_transport_factory
         self.port = port
         self.tasks = tasks
         self.history = history
@@ -201,8 +211,17 @@ def create_app(
     port: int = 8765,
     secret_store: Optional[SecretStore] = None,
     runner_factory: Optional[Callable[..., Any]] = None,
+    allow_live: bool | None = None,
+    provider_transport_factory: Optional[Callable[[], Any]] = None,
 ) -> FastAPI:
-    """Build the FastAPI application with its AppContext."""
+    """Build the FastAPI application with its AppContext.
+
+    ``allow_live`` gates real provider calls: default OFF; enabling is an
+    explicit owner decision (--enable-live / GEPA_STUDIO_ENABLE_LIVE=1).
+    Adding an API key never enables spending by itself.
+    ``provider_transport_factory`` builds test transports (MockTransport)
+    for the prepared cloud path.
+    """
     resolved_dir = Path(data_dir) if data_dir is not None else default_data_dir()
     resolved_dir.mkdir(parents=True, exist_ok=True)
     history = HistoryStore(resolved_dir / "studio.db")
@@ -230,6 +249,8 @@ def create_app(
         connections=connections,
         model_registry=model_registry,
         runs=run_manager,
+        allow_live=allow_live,
+        provider_transport_factory=provider_transport_factory,
     )
 
     app = FastAPI(
@@ -244,9 +265,13 @@ def create_app(
     # Manual model management routes (stabilization block): implemented in
     # models_api.py against the existing ModelRegistry; registered after the
     # context is set so endpoints always see it. (Coordinator integration.)
+    from .chains_api import register as register_chains_routes
     from .models_api import register_models_routes
+    from .sessions_api import register as register_sessions_routes
 
     register_models_routes(app)
+    register_sessions_routes(app)
+    register_chains_routes(app)
 
     # ------------------------------------------------------------------
     # Local CSRF protection: origin check + X-Studio-Request header
@@ -320,7 +345,10 @@ def create_app(
             "app": "GEPA-Prompt-Studio-RU",
             "version": gepa_studio.__version__,
             "demo_mode": ctx.demo_mode,
-            "live_calls_enabled": False,
+            # Honest gate state: live calls are forbidden by default; enabling
+        # is an explicit owner decision (--enable-live or GEPA_STUDIO_ENABLE_LIVE=1);
+        # adding an API key never enables spending by itself.
+        "live_calls_enabled": bool(ctx.allow_live),
             "active_run": ctx.runs.active_run(),
         }
 
@@ -402,6 +430,7 @@ def create_app(
         payload = state_to_dict(state)
         payload["from_history"] = False
         payload["seed_prompt"] = ctx.seed_prompts.get(state.task_id)
+        attach_session(payload, ctx.tasks, state.task_id)
         ctx.history.save_task_snapshot(payload)
         return payload
 
@@ -419,6 +448,24 @@ def create_app(
             }
             for item in items
         ]}
+
+    def _ensure_live_state(ctx: AppContext, task_id: str):
+        """Return (state, session_error): restore session from history if needed."""
+        try:
+            return ctx.tasks.get(task_id), None
+        except KeyError:
+            pass
+        row = ctx.history.get_task(task_id)
+        if row is None:
+            return None, None
+        session = (row.get("state") or {}).get("session")
+        if not session:
+            return None, None
+        try:
+            ctx.tasks.restore_session(session, task_id=task_id)
+        except TaskPreparationError as exc:
+            return None, f"Снимок сессии повреждён, продолжение недоступно: {exc}"
+        return ctx.tasks.get(task_id), None
 
     def _live_state(ctx: AppContext, task_id: str):
         try:
@@ -443,15 +490,19 @@ def create_app(
     @app.get("/api/tasks/{task_id}")
     def api_get_task(task_id: str, request: Request):
         ctx: AppContext = request.app.state.context
-        state = _live_state(ctx, task_id)
+        state, session_error = _ensure_live_state(ctx, task_id)
         if state is not None:
             payload = state_to_dict(state)
             payload["from_history"] = False
             payload["seed_prompt"] = ctx.seed_prompts.get(task_id)
+            attach_session(payload, ctx.tasks, task_id)
+            ctx.history.save_task_snapshot(payload)
             return payload
         stored = _state_payload_from_history(ctx, task_id)
         if stored is None:
             raise HTTPException(status_code=404, detail="Задача не найдена.")
+        if session_error:
+            stored["session_error"] = session_error
         return stored
 
     class AnswersBody(BaseModel):
@@ -460,6 +511,9 @@ def create_app(
     @app.post("/api/tasks/{task_id}/answers")
     def api_answer_task(task_id: str, body: AnswersBody, request: Request):
         ctx: AppContext = request.app.state.context
+        _restored_state, session_error = _ensure_live_state(ctx, task_id)
+        if session_error:
+            raise HTTPException(status_code=409, detail=session_error)
         try:
             state = ctx.tasks.answer(task_id, body.answers)
         except KeyError:
@@ -472,6 +526,7 @@ def create_app(
         payload = state_to_dict(state)
         payload["from_history"] = False
         payload["seed_prompt"] = ctx.seed_prompts.get(task_id)
+        attach_session(payload, ctx.tasks, task_id)
         ctx.history.save_task_snapshot(payload)
         return payload
 
@@ -503,10 +558,23 @@ def create_app(
                 + (state.status_note or "Ответьте на обязательные вопросы.")
             ))
         prompt_payload = _generate_template_prompt(state, body.allow_not_ready)
+        # A generated prompt becomes an immutable version (source=template);
+        # runs reference versions instead of loose text.
+        _version = ctx.history.save_prompt_version(
+            task_id,
+            prompt_payload.get("prompt_text", ""),
+            source="template",
+            note="Сгенерирован шаблонным генератором",
+            task_signature=requirements_signature(state.spec),
+        )
+        prompt_payload = dict(prompt_payload)
+        prompt_payload["version_id"] = _version["version_id"]
+        prompt_payload["version_number"] = _version["version_number"]
         ctx.seed_prompts[task_id] = prompt_payload
         payload = state_to_dict(state)
         payload["from_history"] = False
         payload["seed_prompt"] = prompt_payload
+        attach_session(payload, ctx.tasks, task_id)
         ctx.history.save_task_snapshot(payload)
         return prompt_payload
 

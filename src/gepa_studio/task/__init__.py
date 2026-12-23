@@ -59,6 +59,7 @@ from .clarify import (
     is_decline,
 )
 from .service import (
+    TaskPreparationError,
     TaskPreparationService,
     TaskPreparationState,
     TaskPreparationStatus,
@@ -80,5 +81,5 @@ __all__ = [
     "CATEGORY_FIELD", "DECLINE_MARKERS", "ClarificationEngine",
     "ClarificationQuestion", "is_decline",
     # service
-    "TaskPreparationService", "TaskPreparationState", "TaskPreparationStatus",
+    "TaskPreparationError", "TaskPreparationService", "TaskPreparationState", "TaskPreparationStatus",
 ]
