@@ -12,10 +12,15 @@
 ## Продолжение работы (следующая сессия)
 
 1. **Блокер: внешний HTTPS (`gepa-studio.cc.cd`).** На сервере нет nginx/certbot,
-   у `botdeploy` нет root. Владельцу нужно выполнить один раз root-шаг из
-   `docs/SERVER_DEPLOY.md` («Reverse proxy и HTTPS») — поставить `nginx` +
-   `certbot`, включить `scripts/server/nginx-gepa-studio.conf`, получить
-   сертификат. Приложение к этому готово (`--public-url https://gepa-studio.cc.cd`,
+   у `botdeploy` нет root. Подготовлен идемпотентный root-скрипт
+   `scripts/server/setup_https_root.sh` (доработан: жёсткое исключение служб
+   Ермеса — read-only проверки до установки, установка только новых пакетов
+   `--no-upgrade`, deploy-hook и `certbot renew --dry-run` ограничены только
+   сертификатом `gepa-studio.cc.cd`, откат — только файлов конфигурации).
+   Владельцу нужно один раз запустить его из административной консоли
+   хостинга (команда — в `docs/SERVER_DEPLOY.md`, раздел «Reverse proxy и
+   HTTPS»). После запуска — внешняя приёмка и обновление этой точки.
+   Приложение к шагу готово (`--public-url https://gepa-studio.cc.cd`,
    Host/Origin защиты включены, cookie Secure при `X-Forwarded-Proto: https`).
 2. Первый вход владельца: пользователь `owner`, пароль — в
    `~/gepa-studio/initial-password.txt` на сервере (0600). Сменить пароль после
