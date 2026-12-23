@@ -207,6 +207,30 @@ main.container {
   font-size: 14px;
 }
 
+.banner-warn {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+  border-radius: var(--radius);
+  padding: 11px 14px;
+  margin-top: 14px;
+  font-size: 14px;
+}
+
+.header-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Горизонтальный скролл таблиц и широких блоков (узкий экран). */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .notice {
   border-radius: var(--radius);
   padding: 10px 14px;
@@ -885,6 +909,66 @@ textarea.input {
   gap: 12px;
 }
 
+/* ---------- 14б. Версии промпта и цепочки ---------- */
+
+.wrap-text {
+  overflow-wrap: anywhere;
+}
+
+.version-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.version-pick-label {
+  font-weight: 600;
+}
+
+.compare-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: 1fr;
+  margin: 10px 0;
+}
+
+.diff-block {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  max-height: 420px;
+  overflow: auto;
+  min-width: 0;
+}
+
+.diff-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.diff-removed {
+  background: var(--err-bg);
+  color: var(--err);
+}
+
+.diff-added {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.chain-step {
+  width: 100%;
+}
+
+.chain-result {
+  margin-top: 8px;
+}
+
 /* ---------- 15. Empty state, spinner ---------- */
 
 .empty-state {
@@ -932,6 +1016,10 @@ textarea.input {
   .form-grid {
     grid-template-columns: 1fr 1fr;
   }
+
+  .compare-grid {
+    grid-template-columns: 1fr 1fr;
+  }
 }
 
 @media (max-width: 520px) {
@@ -952,6 +1040,21 @@ textarea.input {
     min-width: 0;
     width: 100%;
   }
+
+  .row-gap .btn,
+  .run-actions .btn {
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+  }
+
+  .data-table {
+    font-size: 13px;
+  }
+
+  .compare-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 380px) {
@@ -961,6 +1064,27 @@ textarea.input {
 
   .card {
     padding: 12px;
+  }
+
+  .row-gap,
+  .run-actions {
+    gap: 6px;
+  }
+
+  .row-gap .btn,
+  .run-actions .btn,
+  .field-check label {
+    width: 100%;
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .table-wrap .data-table {
+    min-width: 480px;
+  }
+
+  .diff-block {
+    max-height: 300px;
   }
 }
 
