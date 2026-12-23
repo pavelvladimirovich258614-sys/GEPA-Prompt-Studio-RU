@@ -1,0 +1,245 @@
+"""
+Автономные тесты статического интерфейса (роль C).
+
+Проверяют файлы src/gepa_studio/app/static/ (index.html, styles.css, app.js)
+без запуска сервера и без браузера:
+
+- файлы существуют, читаются как UTF-8, не пустые;
+- в index.html есть русские заголовки всех 4 разделов и hash-навигация;
+- app.js ставит заголовок X-Studio-Request и не использует localStorage;
+- нет внешних ресурсов (http/https в src/href index.html и в app.js);
+- отключённые (disabled) кнопки живых проверок с русским объяснением;
+- ключевые русские надписи;
+- базовая доступность: lang="ru", labels у полей, aria-live, skip-link;
+- спокойная тема: акцент #8b5cf6, медиазапросы, focus-visible, reduced motion.
+
+Запуск: .venv/scripts/python.exe -m pytest tests/test_static_ui.py -q -p no:cacheprovider
+"""
+
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+STATIC_DIR = PROJECT_ROOT / "src" / "gepa_studio" / "app" / "static"
+
+REQUIRED_FILES = ("index.html", "styles.css", "app.js")
+
+SECTION_HEADINGS = (
+    "Новая задача",
+    "Промпт и эксперимент",
+    "История",
+    "ИИ-провайдеры и модели",
+)
+
+SECTION_ANCHORS = ("#new", "#prompt", "#history", "#providers")
+
+# Ключевые русские надписи (в статике index.html или в динамике app.js).
+KEY_UI_STRINGS = (
+    # «Новая задача»
+    "Отправить на анализ",
+    "Ответить",
+    "Не знаю",
+    "К промпту",
+    "предположение анализатора",
+    # «Промпт и эксперимент»
+    "Сгенерировать промпт",
+    "Исходный (seed) промпт",
+    "Запустить эксперимент",
+    "Остановить",
+    "Скопировать",
+    "цена неизвестна",
+    "гарантированного жёсткого лимита нет",
+    # «История»
+    "Пока нет задач",
+    "Пока нет запусков",
+    # «ИИ-провайдеры и модели»
+    "Проверить подключение",
+    "Получить модели",
+    "Добавить подключение",
+    "Сменить ключ",
+    "В каталоге",
+    "Живые проверки отключены до отдельного решения владельца",
+    # деморежим и честность
+    "ДЕМОНСТРАЦИОННЫЙ РЕЖИМ",
+    "ДЕМО",
+    "Экспорт результата",
+    # состояния
+    "Загрузка…",
+)
+
+# src/href-атрибуты index.html: только относительные адреса.
+HTML_ATTR_RE = r'(?:src|href)\s*=\s*["\']([^"\']*)["\']'
+
+
+def _read(name: str) -> str:
+    return (STATIC_DIR / name).read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def html() -> str:
+    return _read("index.html")
+
+
+@pytest.fixture(scope="module")
+def js() -> str:
+    return _read("app.js")
+
+
+@pytest.fixture(scope="module")
+def css() -> str:
+    return _read("styles.css")
+
+
+class TestFilesExistAndUtf8:
+    @pytest.mark.parametrize("name", REQUIRED_FILES)
+    def test_file_exists_and_decodes_as_utf8(self, name):
+        path = STATIC_DIR / name
+        assert path.is_file(), f"отсутствует файл {name}"
+        raw = path.read_bytes()
+        assert raw, f"файл {name} пуст"
+        text = raw.decode("utf-8")  # упадёт, если файл не в UTF-8
+        assert "\ufffd" not in text, f"в {name} есть повреждённые символы UTF-8"
+
+    def test_index_html_contains_cyrillic(self, html):
+        assert any("\u0400" <= ch <= "\u04ff" for ch in html)
+
+    def test_app_js_contains_cyrillic(self, js):
+        assert any("\u0400" <= ch <= "\u04ff" for ch in js)
+
+    def test_local_refs_point_to_existing_files(self, html):
+        import re
+
+        for url in re.findall(HTML_ATTR_RE, html):
+            if url.startswith(("#", "data:")):
+                continue
+            target = url.split("#")[0].split("?")[0]
+            if not target:
+                continue
+            assert (STATIC_DIR / target).is_file(), f"локальная ссылка {url} не существует"
+
+
+class TestSections:
+    def test_four_russian_section_headings_in_html(self, html):
+        missing = [heading for heading in SECTION_HEADINGS if heading not in html]
+        assert missing == [], f"нет заголовков разделов: {missing}"
+
+    def test_hash_navigation_links(self, html):
+        missing = [anchor for anchor in SECTION_ANCHORS if f'href="{anchor}"' not in html]
+        assert missing == [], f"нет hash-ссылок навигации: {missing}"
+
+    def test_document_lang_is_russian(self, html):
+        assert 'lang="ru"' in html
+
+    def test_charset_utf8_declared(self, html):
+        assert 'charset="utf-8"' in html.lower()
+
+
+class TestSecurityAndLocalOnly:
+    def test_app_js_sets_x_studio_request_header(self, js):
+        assert "X-Studio-Request" in js
+
+    def test_app_js_marks_mutating_methods(self, js):
+        for method in ("POST", "PATCH", "DELETE"):
+            assert f"'{method}'" in js, f"изменяющий метод {method} не обрабатывается"
+
+    def test_app_js_has_no_localstorage(self, js):
+        assert "localStorage" not in js
+        assert "sessionStorage" not in js
+
+    def test_html_has_no_external_src_href(self, html):
+        import re
+
+        for url in re.findall(HTML_ATTR_RE, html):
+            assert not url.lower().startswith(("http://", "https://", "//")), f"внешний ресурс: {url}"
+
+    def test_app_js_has_no_external_urls(self, js):
+        assert "http://" not in js
+        assert "https://" not in js
+
+    def test_app_js_has_no_innerhtml(self, js):
+        # DOM строится только через textContent/replaceChildren — без внедрения разметки.
+        assert "innerHTML" not in js
+        assert "insertAdjacentHTML" not in js
+        assert "document.write" not in js
+
+
+class TestDisabledLiveChecks:
+    def test_disabled_buttons_and_explanation_present(self, html, js):
+        combined = html + js
+        assert "Проверить подключение" in combined
+        assert "Получить модели" in combined
+        assert "Живые проверки отключены до отдельного решения владельца" in combined
+
+    def test_buttons_are_created_disabled_in_app_js(self, js):
+        assert "disabled: true" in js
+
+    def test_static_info_box_in_html(self, html):
+        assert "Живые проверки отключены" in html
+
+
+class TestKeyRussianStrings:
+    def test_key_labels_present(self, html, js):
+        combined = html + js
+        missing = [text for text in KEY_UI_STRINGS if text not in combined]
+        assert missing == [], f"нет ключевых русских надписей: {missing}"
+
+    def test_modes_described_in_russian(self, js):
+        for mode in ("QUICK", "PRO", "DEEP"):
+            assert f"'{mode}'" in js
+
+    def test_poll_interval_about_one_second(self, js):
+        assert "POLL_INTERVAL_MS" in js
+        assert "1000" in js
+
+    def test_export_links_for_three_formats(self, js):
+        assert "/export?format=" in js
+        for fmt in ("md", "json", "txt"):
+            assert f"'{fmt}'" in js
+
+
+class TestAccessibility:
+    def test_every_static_control_has_label(self, html):
+        import re
+
+        control_ids = re.findall(
+            r'<(?:input|select|textarea)[^>]*\bid="([^"]+)"', html
+        )
+        assert control_ids, "в index.html нет полей с id"
+        missing = [cid for cid in control_ids if f'for="{cid}"' not in html]
+        assert missing == [], f"поля без label: {missing}"
+
+    def test_aria_live_regions(self, html):
+        assert "aria-live" in html
+
+    def test_role_alert_for_errors(self, html):
+        assert 'role="alert"' in html
+
+    def test_skip_link(self, html):
+        assert "Перейти к содержимому" in html
+
+    def test_noscript_fallback(self, html):
+        assert "<noscript>" in html
+
+
+class TestStyles:
+    def test_gepa_accent_color(self, css):
+        assert "#8b5cf6" in css.lower()
+
+    def test_no_external_imports_or_fonts(self, css):
+        low = css.lower()
+        assert "@import" not in low
+        assert "url(" not in low
+        assert "@" + "font-face" not in low
+
+    def test_responsive_media_queries(self, css):
+        assert "@media" in css
+
+    def test_focus_visible_styling(self, css):
+        assert ":focus-visible" in css
+
+    def test_reduced_motion_respected(self, css):
+        assert "prefers-reduced-motion" in css
+
+    def test_hidden_attribute_enforced(self, css):
+        assert "[hidden]" in css

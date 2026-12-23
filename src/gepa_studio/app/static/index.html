@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="GEPA Prompt Studio — локальная студия промптов: подготовка задачи, генерация промпта, эксперименты, история и подключения ИИ-провайдеров.">
+  <title>GEPA Prompt Studio — студия промптов</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к содержимому</a>
+
+  <header class="app-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">G</span>
+        <span class="brand-text">
+          <strong>GEPA Prompt Studio</strong>
+          <span class="brand-sub">локальная студия промптов</span>
+        </span>
+      </div>
+      <nav class="app-nav" aria-label="Разделы приложения">
+        <a href="#new" data-nav-link="new">Новая задача</a>
+        <a href="#prompt" data-nav-link="prompt">Промпт и эксперимент</a>
+        <a href="#history" data-nav-link="history">История</a>
+        <a href="#providers" data-nav-link="providers">ИИ-провайдеры и модели</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="container">
+    <div id="demo-banner" class="banner-demo" role="note" hidden>
+      <strong>ДЕМОНСТРАЦИОННЫЙ РЕЖИМ:</strong> модели подменены, результаты не подтверждают качество реальных моделей.
+    </div>
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <main id="main" class="container">
+    <noscript>
+      <div class="error-box">Для работы студии нужен включённый JavaScript: интерфейс общается с локальным сервером приложения.</div>
+    </noscript>
+
+    <!-- ================= Раздел 1: Новая задача ================= -->
+    <section id="section-new" class="app-section" aria-labelledby="title-new">
+      <h2 id="title-new">Новая задача</h2>
+      <p class="section-lead">Опишите, какой промпт вам нужен. Локальный анализатор разберёт запрос, отделит факты от предположений и задаст уточняющие вопросы. Ничего не отправляется в интернет.</p>
+
+      <div class="card">
+        <h3>Запрос</h3>
+        <div class="field">
+          <label for="request-text">Опишите задачу для промпта</label>
+          <textarea id="request-text" class="input" rows="6"
+            placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и абзацами"></textarea>
+          <p class="field-hint">Подсказка: Ctrl+Enter — отправить на анализ.</p>
+        </div>
+
+        <div class="field">
+          <label for="analysis-kind">Вид анализа</label>
+          <select id="analysis-kind" class="input">
+            <option value="rule" selected>Правило-анализатор (офлайн, без моделей)</option>
+          </select>
+        </div>
+
+        <div class="examples">
+          <p class="examples-title" id="examples-title">Или начните с примера:</p>
+          <div id="examples-list" class="chips" aria-labelledby="examples-title"></div>
+        </div>
+
+        <button id="btn-submit-task" class="btn btn-primary" type="button">Отправить на анализ</button>
+        <div id="new-error" class="error-box" role="alert" hidden></div>
+      </div>
+
+      <div id="task-state" aria-live="polite"></div>
+    </section>
+
+    <!-- ================= Раздел 2: Промпт и эксперимент ================= -->
+    <section id="section-prompt" class="app-section" aria-labelledby="title-prompt" hidden>
+      <h2 id="title-prompt">Промпт и эксперимент</h2>
+      <p class="section-lead">Выберите задачу, сгенерируйте исходный (seed) промпт, затем при желании запустите эксперимент с честной, прозрачной оценкой результата.</p>
+
+      <div class="card">
+        <h3>Задача</h3>
+        <div class="field">
+          <label for="task-select">Задача из истории</label>
+          <select id="task-select" class="input">
+            <option value="">Загрузка…</option>
+          </select>
+        </div>
+        <div class="row-gap">
+          <button id="btn-refresh-tasks" class="btn btn-ghost btn-small" type="button">Обновить список задач</button>
+        </div>
+        <p id="prompt-task-hint" class="muted small" hidden></p>
+      </div>
+
+      <div class="card">
+        <h3>Исходный (seed) промпт</h3>
+        <p class="muted small">Seed-промпт — отправная точка эксперимента. Он создаётся по подтверждённым фактам задачи; предположения анализатора помечаются отдельно.</p>
+        <div class="field">
+          <label for="generator-kind">Способ генерации</label>
+          <select id="generator-kind" class="input">
+            <option value="template" selected>Шаблонный — офлайн, детерминированный, без моделей</option>
+            <option value="provider">Модельный — требуется подключённый провайдер</option>
+          </select>
+        </div>
+        <div class="field-check">
+          <input type="checkbox" id="allow-not-ready">
+          <label for="allow-not-ready">Разрешить генерацию для неготовой задачи</label>
+        </div>
+        <p class="field-hint">Это явное решение пользователя: результат будет помечен предупреждениями, данных может не хватать. По умолчанию генерация требует готовой задачи.</p>
+        <div class="row-gap">
+          <button id="btn-generate" class="btn btn-primary" type="button">Сгенерировать промпт</button>
+        </div>
+        <div id="prompt-error" class="error-box" role="alert" hidden></div>
+        <div id="prompt-output" aria-live="polite"></div>
+      </div>
+
+      <div class="card">
+        <h3>Эксперимент</h3>
+        <div id="modes-list" class="modes"></div>
+        <div id="active-run-note" class="info-box" hidden></div>
+
+        <h4>Предварительная оценка бюджета</h4>
+        <p class="muted small">Показывается перед запуском: модели, цены, лимиты. Помните: гарантированного жёсткого лимита нет — реальный расход зависит от хода эксперимента.</p>
+        <div class="row-gap">
+          <button id="btn-preview" class="btn btn-ghost btn-small" type="button">Показать оценку бюджета</button>
+        </div>
+        <div id="budget-preview" aria-live="polite"></div>
+
+        <div id="confirm-row" class="field-check confirm-row" hidden>
+          <input type="checkbox" id="confirm-paid">
+          <label for="confirm-paid">Подтверждаю запуск: на подключениях с платными или неизвестными ценами расход средств возможен</label>
+        </div>
+
+        <div class="run-actions">
+          <button id="btn-launch" class="btn btn-primary" type="button" disabled>Запустить эксперимент</button>
+          <button id="btn-stop" class="btn btn-danger" type="button" disabled>Остановить</button>
+        </div>
+        <p id="launch-hint" class="muted small">Сначала сгенерируйте промпт: он станет исходным (seed) для эксперимента.</p>
+        <div id="run-progress" class="run-progress" role="status" aria-live="polite"></div>
+        <div id="run-result" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- ================= Раздел 3: История ================= -->
+    <section id="section-history" class="app-section" aria-labelledby="title-history" hidden>
+      <h2 id="title-history">История</h2>
+      <p class="section-lead">Задачи, запуски экспериментов, версии промптов (кандидаты) и их оценки — всё сохраняется локально.</p>
+
+      <div class="card">
+        <div class="toolbar">
+          <div class="field field-inline">
+            <label for="history-task-filter">Фильтр запусков по задаче</label>
+            <select id="history-task-filter" class="input">
+              <option value="">Все задачи</option>
+            </select>
+          </div>
+          <button id="btn-refresh-history" class="btn btn-ghost btn-small" type="button">Обновить</button>
+        </div>
+
+        <div class="history-columns">
+          <div>
+            <h3>Задачи</h3>
+            <div id="history-tasks" aria-live="polite"></div>
+          </div>
+          <div>
+            <h3>Запуски экспериментов</h3>
+            <div id="history-runs" aria-live="polite"></div>
+          </div>
+        </div>
+        <div id="history-details" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- ================= Раздел 4: ИИ-провайдеры и модели ================= -->
+    <section id="section-providers" class="app-section" aria-labelledby="title-providers" hidden>
+      <h2 id="title-providers">ИИ-провайдеры и модели</h2>
+      <p class="section-lead">Каталог провайдеров и ваши локальные подключения. Ключи хранятся только в защищённом хранилище приложения на этом компьютере и никогда не возвращаются в интерфейс.</p>
+
+      <div class="info-box">
+        <strong>Живые проверки отключены до отдельного решения владельца.</strong>
+        Поэтому кнопки «Проверить подключение» и «Получить модели» выключены: никаких запросов к провайдерам интерфейс не отправляет. Ключи можно добавить и изменить — это локальное сохранение, а не сетевой вызов.
+      </div>
+
+      <details class="card form-card" id="connection-form-card">
+        <summary>Добавить подключение</summary>
+        <form id="connection-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="conn-name">Название подключения</label>
+              <input id="conn-name" class="input" type="text" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="conn-provider">Провайдер (из каталога)</label>
+              <input id="conn-provider" class="input" type="text" list="provider-names" autocomplete="off">
+              <datalist id="provider-names"></datalist>
+            </div>
+            <div class="field">
+              <label for="conn-base-url">Base URL (адрес API)</label>
+              <input id="conn-base-url" class="input" type="text" autocomplete="off">
+              <p class="field-hint">Адрес API провайдера, который вы используете.</p>
+            </div>
+            <div class="field">
+              <label for="conn-default-model">Model ID по умолчанию</label>
+              <input id="conn-default-model" class="input" type="text" autocomplete="off">
+              <p class="field-hint">Идентификатор модели, например mistral-large-latest (не переводится).</p>
+            </div>
+            <div class="field">
+              <label for="conn-auth-type">Тип авторизации</label>
+              <select id="conn-auth-type" class="input">
+                <option value="bearer" selected>Bearer-токен (заголовок Authorization)</option>
+                <option value="x-api-key">Заголовок x-api-key</option>
+                <option value="custom_header">Особый секретный заголовок</option>
+                <option value="none">Без авторизации</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="conn-api-key">API-ключ (необязательно)</label>
+              <input id="conn-api-key" class="input" type="password" autocomplete="new-password">
+              <p class="field-hint">Отправляется один раз в локальное приложение и не сохраняется в браузере.</p>
+            </div>
+            <div class="field">
+              <label for="conn-secret-headers">Секретные заголовки (необязательно)</label>
+              <textarea id="conn-secret-headers" class="input" rows="2" placeholder="По одному в строке: Имя: значение"></textarea>
+              <p class="field-hint">Уйдут в защищённое хранилище, в конфиге останется только ссылка.</p>
+            </div>
+            <div class="field">
+              <label for="conn-safe-headers">Обычные заголовки (необязательно)</label>
+              <textarea id="conn-safe-headers" class="input" rows="2" placeholder="По одному в строке: Имя: значение"></textarea>
+            </div>
+            <div class="field">
+              <label for="conn-max-cost">Лимит стоимости, $ (необязательно)</label>
+              <input id="conn-max-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal">
+            </div>
+            <div class="field">
+              <label for="conn-max-calls">Лимит вызовов (необязательно)</label>
+              <input id="conn-max-calls" class="input" type="number" min="0" step="1" inputmode="numeric">
+            </div>
+            <div class="field">
+              <label for="conn-price-in">Цена входных токенов, $ за 1 млн (необязательно)</label>
+              <input id="conn-price-in" class="input" type="number" min="0" step="0.0001" inputmode="decimal">
+              <p class="field-hint">Заявленная цена: без неё вызовы блокируются политикой неизвестных цен.</p>
+            </div>
+            <div class="field">
+              <label for="conn-price-out">Цена выходных токенов, $ за 1 млн (необязательно)</label>
+              <input id="conn-price-out" class="input" type="number" min="0" step="0.0001" inputmode="decimal">
+            </div>
+          </div>
+          <div class="row-gap">
+            <button class="btn btn-primary" type="submit">Добавить подключение</button>
+            <button class="btn btn-ghost" type="button" id="btn-reset-connection-form">Очистить форму</button>
+          </div>
+          <div id="connection-form-status" role="status" aria-live="polite"></div>
+        </form>
+      </details>
+
+      <h3 class="block-title">Каталог провайдеров</h3>
+      <p class="muted small">«В каталоге» означает только наличие провайдера в справочнике приложения — это ещё не рабочая проверенная интеграция.</p>
+      <div id="providers-catalog" class="grid-cards"></div>
+
+      <h3 class="block-title">Ваши подключения</h3>
+      <div id="connections-list" class="connections"></div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container">
+      <p>GEPA Prompt Studio — локальное приложение. Задачи, результаты и ключи не покидают ваш компьютер.</p>
+      <p id="app-version" class="muted small"></p>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>
