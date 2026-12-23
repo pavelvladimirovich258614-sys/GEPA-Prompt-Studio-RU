@@ -6,7 +6,7 @@
 
 **Владелец:** Павел Новопольцев
 **Рабочая директория:** `D:\GEPA-Prompt-Studio-RU`
-**Текущий этап:** ЭТАП 2 (Provider Manager + мультимодальная архитектура)
+**Текущий этап:** ЭТАП 3.1 завершён (подготовка и уточнение задачи); ЭТАП 2 принят архитектором
 
 ---
 
@@ -81,8 +81,8 @@
 D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение (не коммитить)
 ├── docs\                   # Документация (вкл. research/ — сырые материалы)
-├── src\gepa_studio\        # Код студии: Provider Manager, профили, стратегии
-├── tests\                  # Тесты (pytest, 296 шт.; conftest блокирует внешнюю сеть)
+├── src\gepa_studio\        # Код студии: Provider Manager, подготовка задачи, профили, стратегии
+├── tests\                  # Тесты (pytest, 357 шт.; conftest блокирует внешнюю сеть)
 ├── gepa-official\          # Клон GEPA для изучения (не коммитить)
 ├── .env.example            # Шаблон переменных окружения
 ├── .gitignore
@@ -139,6 +139,7 @@ mock = MockProvider(response_text="...", fail_with="rate_limit")  # инъекц
 - `gepa_studio.providers.mock` — MockProvider (детერმинированный, инъекция ошибок)
 - `gepa_studio.pricing` — CostTracker (RLock, preflight+резервирование, unknown-cost block, attempts)
 - `gepa_studio.gepa_bridge` — GepaReflectionLM / GepaTaskLM (протоколы GEPA)
+- `gepa_studio.task` — ЭТАП 3.1: TaskSpec (факты/предположения РАЗДЕЛЬНО), RuleIntentAnalyzer (без придумывания, с evidence) + ProviderTaskAnalyzer (модельный анализ через переданный провайдер, строгий JSON, ошибки → AnalysisError), RuleTaskClassifier (каталог 22+2 категорий, multi-label/ambiguous/unknown), ClarificationEngine (обязательные/необязательные вопросы, без повторов, «не знаю» = declined), TaskPreparationService (статусы needs_clarification/ready/analysis_failed; модельные значения — только предположения; скрытых облачных вызовов нет)
 - `gepa_studio.profiles` — ModelProfileRegistry + 7 STUB-профилей
 - `gepa_studio.strategies` — QUICK/PRO/DEEP с правилами заявлений об улучшении
 
@@ -246,7 +247,7 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **296 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
+Ожидаемый результат: **357 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2, 61 — ЭТАП 3.1). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
 
 ---
 
@@ -266,9 +267,11 @@ cd D:\GEPA-Prompt-Studio-RU
 
 ---
 
-## Следующий шаг (завершение ЭТАПА 2 → ЭТАП 3)
+## Следующий шаг (ЭТАП 3.2+ — только после согласования владельца)
+
+ЭТАП 3.1 (подготовка и уточнение задачи) завершён и проверен автономно — см. docs/STAGE_03_1_REPORT.md.
 
 1. Владелец выбирает первого облачного провайдера и сам добавляет ключ в `.env`
-2. Провести минимальный живой тест GEPA (max_metric_calls=10, лимиты стоимости/токенов/времени)
+2. Провести минимальный живой тест GEPA (max_metric_calls=10, лимиты стоимости/токенов/времени) — после реализации UI-раздела «ИИ-провайдеры и модели»
 3. Перевести выбранные профили моделей из STUB в DOCUMENTED (сверка с документацией)
-4. ЭТАП 3: Intent Analyzer, Task Classifier, Clarification Engine, Prompt Generator, Task Decomposer, Evaluation Engine, Prompt Storage
+4. ЭТАП 3.2 (по согласованию): Prompt Generator (seed-промпты из подготовленной задачи), далее Task Decomposer, Evaluation Engine, Prompt Storage
