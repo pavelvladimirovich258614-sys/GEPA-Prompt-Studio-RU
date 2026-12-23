@@ -111,12 +111,35 @@ class ValidateBody(BaseModel):
     model_config = {"extra": "forbid"}
 
 
-class ChainRunStubBody(BaseModel):
-    """Placeholder body of POST /api/chains/{id}/runs (coordinator wires the
-    real one: mode CHAIN, providers, budget, confirm — §C2). Extra fields
-    are tolerated (ignored) so the future body shape reaches the stub."""
+class ChainBudgetBody(BaseModel):
+    max_cost_usd: Optional[float] = None
+    max_calls: Optional[int] = None
+    max_metric_calls: Optional[int] = None
+
+    model_config = {"extra": "forbid"}
+
+
+class ChainRunBody(BaseModel):
+    """Body of POST /api/chains/{id}/runs.
+
+    selection: {role: {connection_id, model_id}} — the default TASK role for
+    steps without their own model_selector; providers is the legacy
+    connection-only form (demo selectors work in demo mode).
+    """
 
     mode: str = "CHAIN"
+    selection: Optional[dict[str, dict]] = None
+    providers: dict[str, str] = {}
+    budget: Optional[ChainBudgetBody] = None
+    confirm_paid: bool = False
+    confirm_hash: Optional[str] = None
+    resume: bool = False
+
+    model_config = {"extra": "forbid"}
+
+
+class ChainRunStubBody(ChainRunBody):
+    """Deprecated alias kept so an old client body still parses."""
 
 
 # ---------------------------------------------------------------------------
@@ -366,18 +389,304 @@ def api_validate_chain(chain_id: str, request: Request,
 
 
 # ---------------------------------------------------------------------------
-# POST /api/chains/{id}/runs — HONEST STUB (no worker of our own)
-# The coordinator wires this to the shared RunManager (§C2: one active run,
-# stop, budgets, history). Until then: 501, zero provider calls.
+# POST /api/chains/{id}/runs — через общий RunManager (один активный запуск,
+# stop, бюджеты, история). Исполнение цепочки — НЕ GEPA-оптимизация.
 # ---------------------------------------------------------------------------
+
+def start_chain_run_ctx(
+    ctx, chain_id: str, body: Optional[ChainRunBody] = None,
+    *, rerun_of: Optional[str] = None,
+):
+    """Start a chain run on the shared RunManager (used by HTTP routes)."""
+    from . import bindings
+    from .demo import DEMO_MODEL_ID, DEMO_ROLE_CONNECTIONS
+    from gepa_studio.types import BudgetConfig
+
+    store = _require_store(ctx)
+    chain = _load_chain(store, chain_id)  # 404 for unknown chains
+    body = body or ChainRunBody()
+    if body.mode != "CHAIN":
+        raise HTTPException(status_code=400, detail=(
+            "Для запуска цепочки режим должен быть CHAIN."
+        ))
+
+    spec, _ = (
+        _task_spec_and_classification(ctx, chain.task_id)
+        if chain.task_id else (None, None)
+    )
+    problems = _chain_problems(ctx, chain, for_run=True)
+    if problems:
+        return JSONResponse(status_code=400, content={
+            "detail": (
+                "Цепочка не готова к запуску: исправьте проблемы и повторите."
+            ),
+            "problems": problems,
+        })
+
+    # -- Default TASK selection (steps without model_selector) ------------
+    raw_selection = body.selection or {}
+    if not isinstance(raw_selection, dict):
+        raise HTTPException(status_code=400, detail=(
+            "Некорректный формат выбора моделей: ожидается объект «роль — "
+            "модель»."
+        ))
+    unknown = set(raw_selection) - {"task", "reflection", "evaluator"}
+    if unknown:
+        raise HTTPException(status_code=400, detail=(
+            "Неизвестные роли моделей: " + ", ".join(sorted(unknown))
+            + ". Доступны: task, reflection, evaluator."
+        ))
+    legacy = dict(body.providers or {})
+    unknown_legacy = set(legacy) - {"task", "reflection", "evaluator"}
+    if unknown_legacy:
+        raise HTTPException(status_code=400, detail=(
+            "Неизвестные роли провайдеров: "
+            + ", ".join(sorted(unknown_legacy))
+            + ". Доступны: task, reflection, evaluator."
+        ))
+
+    default_selection = raw_selection.get("task")
+    if default_selection is None:
+        legacy_selector = legacy.get("task")
+        if legacy_selector:
+            from .demo import is_demo_connection_id
+            if legacy_selector == "demo" or is_demo_connection_id(legacy_selector):
+                if not ctx.demo_mode:
+                    raise HTTPException(status_code=400, detail=(
+                        "Демо-провайдеры доступны только в деморежиме "
+                        "(запуск приложения с --demo)."
+                    ))
+                default_selection = {
+                    "connection_id": DEMO_ROLE_CONNECTIONS["task"],
+                    "model_id": DEMO_MODEL_ID,
+                }
+            else:
+                try:
+                    cfg = ctx.connections.get(legacy_selector)
+                except KeyError:
+                    raise HTTPException(status_code=400, detail=(
+                        "Подключение не найдено: выберите существующее "
+                        "подключение или «demo» в деморежиме."
+                    ))
+                model_id = (cfg.default_model or "").strip()
+                if not model_id:
+                    entries = ctx.model_registry.list_models(cfg.id)
+                    primary = next(
+                        (e.model_id for e in entries if e.is_primary), None
+                    )
+                    model_id = primary or (entries[0].model_id if entries else "")
+                if not model_id:
+                    raise HTTPException(status_code=400, detail=(
+                        "У подключения не выбрана модель: укажите "
+                        "connection_id и model_id."
+                    ))
+                default_selection = {
+                    "connection_id": legacy_selector,
+                    "model_id": model_id,
+                }
+        elif ctx.demo_mode:
+            default_selection = {
+                "connection_id": DEMO_ROLE_CONNECTIONS["task"],
+                "model_id": DEMO_MODEL_ID,
+            }
+        else:
+            raise HTTPException(status_code=400, detail=(
+                "Не выбрана модель для роли «task»: укажите подключение и "
+                "модель (connection_id + model_id) для шагов без собственной "
+                "модели."
+            ))
+
+    # -- Validate every used selector (gate included) ---------------------
+    roles_plan: dict[str, dict] = {"task": default_selection}
+    for step in chain.steps:
+        if step.model_selector is not None:
+            roles_plan["step:" + (step.step_id or step.title or "шаг")] = {
+                "connection_id": step.model_selector.connection_id,
+                "model_id": step.model_selector.model_id,
+            }
+    try:
+        # Closed live gate is the first blocking reason for any real
+        # selection: say that, not a secondary model-catalog detail.
+        from .demo import is_demo_connection_id
+        for selection in roles_plan.values():
+            conn = selection.get("connection_id") if isinstance(selection, dict) else None
+            if (
+                isinstance(conn, str) and conn
+                and not is_demo_connection_id(conn)
+                and not bindings.live_calls_enabled(ctx)
+            ):
+                try:
+                    ctx.connections.get(conn)
+                except KeyError:
+                    continue  # unknown connection → honest "not found" below
+                raise bindings.LiveCallsDisabledError(
+                    "Живые вызовы отключены: запуск на реальных подключениях "
+                    "недоступен до отдельного решения владельца."
+                )
+        for selection in roles_plan.values():
+            bindings.validate_selection(ctx, selection)
+        budget_kwargs = _chain_budget_kwargs(body.budget)
+        snapshot = bindings.plan_snapshot(
+            ctx, mode="CHAIN", selection_by_role=roles_plan,
+            budget=budget_kwargs, task_id=chain.task_id,
+        )
+    except bindings.BindingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    _chain_refuse_unknown_price(snapshot)
+    if _snapshot_needs_confirmation(snapshot):
+        if not body.confirm_paid:
+            return JSONResponse(status_code=403, content={
+                "detail": (
+                    "Запуск затрагивает платные модели или модели с "
+                    "неизвестной ценой. Подтвердите запуск "
+                    "(confirm_paid=true и confirm_hash из плана)."
+                ),
+                "planned": snapshot,
+            })
+        if not body.confirm_hash:
+            return JSONResponse(status_code=403, content={
+                "detail": (
+                    "Подтверждение устарело или не передано: подтвердите "
+                    "актуальный план запуска (confirm_hash)."
+                ),
+                "planned": snapshot,
+            })
+        try:
+            bindings.assert_confirmation(snapshot["hash"], body.confirm_hash)
+        except bindings.BindingError as exc:
+            return JSONResponse(status_code=409, content={
+                "detail": str(exc), "planned": snapshot,
+            })
+
+    budget = BudgetConfig(**budget_kwargs)
+
+    def resolver_factory(tracker):
+        def resolve(selector):
+            selection = selector if isinstance(selector, dict) else default_selection
+            return bindings.resolve_provider(ctx, selection, tracker=tracker)
+        return resolve
+
+    params = {
+        "mode": "CHAIN",
+        "chain_id": chain.chain_id,
+        "selection": roles_plan,
+        "budget": budget_kwargs,
+        "confirm_paid": bool(body.confirm_paid),
+        "demo": ctx.demo_mode,
+        "resume": bool(body.resume),
+    }
+    if rerun_of:
+        params["rerun_of"] = rerun_of
+    try:
+        run_id = ctx.runs.start(
+            task_id=chain.task_id or "",
+            mode="CHAIN",
+            demo=ctx.demo_mode,
+            spec=spec,
+            budget=budget,
+            params=params,
+            runner_kind="chain",
+            chain=chain,
+            provider_resolver=_DeferredResolver(resolver_factory),
+            resume=bool(body.resume),
+        )
+    except Exception as exc:
+        name = type(exc).__name__
+        if name == "ActiveRunExistsError":
+            return JSONResponse(status_code=409, content={"detail": (
+                "Уже выполняется другой запуск: одновременно возможен "
+                "только один. Дождитесь завершения или остановите его."
+            )})
+        if name == "ChainsUnavailableError":
+            raise HTTPException(status_code=501, detail=str(exc))
+        raise
+    content = {"run_id": run_id}
+    if rerun_of:
+        content["rerun_of"] = rerun_of
+    return JSONResponse(status_code=202, content=content)
+
 
 @chains_router.post("/api/chains/{chain_id}/runs")
 def api_start_chain_run(chain_id: str, request: Request,
-                        body: Optional[ChainRunStubBody] = None):
-    ctx = _context(request)
-    store = _require_store(ctx)
-    _load_chain(store, chain_id)  # 404 for unknown chains
-    raise HTTPException(status_code=501, detail=_RUNS_501_DETAIL)
+                        body: Optional[ChainRunBody] = None):
+    return start_chain_run_ctx(_context(request), chain_id, body)
+
+
+class _DeferredResolver:
+    """Resolver whose tracker is supplied by the worker at run time.
+
+    RunManager builds the CostTracker inside the worker thread; the resolver
+    passed to ChainExecutor must use THAT tracker (one tracker per run).
+    """
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._resolved = None
+
+    def bind(self, tracker):
+        self._resolved = self._factory(tracker)
+        return self._resolved
+
+    def __call__(self, selector):
+        if self._resolved is None:
+            raise RuntimeError("resolver used before tracker binding")
+        return self._resolved(selector)
+
+
+def _chain_budget_kwargs(budget: Optional[ChainBudgetBody]) -> dict:
+    kwargs: dict = {}
+    if budget is None:
+        return kwargs
+    if budget.max_cost_usd is not None:
+        if budget.max_cost_usd < 0:
+            raise HTTPException(status_code=400, detail=(
+                "Лимит стоимости не может быть отрицательным."
+            ))
+        kwargs["max_cost_usd"] = float(budget.max_cost_usd)
+    if budget.max_calls is not None:
+        if budget.max_calls < 0:
+            raise HTTPException(status_code=400, detail=(
+                "Лимит вызовов не может быть отрицательным."
+            ))
+        kwargs["max_calls"] = int(budget.max_calls)
+    if budget.max_metric_calls is not None and budget.max_metric_calls < 1:
+        raise HTTPException(status_code=400, detail=(
+            "max_metric_calls должен быть целым числом не меньше 1."
+        ))
+    return kwargs
+
+
+def _snapshot_needs_confirmation(snapshot: dict) -> bool:
+    """True when any planned real role has a DECLARED price above zero."""
+    for item in snapshot.get("roles", []):
+        if item.get("demo"):
+            continue
+        if item.get("price_state") != "declared":
+            continue
+        if (item.get("price_input") or 0) > 0:
+            return True
+        if (item.get("price_output") or 0) > 0:
+            return True
+    return False
+
+
+def _chain_refuse_unknown_price(snapshot: dict) -> None:
+    """Block the launch when a real model has no declared tariff."""
+    unknown = [
+        item for item in snapshot.get("roles", [])
+        if not item.get("demo") and item.get("price_state") != "declared"
+    ]
+    if not unknown:
+        return
+    names = ", ".join(
+        f"{item.get('role')} ({item.get('model_id')})" for item in unknown
+    )
+    raise HTTPException(status_code=400, detail=(
+        "Запуск заблокирован: цена модели неизвестна и не считается "
+        f"бесплатной (роли: {names}). Укажите объявленную цену в подключении "
+        "или выберите модель с известным тарифом."
+    ))
 
 
 # ---------------------------------------------------------------------------

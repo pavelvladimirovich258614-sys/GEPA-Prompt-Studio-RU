@@ -64,7 +64,9 @@ from .demo import (
 )
 from .runs import (
     ActiveRunExistsError,
+    ChainsUnavailableError,
     RunManager,
+    mark_interrupted_runs,
 )
 from .schemas import (
     attach_session,
@@ -186,6 +188,14 @@ class AppContext:
         self.allow_live = allow_live
         self.provider_transport_factory = provider_transport_factory
         self.port = port
+        # Server mode (behind a reverse proxy): extra Host names and public
+        # origins (https://<domain>) allowed by the request guard. The
+        # loopback names stay allowed; defaults remain loopback-only.
+        self.allowed_hosts = ALLOWED_HOST_NAMES
+        self.public_origins: frozenset[str] = frozenset()
+        # Authentication (server mode): None = local loopback mode without
+        # login (the local build). Set by the launcher from its own env/CLI.
+        self.auth_config = None
         self.tasks = tasks
         self.history = history
         self.connections = connections
@@ -194,6 +204,16 @@ class AppContext:
         # Seed prompt of the LAST generation per task (this process only;
         # the authoritative copy lives in the history snapshot).
         self.seed_prompts: dict[str, dict] = {}
+
+    @property
+    def live_calls_enabled(self) -> bool:
+        """Gate view for bindings.live_calls_enabled(context).
+
+        The app's explicit allow_live decision is authoritative; the env
+        variable is resolved once by create_app when no explicit flag is
+        given. Adding a key never flips this to True.
+        """
+        return bool(self.allow_live)
 
 
 def default_data_dir() -> Path:
@@ -213,6 +233,9 @@ def create_app(
     runner_factory: Optional[Callable[..., Any]] = None,
     allow_live: bool | None = None,
     provider_transport_factory: Optional[Callable[[], Any]] = None,
+    allowed_hosts: Optional[Any] = None,
+    public_origins: Optional[Any] = None,
+    auth_config: Optional[Any] = None,
 ) -> FastAPI:
     """Build the FastAPI application with its AppContext.
 
@@ -224,6 +247,9 @@ def create_app(
     """
     resolved_dir = Path(data_dir) if data_dir is not None else default_data_dir()
     resolved_dir.mkdir(parents=True, exist_ok=True)
+    if allow_live is None:
+        raw_live = str(os.environ.get("GEPA_STUDIO_ENABLE_LIVE", "")).strip().lower()
+        allow_live = raw_live in ("1", "true", "yes", "on")
     history = HistoryStore(resolved_dir / "studio.db")
     connections = ConnectionStore(
         root=resolved_dir.parent,
@@ -252,6 +278,25 @@ def create_app(
         allow_live=allow_live,
         provider_transport_factory=provider_transport_factory,
     )
+    if allowed_hosts:
+        resolved_hosts = frozenset(
+            str(name).strip().lower() for name in allowed_hosts
+            if str(name).strip()
+        )
+        if resolved_hosts:
+            context.allowed_hosts = resolved_hosts
+    if public_origins:
+        context.public_origins = frozenset(
+            str(origin).strip().rstrip("/").lower()
+            for origin in public_origins if str(origin).strip()
+        )
+    context.auth_config = auth_config
+    # A fresh process cannot finish runs that were queued/running when the
+    # previous process died: mark them interrupted (no automatic rerun).
+    try:
+        mark_interrupted_runs(history)
+    except Exception:  # pragma: no cover - history must not break startup
+        logger.exception("failed to mark interrupted runs on startup")
 
     app = FastAPI(
         title="GEPA-Prompt-Studio-RU",
@@ -290,11 +335,19 @@ def create_app(
         # local studio data from hostile pages. Host is mandatory (HTTP/1.1)
         # and its hostname must be THIS machine's loopback.
         host_header = request.headers.get("host", "")
-        if not _host_allowed(host_header):
+        ctx: AppContext = request.app.state.context
+        if not _host_allowed(host_header, ctx.allowed_hosts):
             return JSONResponse(status_code=403, content={"detail": (
                 "Запрос отклонён: недопустимый адрес (Host). "
-                "Разрешены только 127.0.0.1 и localhost."
+                "Разрешены только адреса этого приложения."
             )})
+        if ctx.auth_config is not None:
+            from . import auth as _auth
+
+            if _auth.auth_required_for_path(request.url.path):
+                blocked = _auth.auth_guard_response(ctx.auth_config, request)
+                if blocked is not None:
+                    return blocked
         if request.method in MUTATING_METHODS:
             # The authoritative comparison target is the request's own Host
             # header (the actual host:port the client used), NOT the
@@ -303,15 +356,19 @@ def create_app(
             # would be wrongly rejected.
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
-            if origin is not None and not _same_origin(origin, host_header):
+            if origin is not None and not _same_origin(
+                origin, host_header, ctx.allowed_hosts, ctx.public_origins
+            ):
                 return JSONResponse(status_code=403, content={"detail": (
                     "Запрос отклонён: недопустимый источник (Origin). "
-                    "Разрешены только 127.0.0.1 и localhost на порту этого приложения."
+                    "Разрешены только адреса этого приложения."
                 )})
-            if referer is not None and not _same_origin(referer, host_header):
+            if referer is not None and not _same_origin(
+                referer, host_header, ctx.allowed_hosts, ctx.public_origins
+            ):
                 return JSONResponse(status_code=403, content={"detail": (
                     "Запрос отклонён: недопустимый источник (Referer). "
-                    "Разрешены только 127.0.0.1 и localhost на порту этого приложения."
+                    "Разрешены только адреса этого приложения."
                 )})
             if request.headers.get("x-studio-request") != "1":
                 return JSONResponse(status_code=403, content={"detail": (
@@ -355,6 +412,7 @@ def create_app(
         # is an explicit owner decision (--enable-live or GEPA_STUDIO_ENABLE_LIVE=1);
         # adding an API key never enables spending by itself.
         "live_calls_enabled": bool(ctx.allow_live),
+            "auth_required": ctx.auth_config is not None,
             "active_run": ctx.runs.active_run(),
         }
 
@@ -634,100 +692,119 @@ def create_app(
         task_id: str
         mode: str
         providers: dict[str, str] = {}
+        # Explicit model choice per role: {role: {connection_id, model_id}}.
+        # The concrete (connection, model) pair is validated by bindings.
+        selection: Optional[dict[str, Any]] = None
+        prompt_version_id: Optional[str] = None
         budget: Optional[BudgetBody] = None
         confirm_paid: bool = False
-        # Optional extension (documented in the workstream report): explicit
-        # seed prompt overrides the stored one; the canonical UI flow always
-        # generates the prompt first and relies on the stored copy.
+        confirm_hash: Optional[str] = None
+        # Legacy escape hatch: explicit seed prompt overrides the stored one.
         seed_prompt_text: Optional[str] = None
 
     @app.post("/api/runs")
     def api_create_run(body: RunCreateBody, request: Request):
         ctx: AppContext = request.app.state.context
-        if body.mode not in MODES:
-            raise HTTPException(status_code=400, detail=(
-                "Неизвестный режим: доступен QUICK, PRO или DEEP."
-            ))
-        state = _live_state(ctx, body.task_id)
-        if state is not None:
-            state_dict = state_to_dict(state)
-        else:
-            state_dict = _state_payload_from_history(ctx, body.task_id)
-        if state_dict is None:
-            raise HTTPException(status_code=404, detail="Задача не найдена.")
-        if state_dict.get("status") != "ready":
-            raise HTTPException(status_code=400, detail=(
-                "Задача не готова к запуску эксперимента. "
-                + str(state_dict.get("status_note") or "")
-            ))
-        seed = (body.seed_prompt_text or "").strip()
-        if not seed:
-            # Last generation in this process...
-            seed = str((ctx.seed_prompts.get(body.task_id) or {}).get(
-                "prompt_text", ""
-            ) or "").strip()
-        if not seed:
-            # ...or the seed stored with the task snapshot (survives restarts).
-            row = ctx.history.get_task(body.task_id)
-            stored_state = (row or {}).get("state") or {}
-            seed = str((stored_state.get("seed_prompt") or {}).get(
-                "prompt_text", ""
-            ) or "").strip()
-        if not seed:
-            raise HTTPException(status_code=400, detail=(
-                "Сначала сгенерируйте промпт для задачи (раздел "
-                "«Промпт и эксперимент»)."
-            ))
-        selectors = _validate_provider_selectors(ctx, body.providers)
-        planned = _plan_run(ctx, selectors)
-        if _needs_payment_confirmation(planned) and not body.confirm_paid:
-            return JSONResponse(status_code=403, content={
-                "detail": (
-                    "Запуск затрагивает платные модели или модели с неизвестной "
-                    "ценой. Подтвердите запуск (confirm_paid=true) или выберите "
-                    "демо-провайдеры."
-                ),
-                "planned": planned,
-            })
-        budget_kwargs = _validate_budget(body.budget)
-        if body.budget is None and ctx.demo_mode:
-            # Generous demo default (coordinator note): the run tracker still
-            # meters everything; demo calls are free anyway.
-            budget_kwargs.setdefault("max_calls", 200)
-        budget = BudgetConfig(**budget_kwargs)
-        max_metric_calls = body.budget.max_metric_calls if body.budget else None
-        if max_metric_calls is not None and max_metric_calls < 1:
-            raise HTTPException(status_code=400, detail=(
-                "max_metric_calls должен быть целым числом не меньше 1."
-            ))
-        spec = spec_from_state_dict(state_dict)
-        classification = classification_from_state_dict(state_dict)
-        if classification is None:
-            raise HTTPException(status_code=400, detail=(
-                "У задачи нет классификации: запуск невозможен."
-            ))
-        params = {
-            "mode": body.mode,
-            "providers": selectors,
-            "budget": budget_kwargs,
-            "max_metric_calls": max_metric_calls,
-            "confirm_paid": body.confirm_paid,
-            "demo": ctx.demo_mode,
-        }
-        try:
-            run_id = ctx.runs.start(
-                task_id=body.task_id, mode=body.mode, demo=ctx.demo_mode,
-                seed_prompt_text=seed, spec=spec, classification=classification,
-                providers_factory=_make_providers_factory(ctx),
-                budget=budget, max_metric_calls=max_metric_calls, params=params,
+        return _start_experiment_run(
+            ctx,
+            task_id=body.task_id,
+            mode=body.mode,
+            providers=body.providers,
+            selection=body.selection,
+            prompt_version_id=body.prompt_version_id,
+            budget=body.budget,
+            confirm_paid=body.confirm_paid,
+            confirm_hash=body.confirm_hash,
+            seed_prompt_text=body.seed_prompt_text,
+        )
+
+    class RerunBody(BaseModel):
+        selection: Optional[dict[str, Any]] = None
+        budget: Optional[BudgetBody] = None
+        prompt_version_id: Optional[str] = None
+        confirm_paid: bool = False
+        confirm_hash: Optional[str] = None
+
+    @app.post("/api/runs/{run_id}/rerun")
+    def api_rerun_run(run_id: str, request: Request, body: Optional[RerunBody] = None):
+        """Explicit rerun: creates a NEW run; the old record is untouched."""
+        ctx: AppContext = request.app.state.context
+        record = ctx.history.get_run(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Запуск не найден.")
+        body = body or RerunBody()
+        params = dict(record.get("params") or {})
+        mode = record.get("mode") or params.get("mode")
+        if mode == "CHAIN":
+            chain_id = params.get("chain_id")
+            if not chain_id:
+                raise HTTPException(status_code=400, detail=(
+                    "У запуска цепочки не сохранён идентификатор цепочки: "
+                    "повтор невозможен, создайте запуск цепочки заново."
+                ))
+            from .chains_api import (
+                ChainBudgetBody,
+                ChainRunBody,
+                start_chain_run_ctx,
             )
-        except ActiveRunExistsError:
-            return JSONResponse(status_code=409, content={"detail": (
-                "Уже выполняется другой эксперимент: одновременно возможен "
-                "только один запуск. Дождитесь завершения или остановите "
-                "текущий запуск."
-            )})
-        return JSONResponse(status_code=202, content={"run_id": run_id})
+
+            stored_budget = params.get("budget") or {}
+            budget_body = None
+            if stored_budget:
+                budget_body = ChainBudgetBody(
+                    max_cost_usd=stored_budget.get("max_cost_usd"),
+                    max_calls=stored_budget.get("max_calls"),
+                )
+            if body.budget is not None:
+                budget_body = ChainBudgetBody(
+                    max_cost_usd=body.budget.max_cost_usd,
+                    max_calls=body.budget.max_calls,
+                    max_metric_calls=body.budget.max_metric_calls,
+                )
+            chain_body = ChainRunBody(
+                mode="CHAIN",
+                selection=body.selection if body.selection is not None
+                else (params.get("selection") or None),
+                providers={},
+                budget=budget_body,
+                confirm_paid=bool(body.confirm_paid),
+                confirm_hash=body.confirm_hash,
+                resume=False,
+            )
+            return start_chain_run_ctx(ctx, chain_id, chain_body, rerun_of=run_id)
+
+        task_id = record.get("task_id") or ""
+        if not task_id:
+            raise HTTPException(status_code=400, detail=(
+                "У запуска нет задачи: повтор невозможен."
+            ))
+        budget_body = body.budget
+        if budget_body is None:
+            stored_budget = params.get("budget") or {}
+            budget_body = BudgetBody(
+                max_cost_usd=stored_budget.get("max_cost_usd"),
+                max_calls=stored_budget.get("max_calls"),
+                max_metric_calls=params.get("max_metric_calls"),
+            )
+        selection = body.selection if body.selection is not None else (
+            params.get("selection") or None
+        )
+        version_id = body.prompt_version_id
+        if version_id is None:
+            version_id = params.get("prompt_version_id")
+        return _start_experiment_run(
+            ctx,
+            task_id=task_id,
+            mode=mode,
+            providers=params.get("providers") or {},
+            selection=selection,
+            prompt_version_id=version_id,
+            budget=budget_body,
+            confirm_paid=bool(body.confirm_paid),
+            confirm_hash=body.confirm_hash,
+            seed_prompt_text=record.get("seed_prompt_text"),
+            rerun_of=run_id,
+        )
 
     @app.get("/api/runs/{run_id}")
     def api_get_run(run_id: str, request: Request):
@@ -1024,7 +1101,12 @@ def create_app(
 # Helpers (module level so they are unit-testable)
 # ---------------------------------------------------------------------------
 
-def _same_origin(value: str, host_header: str) -> bool:
+def _same_origin(
+    value: str,
+    host_header: str,
+    allowed_hosts: Optional[Any] = None,
+    public_origins: Optional[Any] = None,
+) -> bool:
     """Origin/Referer must be THIS local app.
 
     Compared against the request's own ``Host`` header: http scheme, host
@@ -1035,9 +1117,22 @@ def _same_origin(value: str, host_header: str) -> bool:
         parts = urlsplit(value.strip())
     except ValueError:
         return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    names = allowed_hosts if allowed_hosts else ALLOWED_HOST_NAMES
+    host = (parts.hostname or "").lower()
+    if host not in names:
+        return False
+    # Server mode: explicit public HTTPS origins (e.g. https://<domain>).
+    if public_origins:
+        normalized = f"{parts.scheme}://{parts.netloc}".lower()
+        allowed_public = {
+            str(origin).strip().rstrip("/").lower() for origin in public_origins
+        }
+        if normalized in allowed_public:
+            return True
     if parts.scheme != "http":
         return False
-    host = (parts.hostname or "").lower()
     if host not in ("127.0.0.1", "localhost"):
         return False
     try:
@@ -1061,7 +1156,7 @@ def _same_origin(value: str, host_header: str) -> bool:
     return origin_port == target_port
 
 
-def _host_allowed(host_header: str) -> bool:
+def _host_allowed(host_header: str, allowed_hosts: Optional[Any] = None) -> bool:
     """HTTP/1.1 Host header must name THIS machine's loopback.
 
     Host is mandatory (HTTP/1.1): an empty or missing header is rejected.
@@ -1086,7 +1181,8 @@ def _host_allowed(host_header: str) -> bool:
     except ValueError:
         return False
     host = (parsed.hostname or "").lower()
-    return host in ALLOWED_HOST_NAMES
+    names = allowed_hosts if allowed_hosts else ALLOWED_HOST_NAMES
+    return host in names
 
 
 def _ru_answers_error(message: str) -> str:
@@ -1219,45 +1315,343 @@ def _provider_notes_ru(spec) -> str:
     )
 
 
-def _validate_provider_selectors(ctx: AppContext, providers: dict[str, str]) -> dict[str, str]:
-    """Validate role -> selector mapping; live calls stay disabled."""
-    unknown_roles = set(providers) - set(RUN_ROLES)
-    if unknown_roles:
+def _task_state_dict_for_run(ctx: AppContext, task_id: str) -> Optional[dict]:
+    """Current task state, or the stored snapshot after a restart."""
+    try:
+        return state_to_dict(ctx.tasks.get(task_id))
+    except KeyError:
+        pass
+    row = ctx.history.get_task(task_id)
+    if row is None:
+        return None
+    stored = dict(row.get("state") or {})
+    if not stored:
+        return None
+    stored.setdefault("task_id", task_id)
+    stored.setdefault("status", row["status"])
+    return stored
+
+
+def _start_experiment_run(
+    ctx: AppContext,
+    *,
+    task_id: str,
+    mode: str,
+    providers: Optional[dict[str, str]] = None,
+    selection: Optional[dict[str, Any]] = None,
+    prompt_version_id: Optional[str] = None,
+    budget: Optional[Any] = None,
+    confirm_paid: bool = False,
+    confirm_hash: Optional[str] = None,
+    seed_prompt_text: Optional[str] = None,
+    rerun_of: Optional[str] = None,
+) -> Response:
+    """Validate and start an experiment run (shared by POST /api/runs and
+    POST /api/runs/{id}/rerun)."""
+    from . import bindings
+
+    if mode not in MODES:
         raise HTTPException(status_code=400, detail=(
-            "Неизвестные роли провайдеров: " + ", ".join(sorted(unknown_roles))
+            "Неизвестный режим: доступен QUICK, PRO или DEEP."
+        ))
+    state_dict = _task_state_dict_for_run(ctx, task_id)
+    if state_dict is None:
+        raise HTTPException(status_code=404, detail="Задача не найдена.")
+    if state_dict.get("status") != "ready":
+        raise HTTPException(status_code=400, detail=(
+            "Задача не готова к запуску эксперимента. "
+            + str(state_dict.get("status_note") or "")
+        ))
+
+    # --- Seed prompt: an immutable version OR the stored seed text --------
+    version_id = (prompt_version_id or "").strip() or None
+    version_number = None
+    seed = ""
+    if version_id:
+        version = ctx.history.get_prompt_version(version_id)
+        if version is None or version.get("task_id") != task_id:
+            raise HTTPException(status_code=404, detail=(
+                "Версия промпта не найдена у этой задачи: выберите версию "
+                "из списка."
+            ))
+        seed = str(version.get("text") or "").strip()
+        if not seed:
+            raise HTTPException(status_code=400, detail=(
+                "Выбранная версия промпта пуста: выберите другую версию."
+            ))
+        version_number = version.get("version_number")
+    else:
+        seed = (seed_prompt_text or "").strip()
+        if not seed:
+            seed = str((ctx.seed_prompts.get(task_id) or {}).get(
+                "prompt_text", ""
+            ) or "").strip()
+        if not seed:
+            row = ctx.history.get_task(task_id)
+            stored_state = (row or {}).get("state") or {}
+            seed = str((stored_state.get("seed_prompt") or {}).get(
+                "prompt_text", ""
+            ) or "").strip()
+        if not seed:
+            raise HTTPException(status_code=400, detail=(
+                "Сначала сгенерируйте промпт для задачи (раздел "
+                "«Промпт и эксперимент»)."
+            ))
+
+    # --- Budget -----------------------------------------------------------
+    budget_kwargs = _validate_budget(budget)
+    if budget is None and ctx.demo_mode:
+        # Generous demo default: the run tracker still meters everything;
+        # demo calls are free anyway.
+        budget_kwargs.setdefault("max_calls", 200)
+    max_metric_calls = getattr(budget, "max_metric_calls", None) if budget else None
+    if max_metric_calls is not None and max_metric_calls < 1:
+        raise HTTPException(status_code=400, detail=(
+            "max_metric_calls должен быть целым числом не меньше 1."
+        ))
+
+    # --- Model selection: concrete (connection_id, model_id) pairs ------
+    selection_by_role, snapshot = _resolve_launch_plan(
+        ctx, mode, selection, providers, budget_kwargs,
+    )
+    _refuse_unknown_price(snapshot)
+    if _snapshot_needs_confirmation(snapshot):
+        if not confirm_paid:
+            return JSONResponse(status_code=403, content={
+                "detail": (
+                    "Запуск затрагивает платные модели или модели с "
+                    "неизвестной ценой. Подтвердите запуск "
+                    "(confirm_paid=true и confirm_hash из плана) или выберите "
+                    "демо-провайдеры."
+                ),
+                "planned": snapshot,
+            })
+        if not confirm_hash:
+            return JSONResponse(status_code=403, content={
+                "detail": (
+                    "Подтверждение устарело или не передано: подтвердите "
+                    "актуальный план запуска (confirm_hash)."
+                ),
+                "planned": snapshot,
+            })
+        try:
+            bindings.assert_confirmation(snapshot["hash"], confirm_hash)
+        except bindings.BindingError as exc:
+            return JSONResponse(status_code=409, content={
+                "detail": str(exc), "planned": snapshot,
+            })
+
+    spec = spec_from_state_dict(state_dict)
+    classification = classification_from_state_dict(state_dict)
+    if classification is None:
+        raise HTTPException(status_code=400, detail=(
+            "У задачи нет классификации: запуск невозможен."
+        ))
+    params = {
+        "mode": mode,
+        "selection": selection_by_role,
+        "providers": dict(providers or {}),
+        "budget": budget_kwargs,
+        "max_metric_calls": max_metric_calls,
+        "confirm_paid": bool(confirm_paid),
+        "demo": ctx.demo_mode,
+        "prompt_version_id": version_id,
+        "prompt_version_number": version_number,
+    }
+    if rerun_of:
+        params["rerun_of"] = rerun_of
+    budget_obj = BudgetConfig(**budget_kwargs)
+    try:
+        run_id = ctx.runs.start(
+            task_id=task_id, mode=mode, demo=ctx.demo_mode,
+            seed_prompt_text=seed, spec=spec, classification=classification,
+            providers_factory=_make_providers_factory(ctx, selection_by_role),
+            budget=budget_obj, max_metric_calls=max_metric_calls,
+            params=params,
+        )
+    except ActiveRunExistsError:
+        return JSONResponse(status_code=409, content={"detail": (
+            "Уже выполняется другой запуск: одновременно возможен только "
+            "один. Дождитесь завершения или остановите текущий запуск."
+        )})
+    except ChainsUnavailableError as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
+    content: dict[str, Any] = {"run_id": run_id}
+    if rerun_of:
+        content["rerun_of"] = rerun_of
+    return JSONResponse(status_code=202, content=content)
+
+
+def _selection_from_legacy(ctx: AppContext, role: str, selector: str) -> dict:
+    """Map the legacy connection-only selector to a concrete pair."""
+    if selector == "demo" or is_demo_connection_id(selector):
+        if not ctx.demo_mode:
+            raise HTTPException(status_code=400, detail=(
+                "Демо-провайдеры доступны только в деморежиме (запуск "
+                "приложения с --demo)."
+            ))
+        return {
+            "connection_id": DEMO_ROLE_CONNECTIONS[role],
+            "model_id": DEMO_MODEL_ID,
+        }
+    try:
+        cfg = ctx.connections.get(selector)
+    except KeyError:
+        raise HTTPException(status_code=400, detail=(
+            "Подключение не найдено: выберите существующее подключение "
+            "или «demo» в деморежиме."
+        ))
+    model_id = (cfg.default_model or "").strip()
+    if not model_id:
+        entries = ctx.model_registry.list_models(cfg.id)
+        primary = next((e.model_id for e in entries if e.is_primary), None)
+        model_id = primary or (entries[0].model_id if entries else "")
+    if not model_id:
+        raise HTTPException(status_code=400, detail=(
+            "У подключения не выбрана модель: укажите connection_id и "
+            "model_id для роли «" + role + "»."
+        ))
+    return {"connection_id": selector, "model_id": model_id}
+
+
+def _resolve_launch_plan(
+    ctx: AppContext,
+    mode: str,
+    selection: Optional[dict[str, Any]],
+    legacy_providers: Optional[dict[str, str]],
+    budget_kwargs: dict,
+) -> tuple[dict[str, dict], dict]:
+    """Resolve {role: {connection_id, model_id}} for the roles mode uses.
+
+    Returns (selection_by_role, plan_snapshot). Roles not used by the mode
+    are ignored (never required, never built); every used role must resolve
+    to a concrete pair. Raises 400 with a Russian message on any problem
+    (including the closed live gate).
+    """
+    from . import bindings
+
+    roles = _ROLES_BY_MODE[mode]
+    if selection is not None and not isinstance(selection, dict):
+        raise HTTPException(status_code=400, detail=(
+            "Некорректный формат выбора моделей: ожидается объект «роль — "
+            "{connection_id, model_id}»."
+        ))
+    selection_in: dict[str, Any] = {}
+    for role, value in (selection or {}).items():
+        if value is None:
+            continue
+        selection_in[role] = value
+    unknown_sel = set(selection_in) - set(RUN_ROLES)
+    if unknown_sel:
+        raise HTTPException(status_code=400, detail=(
+            "Неизвестные роли моделей: " + ", ".join(sorted(unknown_sel))
             + ". Доступны: task, reflection, evaluator."
         ))
-    selectors = dict(providers)
-    if not selectors:
-        if ctx.demo_mode:
-            return {role: "demo" for role in RUN_ROLES}
+    legacy = dict(legacy_providers or {})
+    unknown_legacy = set(legacy) - set(RUN_ROLES)
+    if unknown_legacy:
         raise HTTPException(status_code=400, detail=(
-            "Не выбраны провайдеры для запуска. Вне деморежима нужны реальные "
-            "подключения для ролей task, reflection, evaluator — но живые "
-            "вызовы отключены в этой сборке до отдельного решения владельца. "
-            "Запустите приложение с --demo для демо-провайдеров."
+            "Неизвестные роли провайдеров: "
+            + ", ".join(sorted(unknown_legacy))
+            + ". Доступны: task, reflection, evaluator."
         ))
-    for role, selector in selectors.items():
-        if selector == "demo" or is_demo_connection_id(selector):
-            if not ctx.demo_mode:
+
+    selections: dict[str, dict] = {}
+    for role in roles:
+        sel = selection_in.get(role)
+        if sel is None:
+            legacy_selector = legacy.get(role)
+            if legacy_selector:
+                sel = _selection_from_legacy(ctx, role, legacy_selector)
+            elif ctx.demo_mode:
+                sel = {
+                    "connection_id": DEMO_ROLE_CONNECTIONS[role],
+                    "model_id": DEMO_MODEL_ID,
+                }
+            else:
                 raise HTTPException(status_code=400, detail=(
-                    "Демо-провайдеры доступны только в деморежиме (запуск "
-                    "приложения с --demo)."
+                    "Не выбраны провайдеры для запуска: для роли «" + role
+                    + "» укажите подключение и модель "
+                    "(connection_id + model_id)."
                 ))
+        selections[role] = sel
+    if ctx.demo_mode and not selection_in and not legacy:
+        # Demo default (compatibility): all three demo roles are available
+        # to the runner; explicit choices stay strictly per requested role.
+        for role in RUN_ROLES:
+            selections.setdefault(role, {
+                "connection_id": DEMO_ROLE_CONNECTIONS[role],
+                "model_id": DEMO_MODEL_ID,
+            })
+
+    try:
+        # Closed live gate is the first blocking reason for any real
+        # (non-demo) selection: tell the user that, not a secondary detail.
+        for sel in selections.values():
+            conn = sel.get("connection_id") if isinstance(sel, dict) else None
+            if (
+                isinstance(conn, str) and conn
+                and not is_demo_connection_id(conn)
+                and not bindings.live_calls_enabled(ctx)
+            ):
+                try:
+                    ctx.connections.get(conn)
+                except KeyError:
+                    continue  # unknown connection → honest "not found" below
+                raise bindings.LiveCallsDisabledError(
+                    "Живые вызовы отключены: запуск на реальных подключениях "
+                    "недоступен до отдельного решения владельца."
+                )
+        for sel in selections.values():
+            bindings.validate_selection(ctx, sel)  # includes the live gate
+        snapshot = bindings.plan_snapshot(
+            ctx, mode=mode, selection_by_role=selections,
+            budget=budget_kwargs,
+        )
+    except bindings.BindingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return selections, snapshot
+
+
+def _snapshot_needs_confirmation(snapshot: dict) -> bool:
+    """True when any planned real role has a DECLARED price above zero.
+
+    Unknown price is not a confirmation question: it is refused separately
+    (_refuse_unknown_price) — unknown cost is never treated as free.
+    """
+    for item in snapshot.get("roles", []):
+        if item.get("demo"):
             continue
-        try:
-            ctx.connections.get(selector)
-        except KeyError:
-            raise HTTPException(status_code=400, detail=(
-                "Подключение не найдено: выберите существующее подключение "
-                "или «demo» в деморежиме."
-            ))
-        # Live calls are disabled in this build — no exceptions, ever.
-        raise HTTPException(status_code=400, detail=(
-            "Живые вызовы отключены: запуск на реальных подключениях будет "
-            "доступен после отдельного решения владельца."
-        ))
-    return selectors
+        if item.get("price_state") != "declared":
+            continue
+        if (item.get("price_input") or 0) > 0:
+            return True
+        if (item.get("price_output") or 0) > 0:
+            return True
+    return False
+
+
+def _refuse_unknown_price(snapshot: dict) -> None:
+    """Block the launch when a real model has no declared tariff.
+
+    The default policy treats unknown cost as a BLOCK (never as free);
+    confirming here would promise a run that would be stopped at the first
+    call anyway.
+    """
+    unknown = [
+        item for item in snapshot.get("roles", [])
+        if not item.get("demo") and item.get("price_state") != "declared"
+    ]
+    if not unknown:
+        return
+    names = ", ".join(
+        f"{item.get('role')} ({item.get('model_id')})" for item in unknown
+    )
+    raise HTTPException(status_code=400, detail=(
+        "Запуск заблокирован: цена модели неизвестна и не считается "
+        f"бесплатной (роли: {names}). Укажите объявленную цену в подключении "
+        "или выберите модель с известным тарифом."
+    ))
 
 
 def _plan_run(ctx: AppContext, selectors: dict[str, Optional[str]]) -> dict:
@@ -1401,17 +1795,25 @@ def _estimate_from_models(models: list[dict]) -> Optional[float]:
     return round(total, 6)
 
 
-def _make_providers_factory(ctx: AppContext) -> Callable[[CostTracker], dict]:
-    """Build the per-run providers inside the worker thread (no network)."""
-    if ctx.demo_mode:
-        def factory(tracker: CostTracker) -> dict:
-            return build_demo_providers(budget=tracker.budget, tracker=tracker)
-        return factory
+def _make_providers_factory(ctx: AppContext, selection_by_role: dict[str, dict]) -> Callable[[CostTracker], dict]:
+    """Build the per-run providers inside the worker thread.
 
-    def factory(tracker: CostTracker) -> dict:  # pragma: no cover - unreachable
-        raise RuntimeError(
-            "Живые вызовы отключены: реальные провайдеры в этой сборке не создаются."
-        )
+    Every role is resolved through the existing bindings/factory path with
+    the run's own tracker (run + connection + model budgets stay scoped).
+    Demo selections build the demo providers; real selections require the
+    live gate (checked when the run was accepted).
+    """
+    from . import bindings
+
+    selections = dict(selection_by_role or {})
+
+    def factory(tracker: CostTracker) -> dict:
+        providers: dict[str, Any] = {}
+        for role, sel in selections.items():
+            providers[role] = bindings.resolve_provider(
+                ctx, sel, tracker=tracker, role=role,
+            )
+        return providers
 
     return factory
 

@@ -1237,7 +1237,10 @@ class TestChainsApi:
         assert problems.json()["ok"] is False
         assert problems.json()["problems"]
 
-    def test_runs_stub_is_honest_501(self, tmp_path):
+    def test_runs_without_selection_outside_demo_400(self, tmp_path):
+        # The 501 stub is gone: chain runs go through the shared RunManager.
+        # Outside demo mode a real model selection is required for the
+        # default TASK role — the honest error is 400, not 501.
         client, _, _ = make_client(tmp_path)
         created = sec(client, "POST", "/api/chains", {
             "title": "Цепочка", "steps": STEPS_PAYLOAD,
@@ -1245,12 +1248,11 @@ class TestChainsApi:
         response = sec(client, "POST", f"/api/chains/{created['chain_id']}/runs", {
             "mode": "CHAIN",
         })
-        assert response.status_code == 501
+        assert response.status_code == 400
         detail = response.json()["detail"]
-        assert "запуск" in detail.lower()
-        assert "цепочк" in detail.lower()
+        assert "модел" in detail.lower() or "провайдер" in detail.lower()
 
-    def test_runs_stub_unknown_chain_404(self, tmp_path):
+    def test_runs_unknown_chain_404(self, tmp_path):
         client, _, _ = make_client(tmp_path)
         assert sec(client, "POST", "/api/chains/ghost/runs", {}).status_code == 404
 

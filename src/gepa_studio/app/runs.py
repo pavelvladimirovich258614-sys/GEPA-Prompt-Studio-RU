@@ -139,6 +139,7 @@ class _Job:
     runner_kind: str = "experiment"
     chain: Any = None
     provider_resolver: Any = None
+    resume: bool = False
 
 
 @dataclass
@@ -217,6 +218,8 @@ class RunManager:
         params: Optional[dict] = None,
         runner_kind: str = "experiment",
         chain: Any = None,
+        provider_resolver: Optional[Callable[[Any], Any]] = None,
+        resume: bool = False,
     ) -> str:
         """Register and launch a run; returns its id.
 
@@ -241,7 +244,8 @@ class RunManager:
                 providers_factory=providers_factory, budget=budget,
                 max_metric_calls=max_metric_calls, run_dir=run_dir,
                 stop_event=stop_event, runner_kind=runner_kind,
-                chain=chain,
+                chain=chain, provider_resolver=provider_resolver,
+                resume=bool(resume),
             )
             self._active = ActiveRun(
                 run_id=run_id, task_id=task_id,
@@ -371,7 +375,12 @@ class RunManager:
             self._finish(job, status="error", error=str(exc), tracker=tracker)
         except ChainsUnavailableError as exc:
             self._finish(job, status="error", error=str(exc), tracker=tracker)
-        except Exception:
+        except Exception as exc:
+            # A model binding failure is a predictable user-facing error (RU
+            # message), not an internal bug — surface it honestly.
+            if type(exc).__name__ in ("BindingError", "ChainValidationError"):
+                self._finish(job, status="error", error=str(exc), tracker=tracker)
+                return
             self._log.exception("run %s failed with an unexpected error", job.run_id)
             self._finish(job, status="error", error=(
                 "Внутренняя ошибка эксперимента. Подробности в журнале приложения."
@@ -385,12 +394,19 @@ class RunManager:
         """Execute a chain run through the chains package (workstream B)."""
         from gepa_studio.chains.executor import ChainExecutor
 
+        resolver = job.provider_resolver
+        bind = getattr(resolver, "bind", None)
+        if callable(bind):
+            # One CostTracker per run: the resolver must see THIS tracker
+            # (built inside the worker, not when the run was requested).
+            bind(tracker)
         return ChainExecutor(
             stop_event=job.stop_event,
             tracker=tracker,
-            task_provider_resolver=job.provider_resolver,
+            task_provider_resolver=resolver,
             task_spec=job.spec,
-        ).run(job.chain)
+            demo=job.demo,
+        ).run(job.chain, skip_done=job.resume)
 
     def _mark_running(self, run_id: str) -> None:
         with self._lock:
@@ -435,6 +451,14 @@ class RunManager:
             "calls_used": getattr(result, "calls_used", tracker.call_count),
             "metric_calls_used": getattr(result, "metric_calls_used", None),
         }
+        chain_payload = self._chain_payload(job, result)
+        if chain_payload is not None:
+            result_payload["chain"] = chain_payload
+            result_payload["claim_note"] = (
+                "Выполнение цепочки шагов — не GEPA-оптимизация: каждый шаг — "
+                "отдельный вызов модели по заданному промпту; результат "
+                "предыдущего шага передаётся следующему как данные."
+            )
         self._history.update_run(
             job.run_id,
             status=status,
@@ -445,6 +469,39 @@ class RunManager:
             finished_at=_utcnow(),
             cost=cost,
         )
+
+    def _chain_payload(self, job: _Job, result: Any) -> Optional[dict]:
+        """Persist chain step results (chain record + run payload).
+
+        A failure to update the chain record must never hide the run result
+        from history: it is logged and the run payload still carries the
+        steps. Returns None for experiment runs.
+        """
+        to_dict = getattr(result, "to_dict", None)
+        if job.runner_kind != "chain" or not callable(to_dict):
+            return None
+        try:
+            payload = to_dict()
+        except Exception:  # pragma: no cover - defensive
+            self._log.exception("run %s: chain result serialization failed", job.run_id)
+            return None
+        if not isinstance(payload, dict):
+            return None
+        chain_id = payload.get("chain_id") or getattr(job.chain, "chain_id", None)
+        payload["chain_id"] = chain_id
+        payload["run_id"] = job.run_id
+        try:
+            self._history.update_chain_status(
+                chain_id,
+                status=str(payload.get("status") or "error"),
+                steps_json=payload.get("steps") or [],
+                error=payload.get("error"),
+            )
+        except Exception:
+            self._log.exception(
+                "run %s: failed to persist chain %s status", job.run_id, chain_id
+            )
+        return payload
 
     def _finish(
         self, job: _Job, *, status: str, error: str, tracker: CostTracker

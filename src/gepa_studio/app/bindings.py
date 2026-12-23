@@ -28,6 +28,7 @@ __all__ = [
     "LIVE_CALLS_ENABLED",
     "live_calls_enabled",
     "available_choices",
+    "validate_selection",
     "resolve_provider",
     "resolve_role_provider",
     "plan_snapshot",
@@ -228,12 +229,15 @@ def _declared_price(cfg, model_id: str):
 # resolve_provider
 # ---------------------------------------------------------------------------
 
-def resolve_provider(context: Any, selection: Any, *, tracker: Any, role: str = "task"):
-    """Validate a selection and build the provider (through the factory).
+def validate_selection(context: Any, selection: Any, *, check_gate: bool = True) -> dict:
+    """Validate one (connection_id, model_id) selection without building.
 
-    ``selection``: {"connection_id": str, "model_id": str}. Raises
-    :class:`BindingError` (Russian message) when the selection is unusable;
-    a demo connection is allowed only in demo mode.
+    Returns honest metadata for the plan/UI: connection_id, connection_name,
+    model_id, demo, adapter_supported, price_state, price_input_per_1m,
+    price_output_per_1m. Raises :class:`BindingError` (Russian message) for
+    any unusable selection: unknown/disabled connection, unregistered or
+    disabled model, unsupported adapter, demo outside demo mode, and the
+    live gate for real connections.
     """
     if not isinstance(selection, dict):
         raise BindingError(
@@ -249,10 +253,35 @@ def resolve_provider(context: Any, selection: Any, *, tracker: Any, role: str = 
 
     if _is_demo_selection(connection_id):
         _require_demo_mode(context)
-        return _build_demo_provider(context, connection_id, tracker)
+        from .demo import DEMO_MODEL_ID
+
+        if model_id != DEMO_MODEL_ID:
+            raise BindingError(
+                "Модель не найдена в каталоге этого подключения: "
+                "у демо-подключения одна подменная модель."
+            )
+        return {
+            "connection_id": connection_id,
+            "connection_name": "Демо-подключение (подменная модель)",
+            "model_id": model_id,
+            "demo": True,
+            "adapter_supported": True,
+            "price_state": "declared",
+            "price_input_per_1m": 0.0,
+            "price_output_per_1m": 0.0,
+        }
 
     cfg = _connection_or_raise(context, connection_id)
+    if not cfg.enabled:
+        raise BindingError(
+            "Подключение отключено: включите его в разделе «Провайдеры и модели» "
+            "или выберите другое подключение."
+        )
     entry = _registered_model_or_raise(context, cfg, model_id)
+    if entry is not None and not entry.enabled:
+        raise BindingError(
+            f"Модель «{model_id}» отключена: включите её или выберите другую."
+        )
 
     # Adapter support first: a clear message instead of a runtime failure.
     if not _adapter_supported(cfg):
@@ -262,16 +291,67 @@ def resolve_provider(context: Any, selection: Any, *, tracker: Any, role: str = 
         )
 
     # The live gate: real calls are refused until the app enables them.
-    if not live_calls_enabled(context):
+    # Checked BEFORE the model catalog: with live calls disabled the model
+    # registration cannot change the answer, and the honest reason is the
+    # closed gate. Plan previews describe the plan WITHOUT requiring the
+    # gate (check_gate=False); a real launch always checks it.
+    if check_gate and not live_calls_enabled(context):
         raise LiveCallsDisabledError(
             "Живые вызовы отключены: запуск на реальных подключениях "
             "недоступен до отдельного решения владельца."
         )
 
+    return {
+        "connection_id": cfg.id,
+        "connection_name": cfg.name,
+        "model_id": model_id,
+        "demo": False,
+        "adapter_supported": True,
+        "price_state": _price_state_for(cfg, model_id),
+        "price_input_per_1m": _price_input_for(cfg, model_id),
+        "price_output_per_1m": _price_output_for(cfg, model_id),
+    }
+
+
+def resolve_provider(context: Any, selection: Any, *, tracker: Any, role: str = "task"):
+    """Validate a selection and build the provider (through the factory).
+
+    ``selection``: {"connection_id": str, "model_id": str}. Raises
+    :class:`BindingError` (Russian message) when the selection is unusable;
+    a demo connection is allowed only in demo mode. The concrete model entry
+    (its tariff/limits/enabled flag) and the test transport hook are passed
+    to the existing factory — no second provider mechanism is introduced.
+    """
+    from .demo import is_demo_connection_id
+
+    if not isinstance(selection, dict):
+        raise BindingError(
+            "Некорректное описание модели: ожидается объект с полями "
+            "connection_id и model_id."
+        )
+    connection_id = selection.get("connection_id")
+    if isinstance(connection_id, str) and is_demo_connection_id(connection_id):
+        validate_selection(context, selection)
+        return _build_demo_provider(context, connection_id, tracker)
+
+    meta = validate_selection(context, selection)
+    cfg = _connection_or_raise(context, meta["connection_id"])
+    entry = _registered_model_or_raise(context, cfg, meta["model_id"])
+
     from gepa_studio.factory import build_provider
 
+    transport = async_transport = None
+    transport_factory = getattr(context, "provider_transport_factory", None)
+    if callable(transport_factory):
+        transport = transport_factory()
+        async_transport = transport_factory()
+
     try:
-        provider = build_provider(cfg, context.connections, tracker=tracker)
+        provider = build_provider(
+            cfg, context.connections, tracker=tracker,
+            model=meta["model_id"], model_entry=entry,
+            transport=transport, async_transport=async_transport,
+        )
     except Exception as exc:
         raise BindingError(
             "Не удалось подготовить провайдера: " + _ru_build_error(exc)
@@ -367,15 +447,16 @@ def plan_snapshot(
         selection = selections[role] or {}
         connection_id = selection.get("connection_id") or ""
         model_id = selection.get("model_id") or ""
-        cfg = _connection_or_raise(context, connection_id)
+        meta = validate_selection(context, selection, check_gate=False)
         roles.append({
             "role": role,
-            "connection_id": cfg.id,
-            "connection_name": cfg.name,
-            "model_id": model_id,
-            "price_state": _price_state_for(cfg, model_id),
-            "price_input": _price_input_for(cfg, model_id),
-            "price_output": _price_output_for(cfg, model_id),
+            "connection_id": meta["connection_id"],
+            "connection_name": meta["connection_name"],
+            "model_id": meta["model_id"],
+            "demo": bool(meta.get("demo")),
+            "price_state": meta["price_state"],
+            "price_input": meta["price_input_per_1m"],
+            "price_output": meta["price_output_per_1m"],
             "enabled": True,
         })
     snapshot = {
@@ -413,6 +494,7 @@ def _confirmation_hash(snapshot: dict) -> str:
                     "connection_id": item["connection_id"],
                     "model_id": item["model_id"],
                     "price_state": item["price_state"],
+                    "demo": bool(item.get("demo")),
                 }
                 for item in snapshot["roles"]
             ],

@@ -288,9 +288,15 @@ def run_to_response(run: dict) -> dict:
         # versioning carry their prompt text directly and have no version —
         # an honest "legacy" marker, never a silent rewrite of history.
         "prompt_version_id": (run.get("params") or {}).get("prompt_version_id"),
+        "prompt_version_number": (run.get("params") or {}).get(
+            "prompt_version_number"
+        ),
         "prompt_version_legacy": (
             run.get("params") or {}
         ).get("prompt_version_id") is None,
+        # Chain runs: steps with per-step state/result/error (None otherwise).
+        "chain": result.get("chain"),
+        "rerun_of": (run.get("params") or {}).get("rerun_of"),
     }
 
 

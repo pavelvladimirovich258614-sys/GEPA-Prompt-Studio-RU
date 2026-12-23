@@ -272,7 +272,12 @@ def main() -> int:
           f"{len(tasks_after)} задач(и)")
     r = client.get(f"/api/tasks/{task_p['task_id']}")
     snap = r.json()
-    check(r.status_code == 200 and snap.get("from_history") is True,
+    # After the session-restore block a restarted app reopens the task as a
+    # live, continuable session (from_history=False + session snapshot).
+    # Both shapes are honest: a legacy snapshot opens read-only.
+    check(r.status_code == 200 and (
+              snap.get("from_history") is True or bool(snap.get("session"))
+          ),
           "снимок задачи открывается после перезапуска")
     check(snap["spec"]["raw_request"] == python_ex["request"],
           "исходный запрос сохранён дословно")
