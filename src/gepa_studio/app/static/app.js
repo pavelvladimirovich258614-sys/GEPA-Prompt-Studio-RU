@@ -1784,12 +1784,19 @@
       type: 'button',
       text: 'Сохранить лимит',
       onclick: () => {
-        const raw = limitInput.value.trim();
+        const result = parseNumericField(limitInput.value);
+        if (result.error) {
+          setFieldInvalid(limitInput, true);
+          if (status) status.textContent = result.error;
+          limitInput.focus();
+          return;
+        }
+        setFieldInvalid(limitInput, false);
         runModelAction(connection, box, status, async () => {
           await api(modelsUrl(connection, modelId), {
             method: 'PATCH',
             // Empty field removes the limit: explicit null, not absence.
-            body: { max_cost_usd: raw === '' ? null : Number(raw) },
+            body: { max_cost_usd: result.value },
           });
         });
       },
@@ -1843,13 +1850,20 @@
               idInput.focus();
               return;
             }
-            const rawLimit = limitInput.value.trim();
+            const limitResult = parseNumericField(limitInput.value);
+            if (limitResult.error) {
+              setFieldInvalid(limitInput, true);
+              if (status) status.textContent = limitResult.error;
+              limitInput.focus();
+              return;
+            }
+            setFieldInvalid(limitInput, false);
             runModelAction(connection, box, status, async () => {
               await api('api/connections/' + encodeURIComponent(connection.id) + '/models', {
                 method: 'POST',
                 body: {
                   model_id: modelId,
-                  max_cost_usd: rawLimit === '' ? null : Number(rawLimit),
+                  max_cost_usd: limitResult.value,
                 },
               });
               showToast('Модель добавлена в каталог (статус «Не проверена»).', 'success');
@@ -1934,12 +1948,20 @@
     const statusSlot = note.querySelector('.inline-status');
     saveBtn.addEventListener('click', async () => {
       const body = {};
-      inputs.forEach((row) => {
+      for (const row of inputs) {
         // Empty field REMOVES the limit/price (explicit null); a filled
-        // field sets the number. Absence is not expressible here — the
-        // form always sends every editable field.
-        body[row.key] = row.input.value.trim() === '' ? null : Number(row.input.value);
-      });
+        // field must parse as a FINITE number (review F6) — «1e999»/«abc»
+        // are rejected here instead of silently becoming null.
+        const result = parseNumericField(row.input.value);
+        if (result.error) {
+          setFieldInvalid(row.input, true);
+          statusSlot.textContent = result.error;
+          row.input.focus();
+          return;
+        }
+        setFieldInvalid(row.input, false);
+        body[row.key] = result.value;
+      }
       if (!Object.keys(body).length) {
         statusSlot.textContent = 'Введите хотя бы одно значение.';
         return;
@@ -1983,6 +2005,30 @@
       result[line.slice(0, colonIndex).trim()] = line.slice(colonIndex + 1).trim();
     });
     return result;
+  }
+
+  // Review F6: numeric form fields are parsed ONLY here. A bare Number()
+  // maps «1e999» to Infinity and «abc» to NaN, and JSON.stringify turns both
+  // into null — the server would silently REMOVE the limit instead of
+  // reporting an error. An empty string stays a deliberate null (removal).
+  function parseNumericField(raw) {
+    const text = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (text === '') return { value: null, error: null };
+    const num = Number(text);
+    if (!Number.isFinite(num)) {
+      return {
+        value: null,
+        error: 'Введите конечное число (например, 0.5). Пустое поле — снять значение.',
+      };
+    }
+    return { value: num, error: null };
+  }
+
+  // Marks (or clears) the field-level invalid state for a numeric field.
+  function setFieldInvalid(node, invalid) {
+    if (!node) return;
+    if (invalid) node.setAttribute('aria-invalid', 'true');
+    else node.removeAttribute('aria-invalid');
   }
 
   function clearFormFields() {
@@ -2051,11 +2097,21 @@
     if (apiKey) body.api_key = apiKey;
     if (Object.keys(secretHeaders).length) body.secret_headers = secretHeaders;
     if (Object.keys(safeHeaders).length) body.safe_headers = safeHeaders;
-    [['max_cost_usd', '#conn-max-cost'], ['max_calls', '#conn-max-calls'],
-      ['price_input_per_1m', '#conn-price-in'], ['price_output_per_1m', '#conn-price-out']].forEach((pair) => {
-      const raw = $(pair[1]).value.trim();
-      if (raw !== '') body[pair[0]] = Number(raw);
-    });
+    for (const pair of [['max_cost_usd', '#conn-max-cost'], ['max_calls', '#conn-max-calls'],
+      ['price_input_per_1m', '#conn-price-in'], ['price_output_per_1m', '#conn-price-out']]) {
+      // Filled fields must parse as FINITE numbers (review F6); empty stays
+      // unset — the key is simply not sent on creation.
+      const node = $(pair[1]);
+      const result = parseNumericField(node.value);
+      if (result.error) {
+        setFieldInvalid(node, true);
+        status.append(errorBox(result.error));
+        node.focus();
+        return;
+      }
+      setFieldInvalid(node, false);
+      if (result.value !== null) body[pair[0]] = result.value;
+    }
     const submitBtn = $('#connection-form').querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
     const finish = () => {

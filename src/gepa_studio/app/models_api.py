@@ -158,7 +158,43 @@ def api_add_model(connection_id: str, body: ModelCreateBody, request: Request):
 
 
 # ---------------------------------------------------------------------------
+# POST /api/connections/{connection_id}/models/{model_id}/roles
+# The :path converter (review F2) keeps provider-qualified ids like
+# "openai/gpt-4o" addressable: with a plain {model_id} the decoded slash made
+# this request fall through to the PATCH/DELETE :path routes → 405 «Method
+# Not Allowed». Declared BEFORE the other {model_id:path} routes so a literal
+# "/roles" suffix never has to outrun them on partial matches.
+# ---------------------------------------------------------------------------
+
+@models_router.post("/api/connections/{connection_id}/models/{model_id:path}/roles")
+def api_assign_role(connection_id: str, model_id: str, body: ModelRoleBody,
+                    request: Request):
+    ctx = _context(request)
+    _reject_demo_connection(connection_id)
+    _require_connection(ctx, connection_id)
+    try:
+        role = ModelRole(body.role)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=(
+            "Неизвестная роль модели. Доступные роли: "
+            + ", ".join(KNOWN_ROLE_VALUES) + "."
+        ))
+    registry = ctx.model_registry
+    _require_model(ctx, connection_id, model_id)
+    if body.assigned:
+        registry.assign_role(connection_id, model_id, role)
+    else:
+        registry.unassign_role(connection_id, model_id, role)
+    registry.save()
+    return registry.get(connection_id, model_id).public_dict()
+
+
+# ---------------------------------------------------------------------------
 # PATCH /api/connections/{connection_id}/models/{model_id}
+# Validate-then-apply (review F5): every field is validated BEFORE any of
+# them is applied — a PATCH that fails validation must not half-apply the
+# valid-looking fields in memory (the next save() would persist the
+# half-applied state).
 # ---------------------------------------------------------------------------
 
 @models_router.patch("/api/connections/{connection_id}/models/{model_id:path}")
@@ -174,6 +210,12 @@ def api_patch_model(connection_id: str, model_id: str, body: ModelPatchBody,
             "(enabled, is_primary, max_cost_usd)."
         ))
     entry = _require_model(ctx, connection_id, model_id)
+    # --- validation of ALL fields first (nothing applied yet) ---
+    if "max_cost_usd" in data:
+        _validate_limit(data["max_cost_usd"])
+    # enabled/is_primary are strictly typed by the pydantic schema; there is
+    # nothing else that can fail below.
+    # --- apply ---
     registry = ctx.model_registry
     if "enabled" in data:
         registry.set_enabled(connection_id, model_id, bool(data["enabled"]))
@@ -184,41 +226,10 @@ def api_patch_model(connection_id: str, model_id: str, body: ModelPatchBody,
             # Unmark this model only; another primary (if any) is untouched.
             registry.get(connection_id, model_id).is_primary = False
     if "max_cost_usd" in data:
-        _validate_limit(data["max_cost_usd"])
         # Explicit null removes the limit; an absent key never touches it.
         registry.get(connection_id, model_id).max_cost_usd = data["max_cost_usd"]
     registry.save()
     return entry.public_dict()
-
-
-# ---------------------------------------------------------------------------
-# POST /api/connections/{connection_id}/models/{model_id}/roles
-# (declared BEFORE the {model_id:path} routes so a literal "/roles" suffix is
-# never swallowed by the slash-matching path converter)
-# ---------------------------------------------------------------------------
-
-@models_router.post("/api/connections/{connection_id}/models/{model_id}/roles")
-def api_assign_role(connection_id: str, model_id: str, body: ModelRoleBody,
-                    request: Request):
-    ctx = _context(request)
-    _reject_demo_connection(connection_id)
-    _require_connection(ctx, connection_id)
-    try:
-        role = ModelRole(body.role)
-    except ValueError:
-        raise HTTPException(status_code=400, detail=(
-            "Неизвестная роль модели. Доступные роли: "
-            + ", ".join(KNOWN_ROLE_VALUES) + "."
-        ))
-    registry = ctx.model_registry
-    if body.assigned:
-        _require_model(ctx, connection_id, model_id)
-        registry.assign_role(connection_id, model_id, role)
-    else:
-        _require_model(ctx, connection_id, model_id)
-        registry.unassign_role(connection_id, model_id, role)
-    registry.save()
-    return registry.get(connection_id, model_id).public_dict()
 
 
 # ---------------------------------------------------------------------------

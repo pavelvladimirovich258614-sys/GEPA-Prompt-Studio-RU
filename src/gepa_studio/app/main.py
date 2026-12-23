@@ -779,11 +779,19 @@ def create_app(
     @app.post("/api/connections", status_code=201)
     def api_create_connection(body: ConnectionBody, request: Request):
         ctx: AppContext = request.app.state.context
+        # Same rule as POST /key (review F5, 2026-12-24): a blank or
+        # whitespace-only key is a mistake — reject it instead of storing
+        # junk and reporting has_api_key=true.
+        api_key = (body.api_key or "").strip()
+        if body.api_key is not None and not api_key:
+            raise HTTPException(status_code=400, detail=(
+                "Ключ не может быть пустым."
+            ))
         cfg = _connection_config_from_body(body)
         try:
             created = ctx.connections.create(
                 cfg,
-                api_key=(body.api_key or None),
+                api_key=(api_key or None),
                 secret_header_values=(body.secret_headers or None),
             )
         except ValueError as exc:
@@ -968,7 +976,15 @@ def _same_origin(value: str, host_header: str) -> bool:
     # is allowed, but any other host name (or a different port) is not.
     if target_host not in ("127.0.0.1", "localhost"):
         return False
-    return parts.port == target.port
+    # Port access RAISES ValueError for a malformed port (e.g. a crafted
+    # Origin "http://127.0.0.1:8765.evil.com"); such a source is simply not
+    # ours — reject instead of crashing (review F2, 2026-12-24).
+    try:
+        origin_port = parts.port
+        target_port = target.port
+    except ValueError:
+        return False
+    return origin_port == target_port
 
 
 def _host_allowed(host_header: str) -> bool:
@@ -982,6 +998,13 @@ def _host_allowed(host_header: str) -> bool:
     """
     text = (host_header or "").strip()
     if not text:
+        return False
+    # Malformed Host headers are rejected BEFORE any (lenient) URL parsing
+    # (review F3, 2026-12-24): strip()/urlsplit() would otherwise silently
+    # normalize away whitespace and userinfo ('@') and accept them. A real
+    # browser never sends a Host containing whitespace, '@' or non-ASCII.
+    raw = host_header or ""
+    if any(ch.isspace() for ch in raw) or "@" in raw or not raw.isascii():
         return False
     try:
         parsed = urlsplit(f"http://{text}")
