@@ -230,6 +230,21 @@ class ExperimentRunner:
             )
         run_id = uuid.uuid4().hex[:12]
 
+        # Stop pre-check for ALL modes (review finding #7): a stop requested
+        # before/at start must yield stopped_by_user even in QUICK, where no
+        # evaluator would ever see the event. Zero provider calls either way.
+        if self._stop_event is not None and self._stop_event.is_set():
+            return self._stopped_result(
+                run_id=run_id,
+                mode=mode_normalized,
+                stop_kind="stopped_by_user",
+                error_message=None,
+                seed_prompt_text=seed_prompt_text,
+                candidates=[],
+                evaluations=[],
+                criteria=[],
+            )
+
         seed_record = CandidateRecord(iteration=0, text=seed_prompt_text, score=0.0, source="seed")
 
         # Media categories: honest refusal BEFORE any provider call.

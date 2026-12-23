@@ -81,8 +81,11 @@
 D:\GEPA-Prompt-Studio-RU\
 ├── .venv\                  # Виртуальное окружение (не коммитить)
 ├── docs\                   # Документация (вкл. research/ — сырые материалы)
-├── src\gepa_studio\        # Код студии: Provider Manager, подготовка задачи, профили, стратегии
-├── tests\                  # Тесты (pytest, 376 шт.; conftest блокирует внешнюю сеть)
+├── src\gepa_studio\        # Код студии: Provider Manager, подготовка задачи,
+│                           #   prompt_gen (seed-промпты), experiments (QUICK/PRO/DEEP),
+│                           #   storage (SQLite-история), app (локальный FastAPI + RU-интерфейс)
+├── scripts\                # start_studio.ps1 (запуск приложения), e2e_check.py, live_test_gepa.py
+├── tests\                  # Тесты (pytest, 560 шт.; conftest блокирует внешнюю сеть)
 ├── gepa-official\          # Клон GEPA для изучения (не коммитить)
 ├── .env.example            # Шаблон переменных окружения
 ├── .gitignore
@@ -142,6 +145,10 @@ mock = MockProvider(response_text="...", fail_with="rate_limit")  # инъекц
 - `gepa_studio.task` — ЭТАП 3.1 (+rev.1): TaskSpec (факты/предположения РАЗДЕЛЬНО; SOURCE_DATA хранится дословно — код/JSON с переносами; Model ID с точками не рвётся), RuleIntentAnalyzer (без придумывания, с evidence) + ProviderTaskAnalyzer (модельный анализ через переданный провайдер, строгий JSON, ошибки → AnalysisError), RuleTaskClassifier (каталог 22+2 категорий, multi-label/ambiguous/unknown), ClarificationEngine (обязательные/необязательные вопросы, без повторов), TaskPreparationService — валидация ВСЕГО пакета ответов до применения; статусы needs_clarification / incomplete / ready / analysis_failed; обязательное поле удовлетворено ТОЛЬКО фактом пользователя (предположение требует подтверждения, отказ = incomplete со списком блокеров, ready считается по всей спецификации); скрытых облачных вызовов нет
 - `gepa_studio.profiles` — ModelProfileRegistry + 7 STUB-профилей
 - `gepa_studio.strategies` — QUICK/PRO/DEEP с правилами заявлений об улучшении
+- `gepa_studio.prompt_gen` — большой блок: генератор исходных (seed) промптов (детерминированные русские шаблоны 5 артефактов, multi-artifact, честный generation_method; модельный вариант — через внедрённого провайдера)
+- `gepa_studio.experiments` — большой блок: ExperimentRunner (QUICK/PRO/DEEP; PRO/DEEP — настоящий gepa.optimize_anything; явные критерии; остановка stop_event/бюджет с фактическим учётом вызовов; UNSUPPORTED для медиа)
+- `gepa_studio.storage` — большой блок: SQLite-история (tasks/runs, WAL, атомарность), экспорт md/json/txt без секретов
+- `gepa_studio.app` — большой блок: локальное FastAPI-приложение на 127.0.0.1 (`python -m gepa_studio.app [--demo]`), защита X-Studio-Request + Origin/Host, менеджер запусков (один активный, реальная остановка), деморежим на MockProvider, русский интерфейс в app/static (4 раздела, без localStorage/CDN)
 
 ---
 
@@ -247,7 +254,9 @@ cd D:\GEPA-Prompt-Studio-RU
 .venv/scripts/python.exe -m pytest tests/ -v
 ```
 
-Ожидаемый результат: **376 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2, 61 — ЭТАП 3.1, 19 — ЭТАП 3.1 rev. 1). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортов отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
+Ожидаемый результат: **560 passed** (43 — ЭТАП 1, 224 — ЭТАП 2 rev. 1–4.1, 29 — rev. 4.2, 61 — ЭТАП 3.1, 19 — ЭТАП 3.1 rev. 1, 67 — prompt_gen/experiments, 83 — storage/app, 34 — интерфейс). Набор выполняется С БЛОКИРОВКОЙ внешней сети (conftest `_no_external_network`): попытки socket.connect/connect_ex, getaddrinfo и реальных httpx-транспортиров отклоняются и фиксируются; loopback/socketpair работает; живые проверки — только явно через scripts/live_test_gepa.py.
+
+Сквозные проверки приложения: `.venv/scripts/python.exe scripts/e2e_check.py` (42 проверки: демо-сценарий, перезапуск истории, защита API). Запуск интерфейса: `powershell -File scripts\start_studio.ps1 [-Demo] [-Port 8765]` → http://127.0.0.1:8765/
 
 ---
 
@@ -267,9 +276,9 @@ cd D:\GEPA-Prompt-Studio-RU
 
 ---
 
-## Большой автономный блок (поручение владельца 2026-12-24) — В РАБОТЕ
+## Большой автономный блок (поручение владельца 2026-12-24) — РЕАЛИЗОВАНО
 
-Владелец уехал и разрешил автономный блок: первая рабочая локальная версия с русским интерфейсом (запрос → анализ и уточнения → подготовленная задача → исходный промпт → режим → результат и объяснение → сохранённая история). Разрешено: локальный FastAPI + статический фронт на 127.0.0.1, генератор промптов, QUICK/PRO/DEEP на настоящем GEPA 0.1.4, SQLite-история, демонстрационный режим без ключей, делегирование сабагентам. Запрещено: сервер 162.141.123.187, DNS, публичный деплой, боты, MCP, Docker, Electron, живые вызовы моделей, автозапуск Windows и изменение firewall (только 127.0.0.1). Команды запуска и подробности — docs/STAGE_BIG_BLOCK_REPORT.md.
+Владелец уехал и разрешил автономный блок: первая рабочая локальная версия с русским интерфейсом (запрос → анализ и уточнения → подготовленная задача → исходный промпт → режим → результат и объяснение → сохранённая история). Реализовано: локальный FastAPI + статический фронт на 127.0.0.1, генератор промптов, QUICK/PRO/DEEP на настоящем GEPA 0.1.4, SQLite-история, демонстрационный режим без ключей; работа выполнена координатором с тремя сабагентами и независимым ревью. Запрещено (соблюдалось): сервер 162.141.123.187, DNS, публичный деплой, боты, MCP, Docker, Electron, живые вызовы моделей, автозапуск Windows и изменение firewall (только 127.0.0.1). Команды запуска и подробности — docs/STAGE_BIG_BLOCK_REPORT.md.
 
 ## Следующий шаг (ЭТАП 3.2+ — только после согласования владельца)
 

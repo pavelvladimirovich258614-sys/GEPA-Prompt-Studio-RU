@@ -231,12 +231,17 @@ def run_to_response(run: dict) -> dict:
         "total_cost_usd": cost_raw.get("total_cost_usd"),
         "has_unknown_cost": bool(cost_raw.get("has_unknown_cost", False)),
         "calls": cost_raw.get("calls", 0),
+        # Canonical form (cross-review #5/#6): "calls" = logical calls,
+        # "sent_calls" = actually sent ones (None = unknown, never invented),
+        # "confirmed_cost_usd" = confirmed part (None = none).
+        "sent_calls": cost_raw.get("sent_calls"),
         # tracker.summary() names it "http_attempts_incl_retries"; the
         # experiments runner's reduced summary names it "http_attempts".
         "attempts": cost_raw.get(
             "http_attempts_incl_retries",
             cost_raw.get("http_attempts", cost_raw.get("attempts", 0)),
         ),
+        "confirmed_cost_usd": cost_raw.get("confirmed_cost_usd"),
         "reserved_cost_usd": cost_raw.get("reserved_cost_usd", 0.0),
     }
     return {

@@ -607,7 +607,10 @@ def create_app(
         outcome = ctx.runs.stop(run_id)
         if outcome is None:
             raise HTTPException(status_code=404, detail="Запуск не найден.")
-        return {"stopped": bool(outcome)}
+        # Honest idempotency (review finding #3): an active run is stopped
+        # (true, repeatedly); a run that already finished cannot be stopped
+        # — say so explicitly instead of claiming success.
+        return {"stopped": bool(outcome), "already_finished": not outcome}
 
     @app.get("/api/runs")
     def api_list_runs(request: Request, task_id: Optional[str] = None):
@@ -672,10 +675,16 @@ def create_app(
     def api_connections(request: Request):
         ctx: AppContext = request.app.state.context
         items: list[dict] = []
+        # Both kinds are shown, each honestly labeled (review finding #4):
+        # real user connections stay visible in demo mode too — a connection
+        # the user created must not silently disappear from the list; demo
+        # connections carry demo=true and exist only in demo mode.
         if not ctx.demo_mode:
             for info in ctx.connections.list():
                 items.append(_connection_item(ctx, info.id))
         else:
+            for info in ctx.connections.list():
+                items.append(_connection_item(ctx, info.id))
             items.extend(demo_connection_dicts())
         return {"connections": items}
 
@@ -939,8 +948,11 @@ def _parse_auth_type(value: str) -> AuthType:
 
 
 def _mask_of(key: str) -> str:
-    tail = key[-4:] if len(key) >= 4 else ""
-    return "••••" + tail
+    # Show a tail ONLY for long enough values: for a 4-char key the old
+    # mask ("••••" + last 4) revealed the WHOLE secret (review finding #2).
+    if len(key) >= 8:
+        return "••••" + key[-4:]
+    return "••••"
 
 
 def _reject_demo_connection(ctx: AppContext, connection_id: str) -> None:

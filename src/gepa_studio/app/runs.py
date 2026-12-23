@@ -111,6 +111,38 @@ class ActiveRun:
     stop_event: threading.Event
 
 
+def _normalize_cost(cost: dict) -> dict:
+    """Canonical cost record stored in history (review findings #5/#6).
+
+    Two source forms exist:
+    - ExperimentRunner.cost_summary ("calls" = logical calls, "sent_calls",
+      "http_attempts", no "confirmed_cost_usd");
+    - CostTracker.summary() ("calls" = record count incl. unsent attempts,
+      "logical_calls", "http_attempts_incl_retries", "confirmed_cost_usd").
+    Output: "calls" always means LOGICAL calls; every key below exists;
+    unknown values stay None instead of being invented as 0.
+    """
+    out = dict(cost)
+    if "logical_calls" in out:  # tracker.summary() form
+        out["calls"] = out.get("logical_calls")
+        out["http_attempts"] = out.get("http_attempts_incl_retries")
+        out["sent_calls"] = None  # not derivable from this form; do not invent
+        out.pop("logical_calls", None)
+        out.pop("http_attempts_incl_retries", None)
+    else:  # runner cost_summary form
+        out.setdefault("sent_calls", out.get("calls"))
+        out.setdefault("http_attempts", None)
+    out.setdefault("calls", None)
+    out.setdefault("total_cost_usd", None)
+    out.setdefault("confirmed_cost_usd", None)
+    out.setdefault("has_unknown_cost", False)
+    out.setdefault("reserved_cost_usd", 0.0)
+    out.setdefault("in_flight_calls", 0)
+    out.setdefault("prompt_tokens", None)
+    out.setdefault("completion_tokens", None)
+    return out
+
+
 class RunManager:
     """Owns the single active experiment slot and its worker thread."""
 
@@ -168,22 +200,33 @@ class RunManager:
                 run_id=run_id, task_id=task_id,
                 status=RUN_STATUS_QUEUED, stop_event=stop_event,
             )
-        run_dir.mkdir(parents=True, exist_ok=True)
-        self._history.save_run({
-            "run_id": run_id,
-            "task_id": task_id,
-            "mode": mode,
-            "status": RUN_STATUS_QUEUED,
-            "demo": demo,
-            "params": params or {},
-            "seed_prompt_text": seed_prompt_text,
-            "created_at": _utcnow(),
-        })
-        thread = threading.Thread(
-            target=self._worker, args=(job,),
-            name=f"studio-run-{run_id}", daemon=True,
-        )
-        thread.start()
+        # Everything AFTER the slot is taken is failure-prone (disk, DB,
+        # thread start): any failure here must release the slot again, or a
+        # broken save_run/mkdir would leave a phantom "active" run that
+        # answers 409 to every later POST until the process restarts
+        # (review finding #1).
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            self._history.save_run({
+                "run_id": run_id,
+                "task_id": task_id,
+                "mode": mode,
+                "status": RUN_STATUS_QUEUED,
+                "demo": demo,
+                "params": params or {},
+                "seed_prompt_text": seed_prompt_text,
+                "created_at": _utcnow(),
+            })
+            thread = threading.Thread(
+                target=self._worker, args=(job,),
+                name=f"studio-run-{run_id}", daemon=True,
+            )
+            thread.start()
+        except Exception:
+            with self._lock:
+                if self._active is not None and self._active.run_id == run_id:
+                    self._active = None
+            raise
         return run_id
 
     def stop(self, run_id: str) -> Optional[bool]:
@@ -260,6 +303,10 @@ class RunManager:
         cost = getattr(result, "cost_summary", None)
         if not isinstance(cost, dict) or not cost:
             cost = tracker.summary()
+        # One canonical cost form in history (review findings #5/#6):
+        # "calls" is ALWAYS logical calls, "sent_calls" is sent ones, and
+        # "confirmed_cost_usd" exists explicitly (None = not known).
+        cost = _normalize_cost(cost)
         candidates = []
         for candidate in getattr(result, "candidates", None) or []:
             candidates.append({
@@ -302,7 +349,7 @@ class RunManager:
         try:
             self._history.update_run(
                 job.run_id, status=status, error=error,
-                finished_at=_utcnow(), cost=tracker.summary(),
+                finished_at=_utcnow(), cost=_normalize_cost(tracker.summary()),
             )
         except Exception:  # pragma: no cover - history failures must not crash
             self._log.exception("run %s: failed to persist terminal status", job.run_id)
