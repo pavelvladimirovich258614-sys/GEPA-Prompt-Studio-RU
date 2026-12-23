@@ -112,6 +112,12 @@ systemctl --user daemon-reload
 systemctl --user enable "$SERVICE" >/dev/null 2>&1 || true
 systemctl --user restart "$SERVICE"
 
+# Ждём готовности uvicorn (импорт приложения занимает пару секунд; сразу
+# после restart порт ещё не открыт).
+for _ in range(40); do
+    if curl -s -o /dev/null "http://127.0.0.1:${PORT}/login"; then break; fi
+    sleep 1
+done
 say "7/7 Проверка живого экземпляра"
 GEPA_PORT="$PORT" bash scripts/server/healthcheck.sh
 

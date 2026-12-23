@@ -47,6 +47,12 @@ git checkout --quiet --detach "$TARGET"
 systemctl --user daemon-reload
 systemctl --user restart "$SERVICE"
 
+# Ждём готовности uvicorn (импорт приложения занимает пару секунд; сразу
+# после restart порт ещё не открыт).
+for _ in range(40); do
+    if curl -s -o /dev/null "http://127.0.0.1:${PORT}/login"; then break; fi
+    sleep 1
+done
 say "Проверка живого экземпляра"
 GEPA_PORT="$PORT" bash scripts/server/healthcheck.sh
 say "Откат выполнен на $TARGET. Вернуть предыдущий: git checkout $CURRENT && systemctl --user restart $SERVICE"

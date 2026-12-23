@@ -840,3 +840,25 @@ class TestAuthWiring:
         assert "HttpOnly" in cookie
         assert "secure" in cookie.lower()
         assert client.get("/api/state").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 8. Предпроверка порта (регресс: TIME_WAIT после перезапуска на Linux)
+# ---------------------------------------------------------------------------
+
+class TestPortPrecheck:
+    def test_free_and_busy_port_detection(self):
+        import socket
+        from gepa_studio.app.__main__ import _port_is_free
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        busy_port = listener.getsockname()[1]
+        try:
+            assert _port_is_free(busy_port) is False
+        finally:
+            listener.close()
+        # After closing a listener with an accepted connection the port may
+        # sit in TIME_WAIT: the check must not report it as busy on POSIX.
+        assert _port_is_free(busy_port) is True

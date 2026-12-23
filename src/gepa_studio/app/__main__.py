@@ -117,8 +117,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _port_is_free(port: int) -> bool:
-    """Best-effort pre-check so a busy port yields a Russian message."""
+    """Best-effort pre-check so a busy port yields a Russian message.
+
+    On POSIX SO_REUSEADDR is set before the probe bind: right after a
+    restart there are TIME_WAIT sockets on this port (recent browser
+    connections), and binding without SO_REUSEADDR would falsely report
+    the port as busy while uvicorn itself (which sets it) would bind fine.
+    A genuinely LISTENING socket on the port still fails the bind → False.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("127.0.0.1", port))
         except OSError:
