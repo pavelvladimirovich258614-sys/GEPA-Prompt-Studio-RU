@@ -3,14 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#7c3aed">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#11141b">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f5fb">
   <meta name="description" content="GEPA Prompt Studio — студия промптов: подготовка задачи, генерация промпта, эксперименты, история и подключения ИИ-провайдеров.">
   <title>GEPA Prompt Studio — студия промптов</title>
   <link rel="icon" href="/favicon.ico?v=1" sizes="16x16 32x32 48x48">
   <link rel="icon" href="/favicon.svg?v=1" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
   <link rel="shortcut icon" href="/favicon.ico?v=1">
+  <script>(function(){try{var m=document.cookie.match(/(?:^|;\s*)gepa_theme=([^;]+)/);var v=m?decodeURIComponent(m[1]):'system';if(v!=='light'&&v!=='dark'&&v!=='system')v='system';var r=v==='system'?(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):v;var d=document.documentElement;d.setAttribute('data-theme',r);d.setAttribute('data-theme-preference',v);d.style.setProperty('color-scheme',r);}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -26,13 +28,18 @@
         </span>
       </div>
       <nav class="app-nav" aria-label="Разделы приложения">
-        <a href="#new" data-nav-link="new">Новая задача</a>
-        <a href="#prompt" data-nav-link="prompt">Промпт и эксперимент</a>
-        <a href="#history" data-nav-link="history">История</a>
-        <a href="#providers" data-nav-link="providers">ИИ-провайдеры и модели</a>
-        <a href="#chains" data-nav-link="chains">Цепочки</a>
+        <a href="#new" data-nav-link="new" data-testid="nav-new">Новый промпт</a>
+        <a href="#prompt" data-nav-link="prompt" data-testid="nav-prompt">Эксперименты</a>
+        <a href="#history" data-nav-link="history" data-testid="nav-history">История</a>
+        <a href="#providers" data-nav-link="providers" data-testid="nav-providers">Модели и подключения</a>
+        <a href="#chains" data-nav-link="chains" data-testid="nav-chains">Цепочки</a>
       </nav>
       <div class="header-actions">
+        <div class="theme-switch" role="group" aria-label="Тема оформления">
+          <button type="button" data-theme-value="system" data-testid="theme-btn-system" aria-pressed="true">Как в системе</button>
+          <button type="button" data-theme-value="light" data-testid="theme-btn-light" aria-pressed="false">Дневная</button>
+          <button type="button" data-theme-value="dark" data-testid="theme-btn-dark" aria-pressed="false">Ночная</button>
+        </div>
         <button id="btn-logout" class="btn btn-ghost btn-small" type="button" hidden>Выйти</button>
       </div>
     </div>
@@ -53,37 +60,49 @@
       <div class="error-box">Для работы студии нужен включённый JavaScript: интерфейс общается с сервером приложения.</div>
     </noscript>
 
-    <!-- ================= Раздел 1: Новая задача ================= -->
+    <!-- ================= Раздел 1: Новый промпт (мастер на одном экране) ================= -->
     <section id="section-new" class="app-section" aria-labelledby="title-new">
-      <h2 id="title-new">Новая задача</h2>
-      <p class="section-lead">Опишите, какой промпт вам нужен. Локальный анализатор разберёт запрос, отделит факты от предположений и задаст уточняющие вопросы. Ничего не отправляется в интернет.</p>
+      <h2 id="title-new" title="Новая задача">Новый промпт</h2>
+      <p class="section-lead">Опишите задачу обычными словами — мастер сам задаст уточняющие вопросы и соберёт готовый промпт на этом же экране. Ничего не отправляется в интернет без вашего действия.</p>
 
-      <div class="card">
-        <h3>Запрос</h3>
+      <ol class="wizard-steps" aria-label="Шаги создания промпта">
+        <li><strong>1. Опишите задачу</strong><span>Что должен делать промпт</span></li>
+        <li><strong>2. Уточнения</strong><span>Если нужны детали</span></li>
+        <li><strong>3. Готовый промпт</strong><span>Копировать, улучшить, сохранить</span></li>
+      </ol>
+
+      <div class="card" id="new-prompt-card" data-testid="new-prompt-card">
         <div class="field">
-          <label for="request-text">Опишите задачу для промпта</label>
-          <textarea id="request-text" class="input" rows="6"
-            placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и абзацами"></textarea>
-          <p class="field-hint">Подсказка: Ctrl+Enter — отправить на анализ.</p>
+          <label for="request-text">Что должен делать промпт?</label>
+          <textarea id="request-text" data-testid="request-text" class="input" rows="5"
+            placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и короткими абзацами. Опишите цель, аудиторию, формат и ограничения обычными словами."></textarea>
+          <p class="field-hint">Пишите обычными словами. Ctrl+Enter — разобрать задачу.</p>
         </div>
 
-        <div class="field">
-          <label for="analysis-kind">Вид анализа</label>
-          <select id="analysis-kind" class="input">
-            <option value="rule" selected>Правило-анализатор (офлайн, без моделей)</option>
-          </select>
+        <div class="row-gap">
+          <button id="btn-submit-task" data-testid="analyze-btn" class="btn btn-primary" type="button" title="Отправить на анализ">Разобрать задачу</button>
+          <span class="muted small">Безопасно: разбор идёт локально, без вызовов моделей.</span>
         </div>
-
-        <div class="examples">
-          <p class="examples-title" id="examples-title">Или начните с примера:</p>
-          <div id="examples-list" class="chips" aria-labelledby="examples-title"></div>
-        </div>
-
-        <button id="btn-submit-task" class="btn btn-primary" type="button">Отправить на анализ</button>
         <div id="new-error" class="error-box" role="alert" hidden></div>
+
+        <details class="advanced-block" id="new-advanced" data-testid="advanced-details">
+          <summary>Дополнительно</summary>
+          <div class="field">
+            <label for="analysis-kind">Вид анализа</label>
+            <select id="analysis-kind" data-testid="analysis-kind" class="input">
+              <option value="rule" selected>Правило-анализатор (офлайн, без моделей)</option>
+            </select>
+            <p class="field-hint">Обычно менять не нужно: локальный анализатор отделяет факты от предположений.</p>
+          </div>
+          <div class="examples">
+            <p class="examples-title" id="examples-title">Или начните с примера:</p>
+            <div id="examples-list" class="chips" aria-labelledby="examples-title"></div>
+          </div>
+        </details>
       </div>
 
       <div id="task-state" aria-live="polite"></div>
+      <div id="prompt-result-slot" aria-live="polite"></div>
     </section>
 
     <!-- ================= Раздел 2: Промпт и эксперимент ================= -->
@@ -254,43 +273,49 @@
 
       <details class="card form-card" id="connection-form-card" open>
         <summary>Добавить подключение</summary>
-        <form id="connection-form" novalidate>
-          <p class="section-lead-small">Введите адрес API и ключ и нажмите «Тест подключения»: приложение проверит доступ и покажет доступные модели с размером контекста. Ключ при тесте не сохраняется.</p>
+        <form id="connection-form" data-testid="connection-form" novalidate>
+          <p class="section-lead-small">Введите адрес API и ключ и нажмите «Проверить подключение» — «Проверить и найти модели» (Тест подключения): приложение проверит доступ и поможет Получить модели с размером контекста. Ключ при проверке не сохраняется.</p>
           <div class="form-grid simple-connect-grid">
             <div class="field">
               <label for="conn-base-url">Base URL (адрес API)</label>
-              <input id="conn-base-url" class="input" type="text" autocomplete="off" placeholder="api.example.com/v1">
+              <input id="conn-base-url" data-testid="conn-base-url" class="input" type="text" autocomplete="off" placeholder="api.example.com/v1">
               <p class="field-hint">Адрес API провайдера, который вы используете.</p>
             </div>
             <div class="field">
               <label for="conn-api-key">API-ключ</label>
-              <input id="conn-api-key" class="input" type="password" autocomplete="new-password">
-              <p class="field-hint">Ключ передаётся на сервер по защищённому соединению и не сохраняется в браузере. При тесте существующего подключения пустое поле — используется уже сохранённый ключ.</p>
+              <input id="conn-api-key" data-testid="conn-api-key" class="input" type="password" autocomplete="new-password">
+              <p class="field-hint">Ключ передаётся на сервер по защищённому соединению и не сохраняется в браузере. При проверке существующего подключения пустое поле — используется уже сохранённый ключ.</p>
             </div>
           </div>
           <div class="row-gap">
-            <button class="btn btn-primary" type="button" id="btn-test-connection">Тест подключения</button>
+            <button class="btn btn-primary" type="button" id="btn-test-connection" data-testid="conn-test-btn" title="Проверить подключение и получить модели">Проверить и найти модели</button>
             <span id="connection-edit-note" class="muted small" hidden></span>
           </div>
           <div id="connection-live-reason" class="live-reason" role="note" hidden></div>
           <div id="connection-test-result" class="inline-status" role="status" aria-live="polite"></div>
-          <section id="connection-test-models" class="test-models" hidden aria-label="Модели провайдера">
+          <section id="connection-test-models" class="test-models" data-testid="connection-test-models" hidden aria-label="Модели провайдера">
             <h4 id="connection-test-models-title" class="models-title">Модели от провайдера</h4>
             <p id="connection-test-summary" class="muted small"></p>
-            <div class="field">
-              <label for="conn-model-filter">Поиск по Model ID</label>
-              <input id="conn-model-filter" class="input" type="text" autocomplete="off" placeholder="Например, mistral или large">
+            <div class="model-picker" data-testid="model-picker">
+              <div class="model-picker-toolbar">
+                <div class="field model-picker-search">
+                  <label for="conn-model-filter">Поиск по Model ID</label>
+                  <input id="conn-model-filter" data-testid="model-filter" class="input" type="text" autocomplete="off" placeholder="Например, mistral или large">
+                </div>
+                <span id="connection-selected-count" class="model-picker-count" data-testid="selected-count">Выбрано: 0</span>
+              </div>
+              <div id="connection-selected-chips" class="selected-chips" data-testid="selected-chips"></div>
+              <div id="connection-models-list" class="model-picker-list" role="group" aria-label="Список моделей провайдера"></div>
             </div>
-            <div id="connection-models-list" class="models-select-list" role="group" aria-label="Список моделей провайдера"></div>
             <div class="model-manual-add">
               <div class="field">
                 <label for="conn-manual-model-id">Model ID вручную</label>
-                <input id="conn-manual-model-id" class="input" type="text" autocomplete="off" placeholder="Если API не отдал список или нужной модели нет">
+                <input id="conn-manual-model-id" data-testid="manual-model-id" class="input" type="text" autocomplete="off" placeholder="Если API не отдал список или нужной модели нет">
               </div>
-              <button class="btn btn-ghost btn-small" type="button" id="btn-add-manual-model">Добавить Model ID вручную</button>
+              <button class="btn btn-ghost btn-small" type="button" id="btn-add-manual-model" data-testid="manual-model-add">Добавить модель вручную</button>
             </div>
             <div class="row-gap">
-              <button class="btn btn-primary" type="button" id="btn-save-and-use">Сохранить и использовать</button>
+              <button class="btn btn-primary" type="button" id="btn-save-and-use" data-testid="conn-save-btn">Сохранить и использовать</button>
               <span id="connection-save-note" class="muted small"></span>
             </div>
           </section>
@@ -377,8 +402,8 @@
       </details>
 
       <h3 class="block-title">Каталог провайдеров</h3>
-      <p class="muted small">«В каталоге» означает только наличие провайдера в справочнике приложения — это ещё не рабочая проверенная интеграция.</p>
-      <div id="providers-catalog" class="grid-cards"></div>
+      <p class="muted small">«Подключено» — есть сохранённое подключение этого провайдера; «В каталоге» — только наличие в справочнике, это ещё не проверенная интеграция.</p>
+      <div id="providers-catalog" data-testid="provider-catalog" class="grid-cards"></div>
 
       <h3 class="block-title">Ваши подключения</h3>
       <div id="connections-list" class="connections"></div>
@@ -464,6 +489,7 @@
     </div>
   </footer>
 
+  <script src="./theme.js" defer></script>
   <script src="./app.js"></script>
 </body>
 </html>

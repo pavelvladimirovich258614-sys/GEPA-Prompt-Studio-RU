@@ -28,6 +28,7 @@ body models are defined inside create_app(), and FastAPI must resolve their
 runtime classes (string annotations would degrade them to query params).
 """
 
+import json
 import logging
 import math
 import os
@@ -446,6 +447,41 @@ def create_app(
     @app.get("/api/examples")
     def api_examples(request: Request):
         return {"examples": [dict(example) for example in DEMO_EXAMPLES]}
+
+    # ------------------------------------------------------------------
+    # UI preferences (server-side theme, NO localStorage/sessionStorage)
+    # ------------------------------------------------------------------
+
+    class UiPreferencesBody(BaseModel):
+        # Extra fields are rejected (nothing silently ignored); an unknown
+        # theme value is answered with 422 from the endpoint itself (the
+        # app-level RequestValidationError handler would turn a pydantic
+        # error into a generic 400).
+        model_config = ConfigDict(extra="forbid")
+
+        theme: str
+
+    @app.get("/api/ui/preferences")
+    def api_get_ui_preferences(request: Request):
+        ctx: AppContext = request.app.state.context
+        return _read_ui_preferences(ctx)
+
+    @app.put("/api/ui/preferences")
+    def api_put_ui_preferences(body: UiPreferencesBody, request: Request):
+        ctx: AppContext = request.app.state.context
+        if body.theme not in _UI_THEME_VALUES:
+            raise HTTPException(status_code=422, detail=(
+                "Неизвестная тема оформления: доступны system, light или dark."
+            ))
+        try:
+            _write_ui_preferences(ctx, {"theme": body.theme})
+        except OSError:
+            logger.exception("ui preferences save failed")
+            raise HTTPException(status_code=500, detail=(
+                "Не удалось сохранить настройки оформления. "
+                "Подробности в журнале сервера."
+            ))
+        return {"theme": body.theme}
 
     # ------------------------------------------------------------------
     # Favicon / touch icons: PUBLIC (no login) but only these exact files;
@@ -1022,6 +1058,7 @@ def create_app(
 
     @app.get("/api/providers")
     def api_providers(request: Request):
+        ctx: AppContext = request.app.state.context
         registry = ProviderRegistry()  # honest env-based statuses
         items = []
         for name, spec in sorted(registry.all_specs().items()):
@@ -1032,6 +1069,12 @@ def create_app(
                 "notes": _provider_notes_ru(spec),
             }
             item.update(_provider_catalog_fields(spec))
+            # REAL connection state from ConnectionStore (never env vars like
+            # MISTRAL_API_KEY): the green «Подключено» badge must be drawn from
+            # connected / connection_id, not from the env-based `status`.
+            connection_id = _provider_connection_id(ctx, name, spec)
+            item["connected"] = connection_id is not None
+            item["connection_id"] = connection_id
             items.append(item)
         return {"providers": items}
 
@@ -1323,8 +1366,10 @@ def create_app(
         The API key goes only to the existing SecretStore. Selected models
         are stored with their real metadata (context window, prices,
         capabilities); availability stays UNKNOWN (listing never confirms
-        generation). The first/selected model becomes primary automatically
-        and gets the technical roles, so no manual role assignment is needed.
+        generation). The user-chosen primary model (primary_model_id, else
+        the first explicitly selected one) gets the four text roles;
+        vision_model/audio_model are assigned only when the concrete model's
+        saved capabilities confirm the modality.
         """
         ctx: AppContext = request.app.state.context
         existing = None
@@ -1535,11 +1580,10 @@ def create_app(
             if primary_entry is not None:
                 primary_entry.enabled = True
                 registry.set_primary(conn_id, primary_id)
-                # The user-chosen model is usable for normal prompt generation
-                # without manual assignment of the six technical roles. Other
-                # (possibly paid) models are never auto-assigned or auto-primary.
-                for role in ModelRole:
-                    registry.assign_role(conn_id, primary_id, role)
+        # Capability-honest roles: text roles only on the user-chosen primary;
+        # vision_model/audio_model only on a model whose saved capabilities
+        # confirm the modality (otherwise the role stays unassigned).
+        _apply_saved_connection_roles(registry, conn_id, primary_id, selected_ids)
         try:
             registry.save()
         except Exception:
@@ -2154,6 +2198,234 @@ def _validate_selected_model_metadata(meta) -> None:
             raise HTTPException(status_code=400, detail=(
                 f"{title} должна быть конечным числом не меньше нуля."
             ))
+
+
+def _provider_connection_id(ctx, provider_name: str, spec) -> Optional[str]:
+    """ID of the saved connection (ConnectionStore) matching this provider.
+
+    A catalog provider is «connected» when the user has a real saved
+    connection for it — matched by the connection's provider name OR by its
+    normalized base_url (trailing slash / case insensitive). Environment
+    variables like MISTRAL_API_KEY are NOT evidence of a user connection.
+    Deterministic choice: enabled first, then with a stored key, then by id.
+    """
+    provider_key = (provider_name or "").strip().lower()
+    if not provider_key or provider_key == "custom":
+        return None
+    spec_base = _normalize_base_url(getattr(spec, "base_url", None) or "")
+    try:
+        infos = ctx.connections.list()
+    except Exception:  # pragma: no cover - a broken store must not break the catalog
+        logger.exception("provider catalog: connections list failed")
+        return None
+    candidates = []
+    for info in infos:
+        if (info.provider or "").strip().lower() == provider_key:
+            candidates.append(info)
+            continue
+        if spec_base and _normalize_base_url(info.base_url) == spec_base:
+            candidates.append(info)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda info: (
+        0 if info.enabled else 1,
+        0 if info.has_api_key else 1,
+        info.id,
+    ))
+    return candidates[0].id
+
+
+def _normalize_base_url(url: str) -> str:
+    """Base URL comparison key: trimmed, lower-cased, no trailing slash."""
+    return (url or "").strip().rstrip("/").lower()
+
+
+# ---------------------------------------------------------------------------
+# UI preferences: data_dir/ui_preferences.json (theme: system|light|dark)
+# ---------------------------------------------------------------------------
+
+_UI_THEME_VALUES = ("system", "light", "dark")
+_UI_DEFAULT_THEME = "system"
+
+
+def _ui_preferences_path(ctx) -> Path:
+    return Path(ctx.data_dir) / "ui_preferences.json"
+
+
+def _read_ui_preferences(ctx) -> dict:
+    """Read theme preferences; a missing or corrupted file → safe default.
+
+    Reading never raises 500: a corrupted file is reported to the log and
+    treated as «system» (honest default), the next PUT rewrites it atomically.
+    """
+    path = _ui_preferences_path(ctx)
+    if not path.is_file():
+        return {"theme": _UI_DEFAULT_THEME}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("ui_preferences.json is unreadable/corrupted; using default theme")
+        return {"theme": _UI_DEFAULT_THEME}
+    theme = raw.get("theme") if isinstance(raw, dict) else None
+    if theme not in _UI_THEME_VALUES:
+        theme = _UI_DEFAULT_THEME
+    return {"theme": theme}
+
+
+def _write_ui_preferences(ctx, data: dict) -> Path:
+    """Atomic write (tmp + os.replace) inside ctx.data_dir."""
+    path = _ui_preferences_path(ctx)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)  # atomic on POSIX and Windows
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return path
+
+
+#: Text roles every primary model gets: they need no special modality.
+_TEXT_MODEL_ROLES = (
+    ModelRole.TASK,
+    ModelRole.REFLECTION,
+    ModelRole.EVALUATOR,
+    ModelRole.PROMPT_GENERATOR,
+)
+
+#: Capability tokens that CONFIRM vision/audio support of a concrete model.
+#: Only tokens saved from the provider answer (normalize_model_details) or
+#: from the entry metadata count — nothing is guessed from the model name.
+_VISION_CAPABILITY_TOKENS = frozenset({
+    "vision", "image", "images", "input:image", "input:images",
+    "image_input", "image_inputs", "input_image",
+})
+_AUDIO_CAPABILITY_TOKENS = frozenset({
+    "audio", "audios", "input:audio", "input:audios",
+    "audio_input", "audio_inputs", "input_audio",
+})
+
+
+def _normalize_capability_token(value: str) -> str:
+    return str(value).strip().lower().replace(" ", "_")
+
+
+def _model_capability_tokens(entry) -> set:
+    """All capability tokens confirmed for ONE model entry (no guessing).
+
+    Sources: ModelEntry.capabilities (from GET /models) and the saved raw
+    metadata (capabilities dict/list, architecture/input_modalities).
+    """
+    tokens: set = set()
+    for cap in (getattr(entry, "capabilities", None) or []):
+        if isinstance(cap, str) and cap.strip():
+            tokens.add(_normalize_capability_token(cap))
+    metadata = getattr(entry, "metadata", None)
+    if isinstance(metadata, dict):
+        caps = metadata.get("capabilities")
+        if isinstance(caps, dict):
+            for name, enabled in caps.items():
+                if enabled is True and isinstance(name, str):
+                    tokens.add(_normalize_capability_token(name))
+        elif isinstance(caps, list):
+            for item in caps:
+                if isinstance(item, str) and item.strip():
+                    tokens.add(_normalize_capability_token(item))
+        modality_sources = []
+        architecture = metadata.get("architecture")
+        if isinstance(architecture, dict):
+            modality_sources.append(architecture)
+        modality_sources.append(metadata)
+        for source in modality_sources:
+            for kind in ("input_modalities", "output_modalities"):
+                values = source.get(kind)
+                if not isinstance(values, list):
+                    continue
+                prefix = kind.split("_")[0]
+                for item in values:
+                    if isinstance(item, str) and item.strip():
+                        tokens.add(
+                            f"{prefix}:{_normalize_capability_token(item)}"
+                        )
+    tokens.discard("")
+    return tokens
+
+
+def _model_supports_media_role(entry, role: ModelRole) -> bool:
+    """True only when the model's SAVED capabilities confirm the modality."""
+    tokens = _model_capability_tokens(entry)
+    if not tokens:
+        return False
+    if role is ModelRole.VISION:
+        return bool(tokens & _VISION_CAPABILITY_TOKENS)
+    if role is ModelRole.AUDIO:
+        return bool(tokens & _AUDIO_CAPABILITY_TOKENS)
+    return False
+
+
+def _apply_saved_connection_roles(registry, connection_id: str, primary_id: str,
+                                  selected_ids: list):
+    """Assign roles after POST /api/connections/save (capability-honest).
+
+    - text roles (task/reflection/evaluator/prompt_generator) belong ONLY to
+      the user-chosen primary model; the same roles are removed from other
+      models of the connection (save is the authority on primary — the old
+      «all six roles on primary» behaviour is never repeated). A save
+      without a primary (empty models list) leaves existing text roles
+      untouched;
+    - vision_model / audio_model are assigned ONLY to a model whose saved
+      capabilities CONFIRM the modality: the primary if it qualifies,
+      otherwise the first explicitly selected model that does (request
+      order, deterministic);
+    - a media role is never left on a model whose capabilities do not
+      confirm it (no junk roles on a text-only primary).
+    """
+    entries = {e.model_id: e for e in registry.list_models(connection_id)}
+    primary = entries.get(primary_id) if primary_id else None
+    if primary is not None:
+        for role in _TEXT_MODEL_ROLES:
+            registry.assign_role(connection_id, primary_id, role)
+        # Save is the authority on primary: text roles move to the chosen
+        # model only. Without a primary in THIS save (e.g. editing the key
+        # or URL with an empty models list) existing text roles are left
+        # untouched — nothing is wiped implicitly.
+        for mid, entry in entries.items():
+            if mid == primary_id:
+                continue
+            for role in _TEXT_MODEL_ROLES:
+                if role in entry.roles:
+                    registry.unassign_role(connection_id, mid, role)
+
+    candidates: list = []
+    if primary_id:
+        candidates.append(primary_id)
+    for mid in selected_ids:
+        if mid not in candidates:
+            candidates.append(mid)
+
+    for role in (ModelRole.VISION, ModelRole.AUDIO):
+        target = None
+        for mid in candidates:
+            entry = entries.get(mid)
+            if entry is not None and _model_supports_media_role(entry, role):
+                target = mid
+                break
+        for mid, entry in entries.items():
+            if mid == target:
+                continue
+            if target is not None:
+                # the role points to the chosen model only
+                if role in entry.roles:
+                    registry.unassign_role(connection_id, mid, role)
+            elif role in entry.roles and not _model_supports_media_role(entry, role):
+                # junk role (assigned by the old all-six-roles behaviour)
+                registry.unassign_role(connection_id, mid, role)
+        if target is not None:
+            registry.assign_role(connection_id, target, role)
 
 
 def _provider_catalog_fields(spec) -> dict:

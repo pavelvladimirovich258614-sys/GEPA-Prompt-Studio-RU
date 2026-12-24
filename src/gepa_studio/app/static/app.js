@@ -164,11 +164,16 @@
     chainRunStatus: null,
     chainPollTimer: null,
     chainPendingConfirm: null,
-    // Простое подключение: результат последнего теста до сохранения.
+    // Подключения: верхний пикер и результат теста до сохранения.
     connectionTest: null,
-    connectionTestModels: [],
-    connectionManualModels: [],
-    editingConnectionId: null,
+    topPicker: null,
+    // Мастер «Новый промпт» (один экран).
+    newTask: null,
+    newPrompt: null,
+    newVersions: [],
+    newCurrentText: '',
+    newCurrentVersionId: null,
+    newPendingImprove: null,
   };
 
   // Модели нужны только тем режимам, которые реально вызывают провайдеров.
@@ -913,6 +918,410 @@
 
     box.append(list, errorSlot, submitBtn);
     return box;
+  }
+
+
+  // ============================================================
+  // 7б. Мастер «Новый промпт» — один экран: задача → вопросы → промпт
+  // ============================================================
+
+  function clearBudgetConfirm() {
+    const slot = $('#new-budget-slot');
+    if (slot) clear(slot);
+  }
+
+  function renderNewBudgetConfirm(planned, pending) {
+    const slot = $('#new-budget-slot');
+    if (!slot) return;
+    clear(slot);
+    const box = el('div', { class: 'budget-confirm', 'data-testid': 'budget-confirm' });
+    box.append(el('div', { class: 'budget-title', text: 'Подтвердите запрос к модели' }));
+    const roles = Array.isArray(planned && planned.roles) ? planned.roles : [];
+    const role = roles[0] || {};
+    const details = [];
+    if (role.model_id) details.push('Модель: ' + role.model_id);
+    if (role.price_state === 'declared') {
+      details.push('Заявленная цена за 1 млн: вход '
+        + (role.price_input === null || role.price_input === undefined ? 'неизвестна' : fmtUsd(role.price_input))
+        + ', выход ' + (role.price_output === null || role.price_output === undefined ? 'неизвестна' : fmtUsd(role.price_output)));
+    } else {
+      details.push('Цена модели не указана');
+    }
+    details.push('Стоимость зависит от длины ответа; гарантированного жёсткого лимита нет.');
+    box.append(el('div', { class: 'budget-details', text: details.join(' · ') }));
+    const actions = el('div', { class: 'budget-actions' });
+    const confirmBtn = el('button', {
+      class: 'btn btn-primary', type: 'button',
+      'data-testid': 'budget-confirm-btn', text: 'Подтвердить и продолжить',
+    });
+    confirmBtn.addEventListener('click', async () => {
+      confirmBtn.disabled = true;
+      box.append(el('p', { class: 'muted small', text: 'Отправляем запрос к модели…' }));
+      try {
+        const prompt = await api('api/tasks/' + encodeURIComponent(pending.taskId) + '/prompt', {
+          method: 'POST',
+          body: Object.assign({}, pending.body, { confirm_paid: true, confirm_hash: pending.hash }),
+        });
+        appState.newPendingImprove = null;
+        clearBudgetConfirm();
+        applyImprovedPrompt(prompt);
+      } catch (err) {
+        clearBudgetConfirm();
+        const slotAfter = $('#new-budget-slot');
+        if (slotAfter) slotAfter.append(errorBox('Не удалось получить улучшенный промпт: ' + err.message));
+      }
+    });
+    actions.append(confirmBtn,
+      el('button', {
+        class: 'btn btn-ghost', type: 'button', text: 'Отмена',
+        onclick: () => { appState.newPendingImprove = null; clearBudgetConfirm(); },
+      }));
+    box.append(actions);
+    slot.append(box);
+  }
+
+  function applyImprovedPrompt(prompt) {
+    appState.newPrompt = prompt;
+    appState.newCurrentText = prompt.prompt_text || '';
+    appState.newCurrentVersionId = prompt.version_id || null;
+    if (appState.newTask && appState.newTask.task_id) {
+      appState.generated[appState.newTask.task_id] = prompt;
+    }
+    renderNewPromptResult();
+    if (appState.newTask && appState.newTask.task_id) loadNewVersions(appState.newTask.task_id);
+  }
+
+  async function improveNewPrompt(btn, feedback) {
+    const task = appState.newTask;
+    const taskId = task && task.task_id;
+    if (!taskId) return;
+    clearBudgetConfirm();
+    feedback.textContent = 'Подбираем улучшение по основной модели…';
+    btn.disabled = true;
+    let choices = [];
+    try {
+      const data = await api('api/launch/choices');
+      choices = (data && data.choices) || [];
+    } catch (err) {
+      feedback.textContent = 'Не удалось получить список моделей: ' + err.message;
+      btn.disabled = false;
+      return;
+    }
+    const usable = choices.filter((choice) => !choice.demo && !choiceDisabledReason(choice));
+    const primary = usable.find((choice) => choice.primary === true || choice.is_primary === true);
+    if (!primary) {
+      feedback.textContent = 'Основная модель не выбрана. Откройте «Модели и подключения», выберите основную модель и укажите ей цену.';
+      btn.disabled = false;
+      return;
+    }
+    const selection = { connection_id: primary.connection_id, model_id: primary.model_id };
+    const body = { generator: 'provider', selection };
+    try {
+      const prompt = await api('api/tasks/' + encodeURIComponent(taskId) + '/prompt', { method: 'POST', body });
+      feedback.textContent = 'Улучшено: сохранена новая версия.';
+      applyImprovedPrompt(prompt);
+    } catch (err) {
+      if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
+        const planned = err.data.planned;
+        appState.newPendingImprove = { hash: planned.hash, body, taskId };
+        renderNewBudgetConfirm(planned, appState.newPendingImprove);
+        feedback.textContent = 'Нужно подтвердить платный запрос к модели.';
+        btn.disabled = false;
+      } else {
+        feedback.textContent = 'Не удалось улучшить: ' + err.message;
+        btn.disabled = false;
+      }
+    }
+  }
+
+  async function saveNewPrompt(btn, feedback) {
+    const task = appState.newTask;
+    const taskId = task && task.task_id;
+    const text = appState.newCurrentText;
+    if (!taskId || !text) return;
+    btn.disabled = true;
+    try {
+      const version = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions', {
+        method: 'POST',
+        body: { text: text, source: 'manual', note: 'Сохранено из мастера «Новый промпт»' },
+      });
+      await loadNewVersions(taskId);
+      btn.textContent = 'Сохранено';
+      feedback.textContent = 'Сохранено: версия №' + (version && version.version_number ? version.version_number : '');
+      showToast('Промпт сохранён.', 'success');
+    } catch (err) {
+      feedback.textContent = 'Не удалось сохранить: ' + err.message;
+      btn.disabled = false;
+    }
+  }
+
+  async function copyNewPrompt(btn, feedback) {
+    const text = appState.newCurrentText || '';
+    const ok = await copyText(text);
+    if (ok) {
+      btn.textContent = 'Скопировано';
+      feedback.textContent = 'Скопировано';
+      window.setTimeout(() => { btn.textContent = 'Скопировать'; }, 2000);
+    } else {
+      feedback.textContent = 'Не удалось скопировать — выделите текст вручную.';
+    }
+  }
+
+  async function selectNewVersion(versionId, taskId) {
+    try {
+      const version = await api('api/versions/' + encodeURIComponent(versionId));
+      appState.newCurrentText = version.text || '';
+      appState.newCurrentVersionId = versionId;
+      const out = document.querySelector('[data-testid="prompt-output"]');
+      if (out) out.textContent = appState.newCurrentText;
+      renderNewVersionsList();
+    } catch (err) {
+      showToast('Не удалось открыть версию: ' + err.message, 'error');
+    }
+  }
+
+  function renderNewVersionsList() {
+    const list = $('#new-versions-list');
+    if (!list) return;
+    clear(list);
+    const versions = appState.newVersions || [];
+    if (!versions.length) {
+      list.append(el('p', { class: 'muted small', text: 'Версий пока нет.' }));
+      return;
+    }
+    versions.forEach((version) => {
+      const selected = version.version_id === appState.newCurrentVersionId;
+      const btn = el('button', {
+        type: 'button',
+        class: 'item-card version-card' + (selected ? ' selected' : ''),
+        'data-testid': 'prompt-version',
+        'data-version-id': version.version_id,
+        text: 'Версия №' + version.version_number + ' · '
+          + (VERSION_SOURCE_LABELS[version.source] || version.source || '')
+          + (version.note ? ' · ' + truncate(version.note, 60) : ''),
+      });
+      btn.addEventListener('click', () => {
+        selectNewVersion(version.version_id, appState.newTask && appState.newTask.task_id);
+      });
+      list.append(btn);
+    });
+  }
+
+  async function loadNewVersions(taskId) {
+    try {
+      const data = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions');
+      appState.newVersions = (data && data.versions) || [];
+      renderNewVersionsList();
+    } catch (err) {
+      appState.newVersions = [];
+      renderNewVersionsList();
+    }
+  }
+
+  function renderNewPromptResult() {
+    const slot = $('#prompt-result-slot');
+    if (!slot) return;
+    clear(slot);
+    const prompt = appState.newPrompt;
+    if (!prompt) return;
+    appState.newCurrentText = prompt.prompt_text || appState.newCurrentText || '';
+    const card = el('div', { class: 'prompt-result card', 'data-testid': 'prompt-result' });
+    card.append(el('h3', { text: 'Промпт готов' }));
+    card.append(el('p', { class: 'muted small', text: 'Готовый промпт можно скопировать, улучшить по основной модели или сохранить как версию.' }));
+    const out = el('pre', { class: 'prompt-output', 'data-testid': 'prompt-output' });
+    out.textContent = appState.newCurrentText;
+    card.append(out);
+    const feedback = el('span', {
+      class: 'inline-status copy-feedback', 'data-testid': 'copy-feedback',
+      role: 'status', 'aria-live': 'polite',
+    });
+    const copyBtn = el('button', {
+      class: 'btn btn-primary', type: 'button', 'data-testid': 'prompt-copy-btn', text: 'Скопировать',
+    });
+    const improveBtn = el('button', {
+      class: 'btn btn-ghost', type: 'button', 'data-testid': 'prompt-improve-btn', text: 'Улучшить',
+    });
+    const saveBtn = el('button', {
+      class: 'btn btn-ghost', type: 'button', 'data-testid': 'prompt-save-btn', text: 'Сохранить',
+    });
+    copyBtn.addEventListener('click', () => copyNewPrompt(copyBtn, feedback));
+    improveBtn.addEventListener('click', () => improveNewPrompt(improveBtn, feedback));
+    saveBtn.addEventListener('click', () => saveNewPrompt(saveBtn, feedback));
+    card.append(el('div', { class: 'row-gap' }, copyBtn, improveBtn, saveBtn, feedback));
+    card.append(el('div', { id: 'new-budget-slot' }));
+    card.append(el('h4', { text: 'Версии промпта' }));
+    card.append(el('div', { id: 'new-versions-list', class: 'version-list', 'data-testid': 'prompt-versions' }));
+    card.append(el('details', { class: 'advanced-block' },
+      el('summary', { text: 'Дополнительно' }),
+      el('p', { class: 'mono small muted', 'data-testid': 'task-hash', text: 'ID задачи: ' + ((appState.newTask && appState.newTask.task_id) || '—') }),
+      el('p', { class: 'muted small', text: 'Способ: ' + generationMethodLabel(prompt.generation_method) })));
+    slot.append(card);
+    renderNewVersionsList();
+  }
+
+  async function generateNewPrompt(taskId) {
+    const slot = $('#prompt-result-slot');
+    if (!slot) return;
+    renderLoading(slot, 'Собираем промпт…');
+    try {
+      const prompt = await api('api/tasks/' + encodeURIComponent(taskId) + '/prompt', {
+        method: 'POST', body: { generator: 'template' },
+      });
+      appState.newPrompt = prompt;
+      appState.newCurrentText = prompt.prompt_text || '';
+      appState.newCurrentVersionId = prompt.version_id || null;
+      appState.generated[taskId] = prompt;
+      renderNewPromptResult();
+      await loadNewVersions(taskId);
+    } catch (err) {
+      clear(slot);
+      slot.append(errorBox('Не удалось собрать промпт: ' + err.message));
+    }
+  }
+
+  function renderNewQuestions(root, state) {
+    clear(root);
+    const box = el('div', { class: 'card subcard', 'data-testid': 'questions-block' },
+      el('h3', { text: 'Уточняющие вопросы' }),
+      el('p', { class: 'muted small', text: 'Ответьте на вопросы обычными словами — ответы попадут в факты задачи, а не в предположения.' }));
+    const pending = new Map();
+    const list = el('div', { class: 'questions' });
+    const questions = state.questions || [];
+    questions.forEach((question, index) => {
+      const fieldId = 'new-question-input-' + index;
+      const hasOptions = Array.isArray(question.options) && question.options.length > 0;
+      const control = hasOptions
+        ? el('select', { id: fieldId, 'data-testid': 'question-input', class: 'input' },
+            el('option', { value: '', text: '— выберите вариант —' }),
+            question.options.map((option, optionIndex) => el('option', {
+              value: option,
+              text: (question.option_titles && question.option_titles[optionIndex]) || option,
+            })))
+        : el('input', { id: fieldId, 'data-testid': 'question-input', class: 'input', type: 'text', autocomplete: 'off' });
+      const noneNote = el('p', {
+        class: 'muted small', text: 'Отмечено: «Не знаю» — это поле будет пропущено.', hidden: true,
+      });
+      const card = el('div', { class: 'question-card', 'data-testid': 'question-card', 'data-question-id': question.question_id });
+      const onInput = () => {
+        if (control.value.trim() !== '') pending.set(question.question_id, { kind: 'value', value: control.value });
+        else pending.delete(question.question_id);
+        card.classList.remove('answered-none');
+        noneNote.hidden = true;
+      };
+      control.addEventListener('input', onInput);
+      control.addEventListener('change', onInput);
+      const noneBtn = el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Не знаю' });
+      noneBtn.addEventListener('click', () => {
+        pending.set(question.question_id, { kind: 'none' });
+        control.value = '';
+        card.classList.add('answered-none');
+        noneNote.hidden = false;
+      });
+      card.append(
+        el('label', { for: fieldId }, el('strong', { text: 'Вопрос ' + (index + 1) + ' из ' + questions.length + '. ' }), question.text || ''),
+        el('div', { class: 'row-gap' }, question.required ? badge('Обязательный', 'warn') : badge('Необязательный', 'muted')),
+        control,
+        question.hint ? el('p', { class: 'field-hint', text: question.hint }) : null,
+        el('div', { class: 'question-actions' }, noneBtn),
+        noneNote);
+      list.append(card);
+    });
+    const errorSlot = el('div', { class: 'error-box', role: 'alert', hidden: true });
+    const submitBtn = el('button', {
+      class: 'btn btn-primary', type: 'button', 'data-testid': 'answers-continue-btn', text: 'Ответить и продолжить',
+    });
+    submitBtn.addEventListener('click', async () => {
+      const missing = questions.filter((question) => !pending.has(question.question_id));
+      if (missing.length) {
+        errorSlot.hidden = false;
+        errorSlot.textContent = 'Ответьте на все вопросы (осталось: ' + missing.length + ') или отметьте «Не знаю».';
+        return;
+      }
+      const answers = {};
+      pending.forEach((value, questionId) => {
+        answers[questionId] = value.kind === 'none' ? null : value.value;
+      });
+      submitBtn.disabled = true;
+      errorSlot.hidden = true;
+      try {
+        const updated = await api('api/tasks/' + encodeURIComponent(state.task_id) + '/answers', {
+          method: 'POST', body: { answers },
+        });
+        appState.newTask = updated;
+        if (updated.status === 'ready') {
+          clear(root);
+          generateNewPrompt(updated.task_id);
+        } else {
+          handleNewTaskState(updated);
+        }
+      } catch (err) {
+        submitBtn.disabled = false;
+        errorSlot.hidden = false;
+        errorSlot.textContent = err.message;
+      }
+    });
+    box.append(list, errorSlot, submitBtn);
+    root.append(box);
+  }
+
+  function handleNewTaskState(state) {
+    const root = $('#task-state');
+    if (!root) return;
+    clear(root);
+    appState.newTask = state;
+    if (!state) return;
+    if (state.status === 'analysis_failed') {
+      root.append(errorBox('Не удалось разобрать задачу: ' + (state.analysis_error || state.status_note || 'попробуйте переформулировать запрос.')));
+      return;
+    }
+    if (state.questions && state.questions.length && state.status === 'needs_clarification') {
+      renderNewQuestions(root, state);
+      return;
+    }
+    if (state.status === 'ready') {
+      generateNewPrompt(state.task_id);
+      return;
+    }
+    const info = el('div', { class: 'card subcard' },
+      el('h3', { text: 'Нужно уточнить запрос' }),
+      state.status_note ? el('p', { text: state.status_note }) : null);
+    const blockers = state.blockers || [];
+    if (blockers.length) {
+      info.append(el('ul', { class: 'plain-list' }, blockers.map((blocker) => el('li', {
+        text: fieldLabel(blocker.field) + ': ' + (blocker.description || ''),
+      }))));
+    }
+    root.append(info);
+    if (state.questions && state.questions.length) renderNewQuestions(root, state);
+  }
+
+  async function submitNewTask() {
+    const raw = $('#request-text') ? $('#request-text').value.trim() : '';
+    if (!raw) {
+      setInlineError($('#new-error'), 'Опишите задачу: расскажите, какой промпт нужен, обычными словами.');
+      return;
+    }
+    setInlineError($('#new-error'), null);
+    clear($('#task-state'));
+    clear($('#prompt-result-slot'));
+    appState.newTask = null;
+    appState.newPrompt = null;
+    appState.newVersions = [];
+    appState.newCurrentText = '';
+    appState.newCurrentVersionId = null;
+    appState.newPendingImprove = null;
+    renderLoading($('#task-state'), 'Разбираем задачу…');
+    try {
+      const kind = $('#analysis-kind') ? $('#analysis-kind').value : 'rule';
+      const state = await api('api/tasks', {
+        method: 'POST', body: { raw_request: raw, analysis_kind: kind || 'rule' },
+      });
+      appState.currentTaskId = state.task_id;
+      handleNewTaskState(state);
+    } catch (err) {
+      clear($('#task-state'));
+      setInlineError($('#new-error'), err.message);
+    }
   }
 
   // ============================================================
@@ -1980,16 +2389,397 @@
   }
 
   // ============================================================
-  // 10. Section "AI providers and models"
+  // 10. Section "AI providers and models" (cards, inline editor, themes)
   // ============================================================
+
+  function uidPart(value) {
+    return String(value || '').replace(/[^a-zA-Z0-9_-]/g, '-');
+  }
+
+  function ensureTopPicker() {
+    if (appState.topPicker) return appState.topPicker;
+    appState.topPicker = createModelPicker({
+      scope: 'new',
+      connectionId: null,
+      rowsEl: $('#connection-models-list'),
+      chipsEl: $('#connection-selected-chips'),
+      countEl: $('#connection-selected-count'),
+      filterEl: $('#conn-model-filter'),
+      statusEl: $('#connection-test-result'),
+    });
+    return appState.topPicker;
+  }
+
+  function addManualModelFromInput() {
+    const picker = ensureTopPicker();
+    const input = $('#conn-manual-model-id');
+    if (!input) return;
+    if (!appState.connectionTest) {
+      showToast('Сначала выполните «Проверить и найти модели».', 'error');
+      return;
+    }
+    if (addManualToPicker(picker, input.value)) {
+      input.value = '';
+      input.focus();
+    }
+  }
+
+  function modelCapabilityBadges(model) {
+    const caps = Array.isArray(model && model.capabilities) ? model.capabilities : [];
+    const norm = caps.map((item) => String(item).toLowerCase());
+    const result = [];
+    if (norm.some((c) => c.includes('vision') || c.includes('image'))) result.push('Зрение');
+    if (norm.some((c) => c.includes('audio'))) result.push('Аудио');
+    if (norm.some((c) => c.includes('chat') || c === 'text' || c.includes('input:text') || c.includes('completion'))) result.push('Текст');
+    return result;
+  }
+
+  function modelHasKnownPrice(model) {
+    return Boolean(model) && model.price_input_per_1m !== null && model.price_input_per_1m !== undefined
+      && model.price_output_per_1m !== null && model.price_output_per_1m !== undefined;
+  }
+
+  function formatTokenCount(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return String(value);
+    return Math.round(num).toLocaleString('ru-RU');
+  }
+
+  function modelContextText(model) {
+    const value = model ? model.context_window : null;
+    if (value === null || value === undefined) {
+      return 'Контекст: не сообщается провайдером';
+    }
+    return 'Контекст: ' + formatTokenCount(value) + ' токенов';
+  }
+
+  function modelDeclaredPriceText(model) {
+    if (!model) return '';
+    const pIn = model.price_input_per_1m;
+    const pOut = model.price_output_per_1m;
+    const inMissing = pIn === null || pIn === undefined;
+    const outMissing = pOut === null || pOut === undefined;
+    if (inMissing && outMissing) return '';
+    const source = model.price_source === 'provider_api'
+      ? 'по данным API провайдера'
+      : (model.price_source === 'manual'
+        ? 'указана вручную (не подтверждена биллингом)'
+        : 'заявленная цена (не подтверждена биллингом)');
+    return 'Цена за 1 млн токенов: вход ' + (inMissing ? 'неизвестна' : fmtUsd(pIn))
+      + ', выход ' + (outMissing ? 'неизвестна' : fmtUsd(pOut)) + ' — ' + source;
+  }
+
+  function cloneModelDetail(model) {
+    const copy = Object.assign({}, model || {});
+    copy.capabilities = Array.isArray(model && model.capabilities) ? model.capabilities.slice() : [];
+    copy.metadata = model && model.metadata && typeof model.metadata === 'object'
+      ? JSON.parse(JSON.stringify(model.metadata)) : {};
+    return copy;
+  }
+
+  function createModelPicker(options) {
+    const opts = options || {};
+    const picker = {
+      scope: opts.scope || 'new',
+      connectionId: opts.connectionId || null,
+      canEditPrice: Boolean(opts.connectionId),
+      models: [],
+      selected: new Set(),
+      manual: new Set(),
+      primaryId: '',
+      rowsEl: opts.rowsEl || null,
+      chipsEl: opts.chipsEl || null,
+      countEl: opts.countEl || null,
+      filterEl: opts.filterEl || null,
+      statusEl: opts.statusEl || null,
+      hintEl: opts.hintEl || null,
+    };
+    picker.render = () => renderPicker(picker);
+    picker.setModels = (models, selectedIds, primaryId) => {
+      picker.models = (models || []).map(cloneModelDetail);
+      picker.selected = new Set(selectedIds || []);
+      picker.primaryId = primaryId || '';
+      picker.manual = new Set();
+      picker.render();
+    };
+    picker.addManual = (rawId) => addManualToPicker(picker, rawId);
+    picker.getSelectedPayload = () => collectPickerPayload(picker);
+    return picker;
+  }
+
+  function notifyPickerChange(picker) {
+    if (!picker) return;
+    if (picker.hintEl) {
+      const n = picker.selected.size;
+      if (!n) picker.hintEl.textContent = 'Отметьте нужные модели. Основная модель выбирается явно.';
+      else if (!picker.primaryId) picker.hintEl.textContent = 'Выберите основную модель (radio «Основная»).';
+      else picker.hintEl.textContent = '';
+    }
+  }
+
+  function buildPriceCell(item, picker, row) {
+    const id = String(item.model_id || '');
+    const wrap = el('div', { class: 'model-row-prices' });
+    const pin = el('input', {
+      class: 'input', type: 'number', min: '0', step: '0.0001', inputmode: 'decimal',
+      'data-testid': 'price-input', 'aria-label': 'Цена входа за 1 млн токенов: ' + id,
+    });
+    const pout = el('input', {
+      class: 'input', type: 'number', min: '0', step: '0.0001', inputmode: 'decimal',
+      'data-testid': 'price-output', 'aria-label': 'Цена выхода за 1 млн токенов: ' + id,
+    });
+    if (item.price_input_per_1m !== null && item.price_input_per_1m !== undefined) {
+      pin.value = String(item.price_input_per_1m);
+    }
+    if (item.price_output_per_1m !== null && item.price_output_per_1m !== undefined) {
+      pout.value = String(item.price_output_per_1m);
+    }
+    pin.addEventListener('input', () => {
+      const parsed = parseNumericField(pin.value);
+      item.price_input_per_1m = parsed.error ? item.price_input_per_1m : parsed.value;
+    });
+    pout.addEventListener('input', () => {
+      const parsed = parseNumericField(pout.value);
+      item.price_output_per_1m = parsed.error ? item.price_output_per_1m : parsed.value;
+    });
+    wrap.append(
+      el('label', {}, 'Вход, $ ', pin),
+      el('label', {}, 'Выход, $ ', pout)
+    );
+    if (!modelHasKnownPrice(item)) {
+      wrap.append(el('span', {
+        class: 'price-badge is-unknown',
+        'data-testid': 'price-unknown-badge',
+        text: 'Цена не указана',
+      }));
+    }
+    if (picker.canEditPrice) {
+      const saveBtn = el('button', {
+        class: 'btn btn-ghost btn-small',
+        type: 'button',
+        'data-testid': 'price-save-btn',
+        text: 'Сохранить цену',
+      });
+      saveBtn.addEventListener('click', async (event) => {
+        if (event && event.stopPropagation) event.stopPropagation();
+        await saveModelPrice(picker, item, pin, pout);
+      });
+      wrap.append(saveBtn);
+    }
+    return { wrap, pin, pout };
+  }
+
+  async function saveModelPrice(picker, item, pin, pout) {
+    const priceIn = parseNumericField(pin.value);
+    const priceOut = parseNumericField(pout.value);
+    if (priceIn.error || priceOut.error) {
+      if (picker.statusEl) picker.statusEl.textContent = priceIn.error || priceOut.error;
+      showToast(priceIn.error || priceOut.error, 'error');
+      return;
+    }
+    if (!picker.connectionId) return;
+    try {
+      const updated = await api(
+        'api/connections/' + encodeURIComponent(picker.connectionId)
+        + '/models/' + encodeURIComponent(item.model_id),
+        { method: 'PATCH', body: { price_input_per_1m: priceIn.value, price_output_per_1m: priceOut.value } }
+      );
+      item.price_input_per_1m = updated.price_input_per_1m;
+      item.price_output_per_1m = updated.price_output_per_1m;
+      item.price_source = updated.price_source;
+      item.price_declared_at = updated.price_declared_at;
+      picker.render();
+      if (picker.statusEl) picker.statusEl.textContent = 'Цена модели сохранена.';
+      showToast('Цена модели сохранена.', 'success');
+    } catch (err) {
+      if (picker.statusEl) picker.statusEl.textContent = err.message;
+      showToast('Не удалось сохранить цену: ' + err.message, 'error');
+    }
+  }
+
+  function connectionModelOption(item, picker) {
+    const id = String(item.model_id || '');
+    const isSelected = picker.selected.has(id);
+    const isPrimary = picker.primaryId === id;
+    const row = el('div', {
+      class: 'model-row' + (isSelected ? ' is-selected' : '') + (isPrimary ? ' is-primary' : ''),
+      'data-model-id': id,
+    });
+    const search = [
+      id, modelContextText(item), modelDeclaredPriceText(item),
+      capabilityListText(item),
+    ].join(' ').toLowerCase();
+    row.setAttribute('data-search', search);
+    const checkbox = el('input', {
+      type: 'checkbox', class: 'model-row-check model-option-check',
+      'aria-label': 'Выбрать ' + id,
+    });
+    checkbox.checked = isSelected;
+    checkbox.addEventListener('change', (event) => {
+      if (event && event.stopPropagation) event.stopPropagation();
+      if (checkbox.checked) {
+        picker.selected.add(id);
+      } else {
+        picker.selected.delete(id);
+        if (picker.primaryId === id) picker.primaryId = '';
+      }
+      picker.render();
+      notifyPickerChange(picker);
+    });
+    const main = el('div', { class: 'model-row-main' },
+      el('span', { class: 'model-row-id mono', text: id }));
+    modelCapabilityBadges(item).forEach((label) => {
+      main.append(el('span', { class: 'badge badge-muted', text: label }));
+    });
+    if (isPrimary) main.append(el('span', { class: 'primary-badge', text: 'Основная' }));
+    const context = el('div', { class: 'model-row-context', text: modelContextText(item) });
+    const price = buildPriceCell(item, picker, row);
+    const radioId = 'primary-' + uidPart(picker.scope) + '-' + uidPart(id);
+    const radio = el('input', {
+      type: 'radio', name: 'primary-model-' + uidPart(picker.scope), value: id,
+      id: radioId, 'aria-label': 'Сделать основной: ' + id,
+    });
+    radio.checked = isPrimary;
+    radio.addEventListener('change', (event) => {
+      if (event && event.stopPropagation) event.stopPropagation();
+      if (radio.checked) {
+        picker.selected.add(id);
+        picker.primaryId = id;
+        picker.render();
+        notifyPickerChange(picker);
+      }
+    });
+    const primaryLabel = el('label', { class: 'model-row-primary', for: radioId }, radio, ' Основная');
+    row.append(checkbox, main, context, price.wrap, primaryLabel);
+    row.addEventListener('click', (event) => {
+      const target = event.target;
+      if (target && target.closest && target.closest('input, label, button, select, a, textarea')) return;
+      picker.selected.add(id);
+      picker.primaryId = id;
+      picker.render();
+      notifyPickerChange(picker);
+    });
+    return row;
+  }
+
+  function capabilityListText(item) {
+    return modelCapabilityBadges(item).join(' ');
+  }
+
+  function applyConnectionModelFilter(picker) {
+    const target = picker || appState.topPicker;
+    if (!target || !target.rowsEl) return;
+    const filter = target.filterEl;
+    const needle = filter ? filter.value.trim().toLowerCase() : '';
+    target.rowsEl.querySelectorAll('.model-row').forEach((row) => {
+      const hay = row.getAttribute('data-search') || '';
+      row.hidden = Boolean(needle) && hay.indexOf(needle) === -1;
+    });
+  }
+
+  function renderPicker(picker) {
+    if (!picker || !picker.rowsEl) return;
+    clear(picker.rowsEl);
+    if (!picker.models.length) {
+      picker.rowsEl.append(el('p', {
+        class: 'muted small',
+        text: 'Провайдер не вернул список моделей — добавьте Model ID вручную ниже.',
+      }));
+    }
+    picker.models.forEach((item) => {
+      picker.rowsEl.append(connectionModelOption(item, picker));
+    });
+    if (picker.chipsEl) {
+      clear(picker.chipsEl);
+      Array.from(picker.selected).forEach((id) => {
+        const chip = el('span', { class: 'chip chip-role' },
+          el('span', { text: id }),
+          el('button', {
+            class: 'chip-x', type: 'button', text: '×',
+            'aria-label': 'Убрать модель ' + id,
+            title: 'Удалить модель из выбранных',
+            onclick: (event) => {
+              if (event && event.stopPropagation) event.stopPropagation();
+              picker.selected.delete(id);
+              if (picker.primaryId === id) picker.primaryId = '';
+              picker.render();
+              notifyPickerChange(picker);
+            },
+          }));
+        picker.chipsEl.append(chip);
+      });
+    }
+    if (picker.countEl) {
+      picker.countEl.textContent = 'Выбрано: ' + picker.selected.size;
+    }
+    applyConnectionModelFilter(picker);
+    notifyPickerChange(picker);
+  }
+
+  function renderConnectionTestModels() {
+    renderPicker(appState.topPicker);
+  }
+
+  function addManualToPicker(picker, rawId) {
+    if (!picker) return false;
+    const id = String(rawId === null || rawId === undefined ? '' : rawId).trim();
+    if (!id) {
+      showToast('Укажите Model ID.', 'error');
+      return false;
+    }
+    if (/\s/.test(id)) {
+      showToast('Model ID не должен содержать пробелы.', 'error');
+      return false;
+    }
+    let item = picker.models.find((model) => model.model_id === id);
+    if (!item) {
+      item = {
+        model_id: id,
+        context_window: null,
+        context_source: null,
+        price_input_per_1m: null,
+        price_output_per_1m: null,
+        price_source: null,
+        price_declared_at: null,
+        capabilities: [],
+        metadata: {},
+        added_manually: true,
+      };
+      picker.models.push(item);
+      picker.manual.add(id);
+    }
+    picker.selected.add(id);
+    if (!picker.primaryId) picker.primaryId = id;
+    picker.render();
+    notifyPickerChange(picker);
+    return true;
+  }
+
+  function collectPickerPayload(picker) {
+    const result = [];
+    Array.from(picker.selected).forEach((id) => {
+      const item = picker.models.find((model) => model.model_id === id);
+      if (!item) return;
+      result.push({
+        model_id: id,
+        context_window: item.context_window === undefined ? null : item.context_window,
+        context_source: item.context_source || null,
+        price_input_per_1m: (item.price_input_per_1m === undefined || item.price_input_per_1m === null) ? null : item.price_input_per_1m,
+        price_output_per_1m: (item.price_output_per_1m === undefined || item.price_output_per_1m === null) ? null : item.price_output_per_1m,
+        price_source: item.price_source || null,
+        price_declared_at: item.price_declared_at || null,
+        capabilities: Array.isArray(item.capabilities) ? item.capabilities : [],
+        metadata: item.metadata && typeof item.metadata === 'object' ? item.metadata : {},
+        added_manually: Boolean(picker.manual.has(id) || item.added_manually),
+      });
+    });
+    return result;
+  }
 
   async function loadProvidersSection(options) {
     const opts = options || {};
     renderLoading($('#providers-catalog'), 'Загружаем каталог провайдеров…');
     renderLoading($('#connections-list'), 'Загружаем подключения…');
-    // Состояние (live_calls_enabled) перечитывается при каждом открытии
-    // раздела: страница, открытая до перезапуска сервера, больше не держит
-    // устаревший false и не блокирует кнопки.
     if (opts.refreshState !== false) {
       await refreshAppState();
     } else {
@@ -2004,13 +2794,28 @@
       providers.forEach((provider) => { appState.providers[provider.name] = provider; });
       populateProviderSelect(providers);
       renderCatalog($('#providers-catalog'), providers);
-      renderConnections($('#connections-list'), connectionsData.connections || []);
+      const connections = connectionsData.connections || [];
+      await Promise.all(connections.map(async (conn) => {
+        try {
+          const modelsData = await api('api/models?connection_id=' + encodeURIComponent(conn.id));
+          conn._models = (modelsData && modelsData.models) || [];
+        } catch (err) {
+          conn._models = [];
+        }
+      }));
+      renderConnections($('#connections-list'), connections);
     } catch (err) {
       clear($('#providers-catalog'));
       $('#providers-catalog').append(errorBox(err.message));
       clear($('#connections-list'));
       $('#connections-list').append(errorBox(err.message));
     }
+  }
+
+  async function reloadProvidersPreservingScroll() {
+    const y = window.scrollY;
+    await loadProvidersSection({ refreshState: false });
+    if (typeof window.scrollTo === 'function') window.scrollTo(0, y);
   }
 
   async function refreshAppState() {
@@ -2047,7 +2852,7 @@
       return;
     }
     reason.hidden = false;
-    reason.textContent = 'Тест подключения недоступен: облачный режим не включён на этом экземпляре (запуск без --enable-live). Если сервер уже перезапущен с --enable-live, нажмите «Обновить состояние».';
+    reason.textContent = 'Проверка и получение моделей недоступны: облачный режим не включён на этом экземпляре (запуск без --enable-live). Если сервер уже перезапущен с --enable-live, нажмите «Обновить состояние».';
   }
 
   function updateProvidersLiveNote() {
@@ -2064,475 +2869,14 @@
     updateConnectionTestLiveState();
   }
 
-  // ------------------------------------------------------------------
-  // Простое подключение модели: тест до сохранения, метаданные, авто-primary
-  // ------------------------------------------------------------------
-
-  function formatTokenCount(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return String(value);
-    return Math.round(num).toLocaleString('ru-RU');
-  }
-
-  function modelContextText(model) {
-    const value = model ? model.context_window : null;
-    if (value === null || value === undefined) {
-      return 'Контекст: не сообщается провайдером';
-    }
-    return 'Контекст: ' + formatTokenCount(value) + ' токенов';
-  }
-
-  function modelDeclaredPriceText(model) {
-    if (!model) return '';
-    const pIn = model.price_input_per_1m;
-    const pOut = model.price_output_per_1m;
-    const inMissing = pIn === null || pIn === undefined;
-    const outMissing = pOut === null || pOut === undefined;
-    if (inMissing && outMissing) return '';
-    const source = model.price_source === 'provider_api'
-      ? 'по данным API провайдера'
-      : 'заявленная цена (не подтверждена биллингом)';
-    return 'Цена за 1 млн токенов: вход ' + (inMissing ? 'неизвестна' : fmtUsd(pIn))
-      + ', выход ' + (outMissing ? 'неизвестна' : fmtUsd(pOut)) + ' — ' + source;
-  }
-
-  function collectConnectionAdvanced() {
-    const providerNode = $('#conn-provider');
-    const provider = providerNode ? String(providerNode.value || '').trim() : '';
-    const authType = $('#conn-auth-type') ? $('#conn-auth-type').value : 'bearer';
-    const authHeaderName = $('#conn-auth-header-name') ? $('#conn-auth-header-name').value.trim() : '';
-    let safeHeaders = {};
-    let secretHeaders = {};
-    try {
-      safeHeaders = parseHeaderLines($('#conn-safe-headers') ? $('#conn-safe-headers').value : '');
-      secretHeaders = parseHeaderLines($('#conn-secret-headers') ? $('#conn-secret-headers').value : '');
-    } catch (err) {
-      return { error: err.message };
-    }
-    return { provider, authType, authHeaderName, safeHeaders, secretHeaders };
-  }
-
-  function collectConnectionAdvancedNumbers() {
-    const pairs = [
-      ['max_cost_usd', '#conn-max-cost'],
-      ['max_calls', '#conn-max-calls'],
-      ['price_input_per_1m', '#conn-price-in'],
-      ['price_output_per_1m', '#conn-price-out'],
-      ['temperature', '#conn-temperature'],
-      ['max_tokens', '#conn-max-tokens'],
-      ['context_window', '#conn-context-window'],
-    ];
-    const values = {};
-    for (const pair of pairs) {
-      const node = $(pair[1]);
-      if (!node) continue;
-      const result = parseNumericField(node.value);
-      if (result.error) {
-        setFieldInvalid(node, true);
-        return { error: result.error };
-      }
-      setFieldInvalid(node, false);
-      // Пустое поле на сохранении не отправляется: не стирает прежнее значение.
-      if (result.value !== null) values[pair[0]] = result.value;
-    }
-    return { values };
-  }
-
-  function invalidateConnectionTest(message) {
-    const hasState = Boolean(appState.connectionTest
-      || appState.connectionTestModels.length
-      || appState.connectionManualModels.length);
-    if (!hasState) return;
-    appState.connectionTest = null;
-    appState.connectionTestModels = [];
-    appState.connectionManualModels = [];
-    const box = $('#connection-test-models');
-    if (box) box.hidden = true;
-    const list = $('#connection-models-list');
-    if (list) clear(list);
-    const summary = $('#connection-test-summary');
-    if (summary) summary.textContent = '';
-    const filter = $('#conn-model-filter');
-    if (filter) filter.value = '';
-    const manual = $('#conn-manual-model-id');
-    if (manual) manual.value = '';
-    const result = $('#connection-test-result');
-    if (result) {
-      clear(result);
-      if (message) result.append(infoBox(message));
-    }
-  }
-
-  function connectionModelOption(item, defaultChecked) {
-    const id = String(item.model_id || '');
-    const checkId = 'conn-model-opt-' + id.replace(/[^a-zA-Z0-9_-]/g, '-');
-    const checkbox = el('input', {
-      type: 'checkbox',
-      id: checkId,
-      value: id,
-      class: 'model-option-check',
-      'data-model-id': id,
-    });
-    if (defaultChecked) checkbox.checked = true;
-    const contextText = modelContextText(item);
-    const priceText = modelDeclaredPriceText(item);
-    const caps = Array.isArray(item.capabilities) && item.capabilities.length
-      ? 'Возможности (по данным API): ' + item.capabilities.join(', ')
-      : '';
-    const meta = el('div', { class: 'model-option-meta' },
-      el('span', { class: 'model-option-id mono', text: id }),
-      el('span', { class: 'model-option-context', text: contextText }),
-      priceText ? el('span', { class: 'model-option-price', text: priceText }) : null,
-      caps ? el('span', { class: 'model-option-caps', text: caps }) : null);
-    const row = el('label', { class: 'model-option', for: checkId }, checkbox, meta);
-    row.setAttribute('data-search', (id + ' ' + contextText + ' ' + priceText + ' ' + caps).toLowerCase());
-    return row;
-  }
-
-  function applyConnectionModelFilter() {
-    const filter = $('#conn-model-filter');
-    const needle = filter ? filter.value.trim().toLowerCase() : '';
-    const list = $('#connection-models-list');
-    if (!list) return;
-    list.querySelectorAll('.model-option').forEach((row) => {
-      const hay = row.getAttribute('data-search') || '';
-      row.hidden = Boolean(needle) && hay.indexOf(needle) === -1;
-    });
-  }
-
-  function renderConnectionTestModels(data) {
-    const box = $('#connection-test-models');
-    const list = $('#connection-models-list');
-    const summary = $('#connection-test-summary');
-    const title = $('#connection-test-models-title');
-    if (!box || !list) return;
-    clear(list);
-    const models = appState.connectionTestModels || [];
-    if (title) {
-      title.textContent = models.length
-        ? 'Модели от провайдера (' + models.length + ')'
-        : 'Модели от провайдера';
-    }
-    if (summary) {
-      const parts = [];
-      if (data && data.provider) parts.push('Провайдер: ' + data.provider);
-      if (data && data.truncated) parts.push('показаны первые ' + models.length);
-      parts.push('Отметьте нужные модели — первая отмеченная станет основной.');
-      summary.textContent = parts.join(' · ');
-    }
-    if (!models.length) {
-      list.append(el('p', {
-        class: 'muted small',
-        text: 'Провайдер не вернул список моделей — укажите Model ID вручную ниже.',
-      }));
-    }
-    models.forEach((item, index) => {
-      list.append(connectionModelOption(item, index === 0));
-    });
-    const filter = $('#conn-model-filter');
-    if (filter) filter.value = '';
-    box.hidden = false;
-    const saveBtn = $('#btn-save-and-use');
-    if (saveBtn) saveBtn.disabled = false;
-    applyConnectionModelFilter();
-  }
-
-  function addManualModelFromInput() {
-    const input = $('#conn-manual-model-id');
-    const list = $('#connection-models-list');
-    if (!input || !list) return;
-    const id = input.value.trim();
-    if (!id) {
-      showToast('Укажите Model ID.', 'error');
-      input.focus();
-      return;
-    }
-    if (!appState.connectionTest) {
-      showToast('Сначала выполните «Тест подключения».', 'error');
-      return;
-    }
-    const existing = Array.from(list.querySelectorAll('.model-option-check'))
-      .find((checkbox) => checkbox.value === id);
-    if (existing) {
-      existing.checked = true;
-      input.value = '';
-      return;
-    }
-    if (appState.connectionManualModels.indexOf(id) === -1) {
-      appState.connectionManualModels.push(id);
-    }
-    const item = {
-      model_id: id,
-      context_window: null,
-      context_source: null,
-      price_input_per_1m: null,
-      price_output_per_1m: null,
-      price_source: null,
-      capabilities: [],
-    };
-    const option = connectionModelOption(item, true);
-    option.setAttribute('data-manual', '1');
-    list.append(option);
-    applyConnectionModelFilter();
-    input.value = '';
-  }
-
-  async function runConnectionTest() {
-    const resultSlot = $('#connection-test-result');
-    if (!resultSlot) return;
-    clear(resultSlot);
-    if (!appState.liveCallsEnabled) {
-      updateConnectionTestLiveState();
-      resultSlot.append(errorBox(
-        'Живые вызовы отключены: облачный режим не включён. Нажмите «Обновить состояние», если сервер уже перезапущен.'));
-      return;
-    }
-    const baseUrl = $('#conn-base-url') ? $('#conn-base-url').value.trim() : '';
-    const apiKey = $('#conn-api-key') ? $('#conn-api-key').value : '';
-    if (!baseUrl) {
-      resultSlot.append(errorBox('Укажите Base URL: адрес API провайдера обязателен.'));
-      if ($('#conn-base-url')) $('#conn-base-url').focus();
-      return;
-    }
-    const editingId = appState.editingConnectionId;
-    if (!apiKey && !editingId) {
-      resultSlot.append(errorBox('Укажите API-ключ: без него провайдер не подтвердит доступ.'));
-      if ($('#conn-api-key')) $('#conn-api-key').focus();
-      return;
-    }
-    const advanced = collectConnectionAdvanced();
-    if (advanced.error) {
-      resultSlot.append(errorBox(advanced.error));
-      return;
-    }
-    const body = { base_url: baseUrl };
-    // Провайдер и тип авторизации отправляются только при явном выборе в
-    // «Дополнительно» (или нестандартном типе): иначе сервер сам определяет
-    // известного провайдера по Base URL (например, x-api-key для Anthropic).
-    if (advanced.provider) {
-      body.provider = advanced.provider;
-      body.auth_type = advanced.authType || 'bearer';
-    } else if (advanced.authType && advanced.authType !== 'bearer') {
-      body.auth_type = advanced.authType;
-    }
-    if (apiKey) body.api_key = apiKey;
-    if (editingId) body.connection_id = editingId;
-    if (advanced.authType === 'custom_header' && advanced.authHeaderName) {
-      body.auth_header_name = advanced.authHeaderName;
-    }
-    if (Object.keys(advanced.safeHeaders).length) body.safe_headers = advanced.safeHeaders;
-    const testBtn = $('#btn-test-connection');
-    const saveBtn = $('#btn-save-and-use');
-    const box = $('#connection-test-models');
-    if (testBtn) testBtn.disabled = true;
-    if (saveBtn) saveBtn.disabled = true;
-    if (box) box.hidden = true;
-    resultSlot.textContent = 'Проверяем подключение: запрос списка моделей к провайдеру…';
-    try {
-      const data = await api('api/connections/test', { method: 'POST', body });
-      clear(resultSlot);
-      if (data && data.ok) {
-        appState.connectionTest = {
-          connectionId: editingId || null,
-          baseUrl: baseUrl,
-          provider: data.provider || 'custom',
-          authType: data.auth_type || 'bearer',
-          apiKeyEntered: Boolean(apiKey),
-        };
-        appState.connectionTestModels = Array.isArray(data.models) ? data.models : [];
-        appState.connectionManualModels = [];
-        resultSlot.append(successBox(
-          'Подключение работает: провайдер ответил, доступно моделей: '
-          + (data.count === undefined ? appState.connectionTestModels.length : data.count)
-          + (data.latency_ms === undefined ? '' : ' (' + data.latency_ms + ' мс)') + '. '
-          + (data.note || '')
-        ));
-        renderConnectionTestModels(data);
-      } else {
-        appState.connectionTest = null;
-        appState.connectionTestModels = [];
-        appState.connectionManualModels = [];
-        const detail = (data && data.detail) || 'неизвестная ошибка';
-        resultSlot.append(errorBox('Проверка не прошла: ' + detail));
-        if (box) box.hidden = true;
-        if (isLiveGateError(detail)) {
-          await refreshAppState();
-          updateConnectionTestLiveState();
-        }
-      }
-    } catch (err) {
-      clear(resultSlot);
-      appState.connectionTest = null;
-      appState.connectionTestModels = [];
-      appState.connectionManualModels = [];
-      if (box) box.hidden = true;
-      resultSlot.append(errorBox('Проверка не выполнена: ' + err.message));
-      if (isLiveGateError(err.message)) {
-        await refreshAppState();
-        updateConnectionTestLiveState();
-      }
-    } finally {
-      if (testBtn) testBtn.disabled = !appState.liveCallsEnabled;
-    }
-  }
-
-  async function saveConnectionAndModels() {
-    const resultSlot = $('#connection-test-result');
-    const saveBtn = $('#btn-save-and-use');
-    if (!resultSlot) return;
-    clear(resultSlot);
-    if (!appState.connectionTest) {
-      resultSlot.append(errorBox('Сначала выполните «Тест подключения»: сохранение без проверки недоступно.'));
-      return;
-    }
-    const baseUrl = $('#conn-base-url') ? $('#conn-base-url').value.trim() : '';
-    if (appState.connectionTest.baseUrl !== baseUrl) {
-      invalidateConnectionTest('Base URL изменился после теста — выполните «Тест подключения» заново.');
-      return;
-    }
-    const apiKey = $('#conn-api-key') ? $('#conn-api-key').value : '';
-    const list = $('#connection-models-list');
-    const chosen = [];
-    const manualIds = appState.connectionManualModels || [];
-    if (list) {
-      list.querySelectorAll('.model-option-check').forEach((checkbox) => {
-        if (!checkbox.checked) return;
-        const id = checkbox.value;
-        const detail = (appState.connectionTestModels || []).find((item) => item.model_id === id);
-        const isManual = !detail && manualIds.indexOf(id) !== -1;
-        if (!detail && !isManual) return;
-        chosen.push({
-          model_id: id,
-          context_window: detail ? detail.context_window : null,
-          context_source: detail ? (detail.context_source || null) : null,
-          price_input_per_1m: detail ? detail.price_input_per_1m : null,
-          price_output_per_1m: detail ? detail.price_output_per_1m : null,
-          price_source: detail ? (detail.price_source || null) : null,
-          price_declared_at: detail ? (detail.price_declared_at || null) : null,
-          capabilities: detail && Array.isArray(detail.capabilities) ? detail.capabilities : [],
-          metadata: detail && detail.metadata && typeof detail.metadata === 'object' ? detail.metadata : {},
-          added_manually: Boolean(detail && detail.added_manually) || isManual,
-        });
-      });
-    }
-    if (!chosen.length && !appState.editingConnectionId) {
-      resultSlot.append(errorBox('Отметьте хотя бы одну модель (или добавьте Model ID вручную).'));
-      return;
-    }
-    const advanced = collectConnectionAdvanced();
-    if (advanced.error) {
-      resultSlot.append(errorBox(advanced.error));
-      return;
-    }
-    const numbers = collectConnectionAdvancedNumbers();
-    if (numbers.error) {
-      resultSlot.append(errorBox(numbers.error));
-      return;
-    }
-    const body = {
-      base_url: baseUrl,
-      provider: appState.connectionTest.provider || advanced.provider || 'custom',
-      auth_type: appState.connectionTest.authType || advanced.authType || 'bearer',
-      models: chosen,
-    };
-    if (chosen.length) {
-      body.default_model = chosen[0].model_id;
-      body.primary_model_id = chosen[0].model_id;
-    }
-    if (apiKey) body.api_key = apiKey;
-    if (appState.editingConnectionId) body.connection_id = appState.editingConnectionId;
-    const name = $('#conn-name') ? $('#conn-name').value.trim() : '';
-    if (name) body.name = name;
-    if (advanced.authType === 'custom_header' && advanced.authHeaderName) {
-      body.auth_header_name = advanced.authHeaderName;
-    }
-    if (Object.keys(advanced.safeHeaders).length) body.safe_headers = advanced.safeHeaders;
-    if (Object.keys(advanced.secretHeaders).length) body.secret_headers = advanced.secretHeaders;
-    Object.assign(body, numbers.values);
-    if (saveBtn) saveBtn.disabled = true;
-    resultSlot.textContent = 'Сохраняем подключение и выбранные модели…';
-    try {
-      const saved = await api('api/connections/save', { method: 'POST', body });
-      clear(resultSlot);
-      const primaryId = saved && saved.primary_model_id
-        ? saved.primary_model_id : (chosen.length ? chosen[0].model_id : '');
-      showToast(primaryId
-        ? 'Подключение сохранено. Основная модель: ' + primaryId + '.'
-        : 'Подключение сохранено.', 'success');
-      resetConnectionForm();
-      await loadProvidersSection({ refreshState: false });
-    } catch (err) {
-      clear(resultSlot);
-      resultSlot.append(errorBox('Не удалось сохранить: ' + err.message));
-      if (isLiveGateError(err.message)) {
-        await refreshAppState();
-        updateConnectionTestLiveState();
-      }
-      if (saveBtn) saveBtn.disabled = false;
-    }
-  }
-
-  function startEditConnection(connection) {
-    if (!connection || connection.demo) return;
-    clearFormFieldValues();
-    appState.editingConnectionId = connection.id;
-    appState.connectionTest = null;
-    appState.connectionTestModels = [];
-    appState.connectionManualModels = [];
-    const list = $('#connection-models-list');
-    if (list) clear(list);
-    const box = $('#connection-test-models');
-    if (box) box.hidden = true;
-    const result = $('#connection-test-result');
-    if (result) clear(result);
-    setInputValue('#conn-base-url', connection.base_url || '');
-    const keyInput = $('#conn-api-key');
-    if (keyInput) keyInput.value = '';
-    setInputValue('#conn-name', connection.name || '');
-    setInputValue('#conn-provider', connection.provider || '');
-    setInputValue('#conn-auth-type', AUTH_SELECT_VALUE[connection.auth_type] || 'bearer');
-    setInputValue('#conn-auth-header-name', connection.auth_header_name || '');
-    setInputValue('#conn-max-cost', connection.max_cost_usd);
-    setInputValue('#conn-max-calls', connection.max_calls);
-    setInputValue('#conn-price-in', connection.price_input_per_1m);
-    setInputValue('#conn-price-out', connection.price_output_per_1m);
-    setInputValue('#conn-temperature', connection.temperature);
-    setInputValue('#conn-max-tokens', connection.max_tokens);
-    setInputValue('#conn-context-window', connection.context_window);
-    updateAuthHeaderFieldVisibility();
-    const card = $('#connection-form-card');
-    if (card) {
-      card.open = true;
-      if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'start' });
-    }
-    const note = $('#connection-edit-note');
-    if (note) {
-      note.hidden = false;
-      note.textContent = 'Редактируется подключение «' + (connection.name || connection.id)
-        + '». Пустое поле ключа — используется сохранённый ключ.';
-    }
-    if (keyInput) keyInput.focus();
-  }
-
-  function resetConnectionForm() {
-    clearFormFieldValues();
-    appState.connectionTest = null;
-    appState.connectionTestModels = [];
-    appState.connectionManualModels = [];
-    appState.editingConnectionId = null;
-    const box = $('#connection-test-models');
-    if (box) box.hidden = true;
-    const list = $('#connection-models-list');
-    if (list) clear(list);
-    const result = $('#connection-test-result');
-    if (result) clear(result);
-    const formStatus = $('#connection-form-status');
-    if (formStatus) clear(formStatus);
-    const note = $('#connection-edit-note');
-    if (note) {
-      note.hidden = true;
-      note.textContent = '';
-    }
+  function connectionLiveDisabledReason(connection) {
+    if (!connection) return 'Живые вызовы отключены: облачный режим не включён на этом экземпляре (запуск без --enable-live).';
+    if (connection.demo) return 'Демо-подключение только для просмотра: сетевые проверки не выполняются.';
+    if (connection.adapter_supported === false) return 'Адаптер этого провайдера не реализован: проверка и получение моделей недоступны.';
+    if (!appState.liveCallsEnabled) return 'Живые вызовы отключены: облачный режим не включён на этом экземпляре (запуск без --enable-live).';
+    if (connection.enabled === false) return 'Подключение отключено: включите его перед проверкой.';
+    if (connection.auth_type !== 'none' && !connection.has_api_key) return 'Сначала сохраните API-ключ для этого подключения.';
+    return '';
   }
 
   function populateProviderSelect(providers) {
@@ -2558,8 +2902,6 @@
     node.value = value === null || value === undefined ? '' : String(value);
   }
 
-  // Provider choice -> known Base URL / auth / default model / declared prices.
-  // Explicit user edits afterwards are never overwritten automatically.
   function applyProviderToForm(providerName) {
     const hint = $('#conn-provider-hint');
     const defaultHint = 'При выборе провайдера известные Base URL, тип авторизации и модель по умолчанию заполнятся автоматически — их можно изменить.';
@@ -2601,11 +2943,8 @@
           + ' — проприетарный протокол, адаптер не реализован. Подключение можно сохранить, но проверка, получение моделей и запросы работать не будут.';
       } else {
         let text = 'Заполнено из каталога: Base URL, тип авторизации, модель по умолчанию';
-        if (meta.price_state === 'declared') {
-          text += ', заявленные цены (можно изменить).';
-        } else {
-          text += '. Цены у провайдера не заданы: при необходимости укажите заявленные цены — иначе неизвестная цена блокирует вызовы.';
-        }
+        if (meta.price_state === 'declared') text += ', заявленные цены (можно изменить).';
+        else text += '. Цены у провайдера не заданы: при необходимости укажите заявленные цены — иначе неизвестная цена блокирует вызовы.';
         if (headerKeys.length) text += ' Дополнительные заголовки провайдера добавлены в «Обычные заголовки».';
         hint.textContent = text;
       }
@@ -2613,723 +2952,244 @@
   }
 
   function fillFormFromProvider(providerName) {
+    const card = $('#connection-form-card');
+    if (card) card.open = true;
     const select = $('#conn-provider');
     if (select) select.value = providerName;
     applyProviderToForm(providerName);
-    const details = $('#connection-form-card');
-    if (details) {
-      details.open = true;
-      if (typeof details.scrollIntoView === 'function') details.scrollIntoView({ block: 'start' });
+    invalidateConnectionTest('Форма заполнена из каталога — нажмите «Проверить и найти модели».');
+    const keyInput = $('#conn-api-key');
+    if (keyInput && typeof keyInput.focus === 'function') {
+      try { keyInput.focus({ preventScroll: true }); } catch (err) { /* фокус не критичен */ }
     }
-    const nameInput = $('#conn-name');
-    if (nameInput) nameInput.focus();
   }
 
-  function connectionLiveDisabledReason(connection) {
-    if (connection.demo) return 'Демо-подключение только для просмотра: сетевые проверки не выполняются.';
-    if (connection.adapter_supported === false) return 'Адаптер этого провайдера не реализован: проверка и получение моделей недоступны.';
-    if (!appState.liveCallsEnabled) return 'Живые вызовы отключены: облачный режим не включён на этом экземпляре (запуск без --enable-live).';
-    if (connection.enabled === false) return 'Подключение отключено: включите его перед проверкой.';
-    if (connection.auth_type !== 'none' && !connection.has_api_key) return 'Сначала сохраните API-ключ для этого подключения.';
-    return '';
-  }
-
-  function setLiveButtonsBusy(card, busy) {
-    if (!card) return;
-    const buttons = card.querySelectorAll('.live-actions button');
-    buttons.forEach((button) => {
-      if (busy) {
-        button.disabled = true;
-      } else {
-        const reason = connectionLiveDisabledReason(card._connection || {});
-        button.disabled = Boolean(reason);
-      }
-    });
-  }
-
-  async function checkConnectionLive(connection, card, statusSlot) {
-    clear(statusSlot);
-    statusSlot.textContent = 'Проверяем подключение: запрос списка моделей к провайдеру…';
-    setLiveButtonsBusy(card, true);
+  function collectConnectionAdvanced() {
+    const providerNode = $('#conn-provider');
+    const provider = providerNode ? String(providerNode.value || '').trim() : '';
+    const authType = $('#conn-auth-type') ? $('#conn-auth-type').value : 'bearer';
+    const authHeaderName = $('#conn-auth-header-name') ? $('#conn-auth-header-name').value.trim() : '';
+    let safeHeaders = {};
+    let secretHeaders = {};
     try {
-      const data = await api('api/connections/' + encodeURIComponent(connection.id) + '/check', {
-        method: 'POST',
-        body: {},
-      });
-      clear(statusSlot);
+      safeHeaders = parseHeaderLines($('#conn-safe-headers') ? $('#conn-safe-headers').value : '');
+      secretHeaders = parseHeaderLines($('#conn-secret-headers') ? $('#conn-secret-headers').value : '');
+    } catch (err) {
+      return { error: err.message };
+    }
+    return { provider, authType, authHeaderName, safeHeaders, secretHeaders };
+  }
+
+  function collectConnectionAdvancedNumbers() {
+    const pairs = [
+      ['max_cost_usd', '#conn-max-cost'],
+      ['max_calls', '#conn-max-calls'],
+      ['price_input_per_1m', '#conn-price-in'],
+      ['price_output_per_1m', '#conn-price-out'],
+      ['temperature', '#conn-temperature'],
+      ['max_tokens', '#conn-max-tokens'],
+      ['context_window', '#conn-context-window'],
+    ];
+    const values = {};
+    for (const pair of pairs) {
+      const node = $(pair[1]);
+      if (!node) continue;
+      const result = parseNumericField(node.value);
+      if (result.error) {
+        setFieldInvalid(node, true);
+        return { error: result.error };
+      }
+      setFieldInvalid(node, false);
+      if (result.value !== null) values[pair[0]] = result.value;
+    }
+    return { values };
+  }
+
+  function invalidateConnectionTest(message) {
+    const picker = appState.topPicker;
+    const hasState = Boolean(appState.connectionTest
+      || (picker && (picker.models.length || picker.selected.size)));
+    if (!hasState) return;
+    appState.connectionTest = null;
+    if (picker) {
+      picker.models = [];
+      picker.selected = new Set();
+      picker.primaryId = '';
+      picker.manual = new Set();
+      picker.render();
+    }
+    const box = $('#connection-test-models');
+    if (box) box.hidden = true;
+    const result = $('#connection-test-result');
+    if (result) {
+      clear(result);
+      if (message) result.append(infoBox(message));
+    }
+  }
+
+  async function runConnectionTest() {
+    const resultSlot = $('#connection-test-result');
+    if (!resultSlot) return;
+    clear(resultSlot);
+    if (!appState.liveCallsEnabled) {
+      updateConnectionTestLiveState();
+      resultSlot.append(errorBox(
+        'Живые вызовы отключены: облачный режим не включён. Нажмите «Обновить состояние», если сервер уже перезапущен.'));
+      return;
+    }
+    const baseUrl = $('#conn-base-url') ? $('#conn-base-url').value.trim() : '';
+    const apiKey = $('#conn-api-key') ? $('#conn-api-key').value : '';
+    if (!baseUrl) {
+      resultSlot.append(errorBox('Укажите Base URL: адрес API провайдера обязателен.'));
+      if ($('#conn-base-url')) $('#conn-base-url').focus();
+      return;
+    }
+    if (!apiKey) {
+      resultSlot.append(errorBox('Укажите API-ключ: без него провайдер не подтвердит доступ.'));
+      if ($('#conn-api-key')) $('#conn-api-key').focus();
+      return;
+    }
+    const advanced = collectConnectionAdvanced();
+    if (advanced.error) {
+      resultSlot.append(errorBox(advanced.error));
+      return;
+    }
+    const body = { base_url: baseUrl };
+    if (advanced.provider) {
+      body.provider = advanced.provider;
+      body.auth_type = advanced.authType || 'bearer';
+    } else if (advanced.authType && advanced.authType !== 'bearer') {
+      body.auth_type = advanced.authType;
+    }
+    body.api_key = apiKey;
+    if (advanced.authType === 'custom_header' && advanced.authHeaderName) {
+      body.auth_header_name = advanced.authHeaderName;
+    }
+    if (Object.keys(advanced.safeHeaders).length) body.safe_headers = advanced.safeHeaders;
+    const testBtn = $('#btn-test-connection');
+    const box = $('#connection-test-models');
+    if (testBtn) testBtn.disabled = true;
+    if (box) box.hidden = true;
+    resultSlot.textContent = 'Проверяем подключение: запрос списка моделей к провайдеру…';
+    try {
+      const data = await api('api/connections/test', { method: 'POST', body });
+      clear(resultSlot);
       if (data && data.ok) {
-        statusSlot.append(successBox(
-          'Проверка пройдена: провайдер ответил, доступно моделей: '
-          + (data.models_count === undefined ? '—' : data.models_count)
+        appState.connectionTest = {
+          baseUrl: baseUrl,
+          provider: data.provider || 'custom',
+          authType: data.auth_type || 'bearer',
+        };
+        const models = Array.isArray(data.models) ? data.models : [];
+        appState.topPicker.setModels(models, [], '');
+        const filter = $('#conn-model-filter');
+        if (filter) filter.value = '';
+        resultSlot.append(successBox(
+          'Подключение работает: провайдер ответил, доступно моделей: '
+          + (data.count === undefined ? models.length : data.count)
           + (data.latency_ms === undefined ? '' : ' (' + data.latency_ms + ' мс)') + '. '
           + (data.note || '')
         ));
-        if (Array.isArray(data.sample) && data.sample.length) {
-          statusSlot.append(el('p', { class: 'muted small break-all', text: 'Примеры моделей: ' + data.sample.join(', ') }));
+        const title = $('#connection-test-models-title');
+        if (title) title.textContent = 'Модели от провайдера (' + models.length + ')';
+        const summary = $('#connection-test-summary');
+        if (summary) {
+          summary.textContent = 'Отметьте нужные модели и явно выберите основную (radio «Основная»). Первая строка автоматически основной не становится.';
         }
+        if (box) box.hidden = false;
       } else {
-        statusSlot.append(errorBox('Проверка не прошла: ' + ((data && data.detail) || 'неизвестная ошибка')));
+        appState.connectionTest = null;
+        const detail = (data && data.detail) || 'неизвестная ошибка';
+        resultSlot.append(errorBox('Проверка не прошла: ' + detail));
+        if (box) box.hidden = true;
+        if (isLiveGateError(detail)) {
+          await refreshAppState();
+          updateConnectionTestLiveState();
+        }
       }
     } catch (err) {
-      clear(statusSlot);
-      if (isLiveGateError(err.message)) {
-        // Ошибка живого гейта: перечитываем /api/state и обновляем кнопки.
-        await refreshAppState();
-        showToast('Проверка не выполнена: ' + err.message, 'error');
-        await loadProvidersSection({ refreshState: false });
-        return;
-      }
-      statusSlot.append(errorBox('Проверка не выполнена: ' + err.message));
-    } finally {
-      setLiveButtonsBusy(card, false);
-    }
-  }
-
-  async function fetchConnectionModels(connection, card, box, statusSlot) {
-    clear(statusSlot);
-    clear(box);
-    statusSlot.textContent = 'Запрашиваем список моделей у провайдера…';
-    setLiveButtonsBusy(card, true);
-    try {
-      const data = await api('api/connections/' + encodeURIComponent(connection.id) + '/fetch-models', {
-        method: 'POST',
-        body: {},
-      });
-      clear(statusSlot);
-      const models = Array.isArray(data.models) ? data.models : [];
-      statusSlot.append(successBox(
-        'Получено моделей: ' + (data.count === undefined ? models.length : data.count)
-        + (data.truncated ? ' (показаны первые ' + models.length + ')' : '') + '. ' + (data.note || '')
-      ));
-      if (!models.length) {
-        box.append(el('p', { class: 'muted small', text: 'Провайдер вернул пустой список моделей — укажите Model ID вручную в блоке «Модели».' }));
-        return;
-      }
-      const filter = el('input', {
-        class: 'input', type: 'text', autocomplete: 'off',
-        placeholder: 'Фильтр по Model ID (например, gpt или deepseek)',
-        'aria-label': 'Фильтр полученных моделей',
-      });
-      const select = el('select', {
-        class: 'input',
-        'aria-label': 'Модели, полученные от провайдера',
-        size: String(Math.min(Math.max(models.length, 2), 8)),
-      });
-      models.forEach((id) => select.append(el('option', { value: id, text: id })));
-      filter.addEventListener('input', () => {
-        const needle = filter.value.trim().toLowerCase();
-        Array.from(select.options).forEach((option) => {
-          option.hidden = Boolean(needle) && option.value.toLowerCase().indexOf(needle) === -1;
-        });
-      });
-      box.append(
-        el('h4', { class: 'models-title', text: 'Модели от провайдера (' + models.length + ')' }),
-        el('div', { class: 'row-gap' }, filter, el('button', {
-          class: 'btn btn-primary btn-small',
-          type: 'button',
-          text: 'Добавить выбранную модель',
-          onclick: async () => {
-            const modelId = select.value;
-            if (!modelId) return;
-            try {
-              await api('api/connections/' + encodeURIComponent(connection.id) + '/models', {
-                method: 'POST',
-                body: { model_id: modelId },
-              });
-              showToast('Модель «' + modelId + '» добавлена в каталог подключения (статус «Не проверена»).', 'success');
-              loadProvidersSection();
-            } catch (err) {
-              statusSlot.append(errorBox('Не удалось добавить модель: ' + err.message));
-            }
-          },
-        })),
-        select,
-        el('p', { class: 'muted small', text: 'Выберите модель в списке (или отфильтруйте) и нажмите «Добавить выбранную модель». Можно также ввести Model ID вручную в блоке «Модели».' })
-      );
-    } catch (err) {
-      clear(statusSlot);
+      clear(resultSlot);
+      appState.connectionTest = null;
+      if (box) box.hidden = true;
+      resultSlot.append(errorBox('Проверка не выполнена: ' + err.message));
       if (isLiveGateError(err.message)) {
         await refreshAppState();
-        showToast('Не удалось получить модели: ' + err.message, 'error');
-        await loadProvidersSection({ refreshState: false });
-        return;
+        updateConnectionTestLiveState();
       }
-      statusSlot.append(errorBox('Не удалось получить модели: ' + err.message));
     } finally {
-      setLiveButtonsBusy(card, false);
+      if (testBtn) testBtn.disabled = !appState.liveCallsEnabled;
     }
   }
 
-  function renderCatalog(container, providers) {
-    clear(container);
-    if (!providers.length) {
-      container.append(emptyState('Каталог провайдеров пуст.'));
+  async function saveConnectionAndModels() {
+    const resultSlot = $('#connection-test-result');
+    if (!resultSlot) return;
+    clear(resultSlot);
+    if (!appState.connectionTest) {
+      resultSlot.append(errorBox('Сначала выполните «Проверить и найти модели»: сохранение без проверки недоступно.'));
       return;
     }
-    providers.forEach((provider) => {
-      const status = PROVIDER_STATUS[provider.status] || { text: provider.status, kind: 'muted' };
-      const card = el('div', { class: 'card provider-card' },
-        el('h4', { text: provider.title || provider.name || 'Провайдер' }),
-        el('p', { class: 'mono small muted', text: provider.name || '' }),
-        el('div', { class: 'row-gap' },
-          badge(status.text, status.kind),
-          badge('В каталоге', 'muted'),
-          provider.adapter_supported === false ? badge('адаптер не реализован', 'warn') : null),
-        provider.notes ? el('p', { class: 'muted small', text: provider.notes }) : null);
-      if (provider.adapter_supported !== false) {
-        card.append(el('button', {
-          class: 'btn btn-ghost btn-small',
-          type: 'button',
-          text: 'Заполнить форму подключения',
-          onclick: () => fillFormFromProvider(provider.name),
-        }));
-      } else {
-        card.append(el('p', { class: 'muted small', text: 'Подключение через этот каталог невозможно: адаптер не реализован.' }));
-      }
-      container.append(card);
-    });
-  }
-
-  function renderConnections(container, connections) {
-    clear(container);
-    if (appState.demoMode) {
-      container.append(infoBox('Показаны демо-подключения с меткой «ДЕМО»: они подменяют реальные модели и доступны только для просмотра.'));
-    }
-    if (!connections.length) {
-      container.append(emptyState('Пока нет подключений. Добавьте своё подключение через форму выше или запустите приложение в деморежиме (--demo).'));
+    const baseUrl = $('#conn-base-url') ? $('#conn-base-url').value.trim() : '';
+    if (appState.connectionTest.baseUrl !== baseUrl) {
+      invalidateConnectionTest('Base URL изменился после проверки — выполните проверку заново.');
       return;
     }
-    connections.forEach((connection) => {
-      container.append(connectionCard(connection));
-    });
-  }
-
-  function priceText(connection) {
-    const inputPrice = connection.price_input_per_1m;
-    const outputPrice = connection.price_output_per_1m;
-    if (connection.price_state === 'declared' && (inputPrice !== null || outputPrice !== null)) {
-      return 'вход: ' + (inputPrice === null || inputPrice === undefined ? 'цена неизвестна' : fmtUsd(inputPrice))
-        + ', выход: ' + (outputPrice === null || outputPrice === undefined ? 'цена неизвестна' : fmtUsd(outputPrice))
-        + ' за 1 млн (заявленные, не подтверждены биллингом)';
+    const picker = appState.topPicker;
+    const chosen = picker.getSelectedPayload();
+    if (!chosen.length) {
+      resultSlot.append(errorBox('Выберите хотя бы одну модель.'));
+      return;
     }
-    return 'цена неизвестна';
-  }
-
-  function connectionCard(connection) {
-    const card = el('div', { class: 'card connection-card' });
-    card.append(el('div', { class: 'task-head' },
-      el('h4', { text: connection.name || connection.id || 'Подключение' }),
-      connection.demo ? badge('ДЕМО', 'demo') : null,
-      connection.enabled === false ? badge('Отключено', 'muted') : badge('Включено', 'ok')));
-
-    const kv = el('div', { class: 'kv' });
-    kv.append(kvRow('Провайдер', connection.provider || '—'));
-    if (connection.base_url) {
-      kv.append(kvRow('Base URL', el('span', { class: 'mono break-all', text: connection.base_url })));
+    if (!picker.primaryId || !picker.selected.has(picker.primaryId)) {
+      resultSlot.append(errorBox('Выберите основную модель (radio «Основная»).'));
+      return;
     }
-    kv.append(kvRow('Model ID по умолчанию', el('span', { class: 'mono', text: connection.default_model || '—' })));
-    kv.append(kvRow('Тип авторизации', AUTH_TYPE_LABELS[connection.auth_type] || connection.auth_type || '—'));
-    kv.append(kvRow('Ключ', connection.has_api_key
-      ? 'Задан, маска: ' + (connection.api_key_mask || '—') + ' (сам ключ не показывается)'
-      : 'Не задан'));
-    kv.append(kvRow('Лимит стоимости', connection.max_cost_usd === null || connection.max_cost_usd === undefined ? 'не задан' : fmtUsd(connection.max_cost_usd)));
-    kv.append(kvRow('Лимит вызовов', connection.max_calls === null || connection.max_calls === undefined ? 'не задан' : String(connection.max_calls)));
-    kv.append(kvRow('Цены за 1 млн токенов', priceText(connection)));
-    kv.append(kvRow('Моделей в каталоге подключения', String(connection.models_count === null || connection.models_count === undefined ? 0 : connection.models_count)));
-    card.append(kv);
-
-    // Explicit user actions via the existing adapter: live check and model
-    // listing. Disabled with an honest Russian reason when not applicable.
-    card._connection = connection;
-    const liveStatus = el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' });
-    const liveBox = el('div', { class: 'live-models-box' });
-    const liveReason = connectionLiveDisabledReason(connection);
-    const checkBtn = el('button', {
-      class: 'btn btn-ghost btn-small', type: 'button',
-      text: 'Проверить подключение',
-      disabled: Boolean(liveReason),
-    });
-    const fetchBtn = el('button', {
-      class: 'btn btn-ghost btn-small', type: 'button',
-      text: 'Получить модели',
-      disabled: Boolean(liveReason),
-    });
-    if (liveReason) {
-      checkBtn.title = liveReason;
-      fetchBtn.title = liveReason;
-    } else {
-      checkBtn.addEventListener('click', () => checkConnectionLive(connection, card, liveStatus));
-      fetchBtn.addEventListener('click', () => fetchConnectionModels(connection, card, liveBox, liveStatus));
+    const advanced = collectConnectionAdvanced();
+    if (advanced.error) {
+      resultSlot.append(errorBox(advanced.error));
+      return;
     }
-    card.append(el('div', { class: 'row-gap live-actions' }, checkBtn, fetchBtn));
-    if (liveReason) {
-      // Причина недоступности — крупно и рядом с кнопками, а не только в tooltip.
-      card.append(el('div', { class: 'live-reason', role: 'note' },
-        el('strong', { text: 'Проверка и получение моделей недоступны. ' }), liveReason));
-    } else {
-      card.append(el('p', {
-        class: 'muted small live-actions-hint',
-        text: 'Запрос к провайдеру выполняется только по нажатию кнопки: метаданные, без генерации токенов.',
-      }));
+    const numbers = collectConnectionAdvancedNumbers();
+    if (numbers.error) {
+      resultSlot.append(errorBox(numbers.error));
+      return;
     }
-    card.append(liveStatus, liveBox);
-
-    // Task C: the per-connection «Модели» block — list plus manual
-    // management (add, enable/disable, primary, roles, limit, delete).
-    // The status slot lives OUTSIDE the reloaded box so «Сохранено»
-    // survives the re-render after every action.
-    const modelsStatus = el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' });
-    const modelsBox = el('div', { class: 'registry-models' });
-    card.append(el('h4', { class: 'models-title', text: 'Модели' }));
-    card.append(modelsStatus);
-    card.append(modelsBox);
-    loadConnectionModels(connection, modelsBox, modelsStatus);
-
-    if (connection.demo) {
-      card.append(el('p', { class: 'muted small', text: 'ДЕМО-подключение доступно только для просмотра: изменить или удалить его нельзя.' }));
-    } else {
-      card.append(el('div', { class: 'row-gap' },
-        el('button', {
-          class: 'btn btn-ghost btn-small',
-          type: 'button',
-          text: 'Изменить подключение',
-          onclick: () => startEditConnection(connection),
-        }),
-        el('button', {
-          class: 'btn btn-ghost btn-small',
-          type: 'button',
-          text: 'Сменить ключ',
-          onclick: () => showKeyForm(card, connection),
-        }),
-        el('button', {
-          class: 'btn btn-ghost btn-small',
-          type: 'button',
-          text: 'Изменить лимиты и цены',
-          onclick: () => showPatchForm(card, connection),
-        }),
-        el('button', {
-          class: 'btn btn-danger btn-small',
-          type: 'button',
-          text: 'Удалить',
-          onclick: () => deleteConnection(connection),
-        })));
+    const body = {
+      base_url: baseUrl,
+      provider: appState.connectionTest.provider || advanced.provider || 'custom',
+      auth_type: appState.connectionTest.authType || advanced.authType || 'bearer',
+      default_model: picker.primaryId,
+      primary_model_id: picker.primaryId,
+      models: chosen,
+      api_key: $('#conn-api-key') ? $('#conn-api-key').value : '',
+    };
+    const name = $('#conn-name') ? $('#conn-name').value.trim() : '';
+    if (name) body.name = name;
+    if (advanced.authType === 'custom_header' && advanced.authHeaderName) {
+      body.auth_header_name = advanced.authHeaderName;
     }
-    return card;
-  }
-
-  function safeDomId(prefix, rawId) {
-    return prefix + '-' + String(rawId).replace(/[^a-zA-Z0-9_-]/g, '-');
-  }
-
-  // ------------------------------------------------------------------
-  // Task C: per-connection models block (manual management, no live calls)
-  // ------------------------------------------------------------------
-
-  async function loadConnectionModels(connection, box, status) {
-    clear(box);
-    renderLoading(box, 'Читаем каталог моделей…');
+    if (Object.keys(advanced.safeHeaders).length) body.safe_headers = advanced.safeHeaders;
+    if (Object.keys(advanced.secretHeaders).length) body.secret_headers = advanced.secretHeaders;
+    Object.assign(body, numbers.values);
+    const saveBtn = $('#btn-save-and-use');
+    if (saveBtn) saveBtn.disabled = true;
+    resultSlot.textContent = 'Сохраняем подключение и выбранные модели…';
     try {
-      const data = await api('api/models?connection_id=' + encodeURIComponent(connection.id));
-      clear(box);
-      const models = data && Array.isArray(data.models) ? data.models : [];
-      if (connection.demo) {
-        box.append(el('p', { class: 'muted small', text: 'Демо-подключение: модели только для просмотра.' }));
-      }
-      if (!models.length) {
-        box.append(connection.demo
-          ? emptyState('В демо-каталоге нет моделей.')
-          : emptyState('В каталоге пока нет моделей: добавьте Model ID ниже.'));
-      }
-      models.forEach((model) => {
-        box.append(modelRow(connection, model, box, status));
-      });
-      if (!connection.demo) {
-        box.append(modelAddForm(connection, box, status));
-      }
+      const saved = await api('api/connections/save', { method: 'POST', body });
+      clear(resultSlot);
+      const primaryId = saved && saved.primary_model_id ? saved.primary_model_id : picker.primaryId;
+      showToast('Подключение сохранено. Основная модель: ' + primaryId + '.', 'success');
+      resetConnectionForm();
+      await reloadProvidersPreservingScroll();
     } catch (err) {
-      clear(box);
-      box.append(errorBox(err.message));
-    }
-  }
-
-  // Every mutation is followed by a fresh read of the list (GET) and the
-  // «Сохранено» indicator; errors show the Russian detail from the API.
-  async function runModelAction(connection, box, status, action) {
-    if (status) status.textContent = '';
-    try {
-      await action();
-      await loadConnectionModels(connection, box, status);
-      if (status) status.textContent = 'Сохранено.';
-    } catch (err) {
-      if (status) status.textContent = err.message;
-      showToast(err.message, 'error');
-    }
-  }
-
-  function modelsUrl(connection, modelId) {
-    return 'api/connections/' + encodeURIComponent(connection.id)
-      + '/models/' + encodeURIComponent(modelId);
-  }
-
-  function modelRow(connection, model, box, status) {
-    const modelId = String(model.model_id || '');
-    const row = el('div', { class: 'model-row' });
-
-    const head = el('div', { class: 'model-row-head' });
-    head.append(el('span', { class: 'mono', text: modelId }));
-    const availability = MODEL_AVAILABILITY[model.availability] || MODEL_AVAILABILITY.unknown;
-    head.append(badge(availability.text, availability.kind));
-    head.append(model.enabled === false ? badge('Отключена', 'muted') : badge('Включена', 'ok'));
-    if (model.is_primary) head.append(badge('Основная', 'demo'));
-    if (model.is_fallback) head.append(badge('Резервная', 'muted'));
-    row.append(head);
-
-    row.append(el('div', { class: 'muted small' },
-      'Лимит стоимости модели: '
-      + (model.max_cost_usd === null || model.max_cost_usd === undefined
-        ? 'не задан'
-        : fmtUsd(model.max_cost_usd))));
-    row.append(el('div', { class: 'muted small' }, modelContextText(model)));
-    const modelPriceText = modelDeclaredPriceText(model);
-    if (modelPriceText) row.append(el('div', { class: 'muted small', text: modelPriceText }));
-
-    const roles = Array.isArray(model.roles) ? model.roles : [];
-    const rolesBox = el('div', { class: 'chips' });
-    if (roles.length) {
-      roles.forEach((role) => {
-        const label = MODEL_ROLE_LABELS[role] || role;
-        rolesBox.append(el('span', { class: 'chip chip-role' },
-          el('span', { text: label }),
-          el('button', {
-            class: 'chip-x',
-            type: 'button',
-            text: '×',
-            title: 'Снять роль',
-            'aria-label': 'Снять роль «' + label + '» с модели ' + modelId,
-            onclick: () => runModelAction(connection, box, status, async () => {
-              await api(modelsUrl(connection, modelId) + '/roles', {
-                method: 'POST',
-                body: { role: role, assigned: false },
-              });
-            }),
-          })));
-      });
-    } else {
-      rolesBox.append(el('span', { class: 'muted small', text: 'Роли не назначены.' }));
-    }
-    row.append(rolesBox);
-
-    if (connection.demo) return row; // demo connections are read-only
-
-    const actions = el('div', { class: 'row-gap model-actions' });
-    actions.append(el('button', {
-      class: 'btn btn-ghost btn-small',
-      type: 'button',
-      text: model.enabled === false ? 'Включить' : 'Выключить',
-      onclick: () => runModelAction(connection, box, status, async () => {
-        await api(modelsUrl(connection, modelId), {
-          method: 'PATCH',
-          body: { enabled: model.enabled === false },
-        });
-      }),
-    }));
-    if (!model.is_primary) {
-      actions.append(el('button', {
-        class: 'btn btn-ghost btn-small',
-        type: 'button',
-        text: 'Сделать основной',
-        onclick: () => runModelAction(connection, box, status, async () => {
-          await api(modelsUrl(connection, modelId), {
-            method: 'PATCH',
-            body: { is_primary: true },
-          });
-        }),
-      }));
-    }
-
-    const roleSelect = el('select', {
-      class: 'input model-role-select',
-      'aria-label': 'Назначить роль модели ' + modelId,
-    }, el('option', { value: '', text: 'Назначить роль…' }));
-    Object.keys(MODEL_ROLE_LABELS).forEach((role) => {
-      roleSelect.append(el('option', { value: role, text: MODEL_ROLE_LABELS[role] }));
-    });
-    roleSelect.addEventListener('change', () => {
-      const role = roleSelect.value;
-      roleSelect.value = '';
-      if (!role) return;
-      runModelAction(connection, box, status, async () => {
-        await api(modelsUrl(connection, modelId) + '/roles', {
-          method: 'POST',
-          body: { role: role, assigned: true },
-        });
-      });
-    });
-    actions.append(roleSelect);
-
-    const limitInput = el('input', {
-      class: 'input model-limit-input',
-      type: 'number',
-      min: '0',
-      step: '0.01',
-      inputmode: 'decimal',
-      placeholder: 'Лимит, $ (пусто — снять)',
-      'aria-label': 'Лимит стоимости модели, $ (пустое поле — снять лимит)',
-    });
-    if (model.max_cost_usd !== null && model.max_cost_usd !== undefined) {
-      limitInput.value = String(model.max_cost_usd);
-    }
-    actions.append(limitInput);
-    actions.append(el('button', {
-      class: 'btn btn-ghost btn-small',
-      type: 'button',
-      text: 'Сохранить лимит',
-      onclick: () => {
-        const result = parseNumericField(limitInput.value);
-        if (result.error) {
-          setFieldInvalid(limitInput, true);
-          if (status) status.textContent = result.error;
-          limitInput.focus();
-          return;
-        }
-        setFieldInvalid(limitInput, false);
-        runModelAction(connection, box, status, async () => {
-          await api(modelsUrl(connection, modelId), {
-            method: 'PATCH',
-            // Empty field removes the limit: explicit null, not absence.
-            body: { max_cost_usd: result.value },
-          });
-        });
-      },
-    }));
-    actions.append(el('button', {
-      class: 'btn btn-danger btn-small',
-      type: 'button',
-      text: 'Удалить',
-      onclick: () => {
-        const sure = window.confirm('Удалить модель «' + modelId
-          + '» из каталога этого подключения?');
-        if (!sure) return;
-        runModelAction(connection, box, status, async () => {
-          await api(modelsUrl(connection, modelId), { method: 'DELETE' });
-          showToast('Модель удалена из каталога.', 'success');
-        });
-      },
-    }));
-    row.append(actions);
-    return row;
-  }
-
-  function modelAddForm(connection, box, status) {
-    const idInput = el('input', {
-      class: 'input model-add-input',
-      type: 'text',
-      autocomplete: 'off',
-      placeholder: 'Model ID, например mistral-large-latest',
-      'aria-label': 'Model ID для добавления в каталог',
-    });
-    const limitInput = el('input', {
-      class: 'input model-limit-input',
-      type: 'number',
-      min: '0',
-      step: '0.01',
-      inputmode: 'decimal',
-      placeholder: 'Лимит, $ (необязательно)',
-      'aria-label': 'Лимит стоимости новой модели, $ (необязательно)',
-    });
-    const form = el('div', { class: 'model-add-form' },
-      el('div', { class: 'row-gap model-actions' }, idInput, limitInput),
-      el('div', { class: 'row-gap' },
-        el('button', {
-          class: 'btn btn-primary btn-small',
-          type: 'button',
-          text: 'Добавить модель',
-          onclick: () => {
-            const modelId = idInput.value.trim();
-            if (!modelId) {
-              if (status) status.textContent = 'Укажите Model ID: идентификатор модели не может быть пустым.';
-              idInput.focus();
-              return;
-            }
-            const limitResult = parseNumericField(limitInput.value);
-            if (limitResult.error) {
-              setFieldInvalid(limitInput, true);
-              if (status) status.textContent = limitResult.error;
-              limitInput.focus();
-              return;
-            }
-            setFieldInvalid(limitInput, false);
-            runModelAction(connection, box, status, async () => {
-              await api('api/connections/' + encodeURIComponent(connection.id) + '/models', {
-                method: 'POST',
-                body: {
-                  model_id: modelId,
-                  max_cost_usd: limitResult.value,
-                },
-              });
-              showToast('Модель добавлена в каталог (статус «Не проверена»).', 'success');
-            });
-          },
-        })),
-      el('p', { class: 'muted small', text: 'Ручное добавление не проверяет модель и не делает сетевых вызовов: она появится в каталоге со статусом «Не проверена».' }));
-    return form;
-  }
-
-  function showKeyForm(card, connection) {
-    const existing = card.querySelector('.inline-form');
-    if (existing) existing.remove();
-    const fieldId = safeDomId('new-key', connection.id);
-    const note = el('div', { class: 'inline-form' },
-      el('div', { class: 'field' },
-        el('label', { for: fieldId }, 'Новый API-ключ для подключения «' + (connection.name || connection.id) + '»'),
-        el('input', { id: fieldId, class: 'input', type: 'password', autocomplete: 'new-password' }),
-        el('p', { class: 'field-hint', text: 'Текущий ключ не показывается. Новый ключ уйдёт один раз в защищённое хранилище приложения.' })),
-      el('div', { class: 'row-gap' },
-        el('button', { class: 'btn btn-primary btn-small', type: 'button', text: 'Сохранить ключ' }),
-        el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Отмена' })),
-      el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' }));
-    const buttons = note.querySelectorAll('button');
-    const saveBtn = buttons[0];
-    const cancelBtn = buttons[1];
-    const input = note.querySelector('input');
-    const statusSlot = note.querySelector('.inline-status');
-    saveBtn.addEventListener('click', async () => {
-      const value = input.value;
-      if (!value) {
-        statusSlot.textContent = 'Введите новый ключ.';
-        return;
+      clear(resultSlot);
+      resultSlot.append(errorBox('Не удалось сохранить: ' + err.message));
+      if (isLiveGateError(err.message)) {
+        await refreshAppState();
+        updateConnectionTestLiveState();
       }
-      saveBtn.disabled = true;
-      try {
-        await api('api/connections/' + encodeURIComponent(connection.id) + '/key', {
-          method: 'POST',
-          body: { api_key: value },
-        });
-        input.value = '';
-        showToast('Ключ обновлён. Он хранится только в защищённом хранилище приложения.', 'success');
-        note.remove();
-        loadProvidersSection();
-      } catch (err) {
-        saveBtn.disabled = false;
-        statusSlot.textContent = err.message;
-      }
-    });
-    cancelBtn.addEventListener('click', () => note.remove());
-    card.append(note);
-    input.focus();
-  }
-
-  function showPatchForm(card, connection) {
-    const existing = card.querySelector('.inline-form');
-    if (existing) existing.remove();
-    const rows = [
-      ['max_cost_usd', 'Лимит стоимости, $', '0.01'],
-      ['max_calls', 'Лимит вызовов', '1'],
-      ['price_input_per_1m', 'Цена входных токенов, $ за 1 млн', '0.0001'],
-      ['price_output_per_1m', 'Цена выходных токенов, $ за 1 млн', '0.0001'],
-    ];
-    const inputs = rows.map((row) => {
-      const fieldId = safeDomId('patch-' + row[0], connection.id);
-      const input = el('input', { id: fieldId, class: 'input', type: 'number', min: '0', step: row[2] });
-      if (connection[row[0]] !== null && connection[row[0]] !== undefined) {
-        input.value = String(connection[row[0]]);
-      }
-      return { key: row[0], input, wrap: el('div', { class: 'field' }, el('label', { for: fieldId }, row[1]), input) };
-    });
-    const note = el('div', { class: 'inline-form' },
-      el('p', { class: 'muted small', text: 'Пустое поле — снять значение: лимиты и цены очищаются (null), заполненные — обновляются. Цены заявленные: биллинг автоматически их не подтверждает.' }),
-      el('div', { class: 'form-grid' }, inputs.map((row) => row.wrap)),
-      el('div', { class: 'row-gap' },
-        el('button', { class: 'btn btn-primary btn-small', type: 'button', text: 'Сохранить' }),
-        el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Отмена' })),
-      el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' }));
-    const buttons = note.querySelectorAll('button');
-    const saveBtn = buttons[0];
-    const cancelBtn = buttons[1];
-    const statusSlot = note.querySelector('.inline-status');
-    saveBtn.addEventListener('click', async () => {
-      const body = {};
-      for (const row of inputs) {
-        // Empty field REMOVES the limit/price (explicit null); a filled
-        // field must parse as a FINITE number (review F6) — «1e999»/«abc»
-        // are rejected here instead of silently becoming null.
-        const result = parseNumericField(row.input.value);
-        if (result.error) {
-          setFieldInvalid(row.input, true);
-          statusSlot.textContent = result.error;
-          row.input.focus();
-          return;
-        }
-        setFieldInvalid(row.input, false);
-        body[row.key] = result.value;
-      }
-      if (!Object.keys(body).length) {
-        statusSlot.textContent = 'Введите хотя бы одно значение.';
-        return;
-      }
-      saveBtn.disabled = true;
-      try {
-        await api('api/connections/' + encodeURIComponent(connection.id), { method: 'PATCH', body });
-        showToast('Параметры подключения обновлены.', 'success');
-        note.remove();
-        loadProvidersSection();
-      } catch (err) {
-        saveBtn.disabled = false;
-        statusSlot.textContent = err.message;
-      }
-    });
-    cancelBtn.addEventListener('click', () => note.remove());
-    card.append(note);
-  }
-
-  async function deleteConnection(connection) {
-    const sure = window.confirm('Удалить подключение «' + (connection.name || connection.id) + '»? Ключ будет удалён вместе с ним.');
-    if (!sure) return;
-    try {
-      await api('api/connections/' + encodeURIComponent(connection.id), { method: 'DELETE' });
-      showToast('Подключение удалено.', 'success');
-      loadProvidersSection();
-    } catch (err) {
-      showToast(err.message, 'error');
+      if (saveBtn) saveBtn.disabled = false;
     }
-  }
-
-  function parseHeaderLines(text) {
-    const result = {};
-    String(text || '').split(/\r?\n/).forEach((rawLine) => {
-      const line = rawLine.trim();
-      if (!line) return;
-      const colonIndex = line.indexOf(':');
-      if (colonIndex <= 0) {
-        throw new Error('Строка «' + line + '» не в формате «Имя: значение».');
-      }
-      result[line.slice(0, colonIndex).trim()] = line.slice(colonIndex + 1).trim();
-    });
-    return result;
-  }
-
-  // Review F6: numeric form fields are parsed ONLY here. A bare Number()
-  // maps «1e999» to Infinity and «abc» to NaN, and JSON.stringify turns both
-  // into null — the server would silently REMOVE the limit instead of
-  // reporting an error. An empty string stays a deliberate null (removal).
-  function parseNumericField(raw) {
-    const text = String(raw === null || raw === undefined ? '' : raw).trim();
-    if (text === '') return { value: null, error: null };
-    const num = Number(text);
-    if (!Number.isFinite(num)) {
-      return {
-        value: null,
-        error: 'Введите конечное число (например, 0.5). Пустое поле — снять значение.',
-      };
-    }
-    return { value: num, error: null };
-  }
-
-  // Marks (or clears) the field-level invalid state for a numeric field.
-  function setFieldInvalid(node, invalid) {
-    if (!node) return;
-    if (invalid) node.setAttribute('aria-invalid', 'true');
-    else node.removeAttribute('aria-invalid');
   }
 
   function clearFormFieldValues() {
@@ -3349,9 +3209,23 @@
     updateAuthHeaderFieldVisibility();
   }
 
-  // Task C: the auth header NAME field is only relevant for custom_header;
-  // the name itself is not a secret (the header VALUE stays in the
-  // protected store).
+  function resetConnectionForm() {
+    clearFormFieldValues();
+    appState.connectionTest = null;
+    if (appState.topPicker) appState.topPicker.setModels([], [], '');
+    const box = $('#connection-test-models');
+    if (box) box.hidden = true;
+    const result = $('#connection-test-result');
+    if (result) clear(result);
+    const formStatus = $('#connection-form-status');
+    if (formStatus) clear(formStatus);
+    const note = $('#connection-edit-note');
+    if (note) {
+      note.hidden = true;
+      note.textContent = '';
+    }
+  }
+
   function updateAuthHeaderFieldVisibility() {
     const field = $('#conn-auth-header-field');
     if (!field) return;
@@ -3359,9 +3233,525 @@
   }
 
   function onConnectionFormSubmit(event) {
-    // Отправка формы (Enter в поле) запускает тот же тест подключения.
     event.preventDefault();
     runConnectionTest();
+  }
+
+  function renderCatalog(container, providers) {
+    clear(container);
+    if (!providers.length) {
+      container.append(emptyState('Каталог провайдеров пуст.'));
+      return;
+    }
+    providers.forEach((provider) => {
+      const connected = Boolean(provider.connected && provider.connection_id);
+      const card = el('div', {
+        class: 'card provider-card',
+        'data-testid': 'provider-card',
+        'data-provider': provider.name || '',
+      });
+      card.append(el('h4', { text: provider.title || provider.name || 'Провайдер' }));
+      card.append(el('p', { class: 'mono small muted', text: provider.name || '' }));
+      const badges = el('div', { class: 'row-gap' });
+      if (connected) {
+        badges.append(el('span', { class: 'status-pill is-connected', text: 'Подключено' }));
+      } else {
+        badges.append(el('span', { class: 'status-pill', text: 'Не подключено' }));
+      }
+      badges.append(badge('В каталоге', 'muted'));
+      if (provider.adapter_supported === false) badges.append(badge('адаптер не реализован', 'warn'));
+      card.append(badges);
+      if (provider.notes) card.append(el('p', { class: 'muted small', text: provider.notes }));
+      if (provider.adapter_supported === false) {
+        card.append(el('p', { class: 'muted small', text: 'Подключение через этот каталог невозможно: адаптер не реализован.' }));
+      } else if (connected) {
+        card.append(el('button', {
+          class: 'btn btn-primary btn-small',
+          type: 'button',
+          'data-testid': 'provider-settings-btn',
+          text: 'Настроить',
+          onclick: () => openConnectionFromCatalog(provider.connection_id),
+        }));
+      } else {
+        card.append(el('button', {
+          class: 'btn btn-ghost btn-small',
+          type: 'button',
+          'data-testid': 'provider-connect-btn',
+          text: 'Подключить',
+          title: 'Заполнить форму подключения',
+          onclick: () => fillFormFromProvider(provider.name),
+        }));
+      }
+      container.append(card);
+    });
+  }
+
+  function openConnectionFromCatalog(connectionId) {
+    if (!connectionId) return;
+    const card = document.querySelector('.connection-card[data-connection-id="' + String(connectionId).replace(/"/g, '') + '"]');
+    if (!card) {
+      loadProvidersSection({ refreshState: false }).then(() => {
+        const again = document.querySelector('.connection-card[data-connection-id="' + String(connectionId).replace(/"/g, '') + '"]');
+        if (again) startEditConnection(again._connection, again);
+      });
+      return;
+    }
+    if (typeof startEditConnection === 'function') startEditConnection(card._connection, card);
+    if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderConnections(container, connections) {
+    clear(container);
+    if (appState.demoMode) {
+      container.append(infoBox('Показаны демо-подключения с меткой «ДЕМО»: они подменяют реальные модели и доступны только для просмотра.'));
+    }
+    if (!connections.length) {
+      container.append(emptyState('Пока нет подключений. Добавьте своё подключение через форму выше или запустите приложение в деморежиме (--demo).'));
+      return;
+    }
+    connections.forEach((connection) => {
+      container.append(connectionCard(connection));
+    });
+  }
+
+  function savedModelSummaryRow(model) {
+    const row = el('div', { class: 'card-model-item', 'data-testid': 'card-model-row' });
+    const head = el('div', { class: 'model-row-head' });
+    head.append(el('span', { class: 'mono', text: model.model_id || '' }));
+    const availability = MODEL_AVAILABILITY[model.availability] || MODEL_AVAILABILITY.unknown;
+    head.append(badge(availability.text, availability.kind));
+    head.append(model.enabled === false ? badge('Отключена', 'muted') : badge('Включена', 'ok'));
+    if (model.is_primary) head.append(el('span', { class: 'primary-badge', text: 'Основная' }));
+    row.append(head);
+    row.append(el('div', { class: 'muted small', text: modelContextText(model) }));
+    const priceText = modelDeclaredPriceText(model);
+    row.append(el('div', { class: 'muted small', text: priceText || 'Цена не указана (вызовы заблокированы политикой неизвестных цен)' }));
+    row.append(el('div', { class: 'muted small', text: 'Лимит стоимости модели: '
+      + (model.max_cost_usd === null || model.max_cost_usd === undefined ? 'не задан' : fmtUsd(model.max_cost_usd)) }));
+    const roles = Array.isArray(model.roles) ? model.roles : [];
+    const rolesText = roles.length
+      ? roles.map((role) => MODEL_ROLE_LABELS[role] || role).join(', ')
+      : 'роли не назначены';
+    row.append(el('div', { class: 'muted small', text: 'Роли: ' + rolesText }));
+    return row;
+  }
+
+  function loadConnectionModels(connection, box, status) {
+    clear(box);
+    const models = Array.isArray(connection._models) ? connection._models : [];
+    if (connection.demo) {
+      box.append(el('p', { class: 'muted small', text: 'Демо-подключение: модели только для просмотра.' }));
+    }
+    if (!models.length) {
+      box.append(emptyState(connection.demo
+        ? 'В демо-каталоге нет моделей.'
+        : 'В каталоге пока нет моделей: нажмите «Изменить» и найдите модели или добавьте Model ID вручную.'));
+      return;
+    }
+    models.forEach((model) => box.append(savedModelSummaryRow(model)));
+    if (status) status.textContent = '';
+  }
+
+  function connectionCard(connection) {
+    const card = el('div', {
+      class: 'card connection-card'
+        + (connection.enabled !== false && connection.adapter_supported !== false
+          && (connection.has_api_key || connection.auth_type === 'none') ? ' is-connected' : ''),
+      'data-connection-id': connection.id || '',
+    });
+    card._connection = connection;
+    const head = el('div', { class: 'task-head' });
+    head.append(el('h4', { text: connection.name || connection.id || 'Подключение' }));
+    if (connection.demo) head.append(badge('ДЕМО', 'demo'));
+    if (connection.enabled === false) head.append(badge('Отключено', 'muted'));
+    if (connection.enabled !== false && connection.adapter_supported !== false
+      && (connection.has_api_key || connection.auth_type === 'none')) {
+      head.append(el('span', { class: 'status-pill is-connected', text: 'Подключено' }));
+    }
+    card.append(head);
+
+    const kv = el('div', { class: 'kv' });
+    kv.append(kvRow('Провайдер', connection.provider || '—'));
+    if (connection.base_url) {
+      kv.append(kvRow('Base URL', el('span', { class: 'mono break-all', text: connection.base_url })));
+    }
+    kv.append(kvRow('Model ID по умолчанию', el('span', { class: 'mono', text: connection.default_model || '—' })));
+    kv.append(kvRow('Тип авторизации', AUTH_TYPE_LABELS[connection.auth_type] || connection.auth_type || '—'));
+    kv.append(kvRow('Ключ', connection.has_api_key
+      ? 'Задан, маска: ' + (connection.api_key_mask || '—') + ' (сам ключ не показывается)'
+      : 'Не задан'));
+    kv.append(kvRow('Лимит стоимости', connection.max_cost_usd === null || connection.max_cost_usd === undefined ? 'не задан' : fmtUsd(connection.max_cost_usd)));
+    kv.append(kvRow('Лимит вызовов', connection.max_calls === null || connection.max_calls === undefined ? 'не задан' : String(connection.max_calls)));
+    kv.append(kvRow('Моделей в каталоге подключения', String(connection.models_count === null || connection.models_count === undefined ? 0 : connection.models_count)));
+    card.append(kv);
+
+    card.append(el('h4', { class: 'models-title', text: 'Модели' }));
+    const cardModelsStatus = el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' });
+    const cardModelsBox = el('div', { class: 'registry-models' });
+    card.append(cardModelsStatus, cardModelsBox);
+    loadConnectionModels(connection, cardModelsBox, cardModelsStatus);
+
+    if (!connection.demo && connectionLiveDisabledReason(connection)) {
+      card.append(el('div', { class: 'live-reason', role: 'note' },
+        el('strong', { text: 'Проверка и получение моделей недоступны. ' }),
+        connectionLiveDisabledReason(connection)));
+    }
+    if (connection.demo) {
+      card.append(el('p', { class: 'muted small', text: 'Демо-подключение: модели только для просмотра: изменить или удалить его нельзя.' }));
+    } else {
+      card.append(el('div', { class: 'row-gap card-actions' },
+        el('button', {
+          class: 'btn btn-primary btn-small',
+          type: 'button',
+          'data-testid': 'card-edit-btn',
+          text: 'Изменить',
+          onclick: () => startEditConnection(connection, card),
+        }),
+        el('button', {
+          class: 'btn btn-danger btn-small',
+          type: 'button',
+          text: 'Удалить',
+          onclick: () => deleteConnection(connection),
+        })));
+    }
+    return card;
+  }
+
+  function closeCardEditor(card) {
+    if (!card) return;
+    const editor = card.querySelector('.card-inline-editor');
+    if (editor) editor.remove();
+    card.classList.remove('is-editing');
+    card._editorState = null;
+  }
+
+  function startEditConnection(connection, card) {
+    if (!connection || connection.demo || !card) return;
+    const existing = card.querySelector('.card-inline-editor');
+    if (existing) return;
+    document.querySelectorAll('.connection-card.is-editing').forEach((other) => {
+      if (other !== card) closeCardEditor(other);
+    });
+    card.classList.add('is-editing');
+    const scope = uidPart(connection.id);
+    const editor = el('div', { class: 'card-inline-editor', 'data-testid': 'card-inline-editor' });
+    editor.append(el('h4', { text: 'Изменить подключение' }));
+
+    const baseInput = el('input', {
+      class: 'input', type: 'text', autocomplete: 'off',
+      id: 'card-base-url-' + scope, 'data-testid': 'card-base-url',
+    });
+    baseInput.value = connection.base_url || '';
+    const keyInput = el('input', {
+      class: 'input', type: 'password', autocomplete: 'new-password',
+      id: 'card-api-key-' + scope, 'data-testid': 'card-api-key',
+      placeholder: 'Оставьте пустым, чтобы не менять ключ',
+    });
+    const nameInput = el('input', {
+      class: 'input', type: 'text', autocomplete: 'off', id: 'card-name-' + scope,
+    });
+    nameInput.value = connection.name || '';
+    const grid = el('div', { class: 'editor-grid' },
+      el('div', { class: 'field' },
+        el('label', { for: 'card-base-url-' + scope }, 'Base URL'),
+        baseInput),
+      el('div', { class: 'field' },
+        el('label', { for: 'card-api-key-' + scope }, 'Сменить ключ (необязательно)'),
+        keyInput),
+      el('div', { class: 'field' },
+        el('label', { for: 'card-name-' + scope }, 'Название подключения'),
+        nameInput));
+    editor.append(grid);
+
+    const status = el('div', { class: 'inline-status', role: 'status', 'aria-live': 'polite' });
+    const actions = el('div', { class: 'row-gap editor-actions' });
+    const testBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button',
+      'data-testid': 'card-test-btn', text: 'Проверить и найти модели',
+    });
+    const saveBtn = el('button', {
+      class: 'btn btn-primary btn-small', type: 'button',
+      'data-testid': 'card-save-btn', text: 'Сохранить и использовать',
+    });
+    const cancelBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button',
+      'data-testid': 'card-cancel-btn', text: 'Отмена',
+    });
+    actions.append(testBtn, saveBtn, cancelBtn);
+    editor.append(actions, status);
+
+    const pickerBox = el('div', { class: 'model-picker', 'data-testid': 'card-model-picker' });
+    const filterInput = el('input', {
+      class: 'input', type: 'text', autocomplete: 'off',
+      id: 'card-model-filter-' + scope, placeholder: 'Поиск по Model ID',
+      'aria-label': 'Поиск по Model ID в карточке',
+    });
+    const count = el('span', { class: 'model-picker-count', text: 'Выбрано: 0' });
+    const chips = el('div', { class: 'selected-chips' });
+    const rows = el('div', { class: 'model-picker-list', role: 'group', 'aria-label': 'Модели подключения' });
+    pickerBox.append(
+      el('div', { class: 'model-picker-toolbar' },
+        el('div', { class: 'field model-picker-search' },
+          el('label', { for: 'card-model-filter-' + scope }, 'Поиск по Model ID'), filterInput),
+        count),
+      chips, rows);
+    editor.append(el('h4', { class: 'models-title', text: 'Модели подключения' }), pickerBox);
+    const manualInput = el('input', {
+      class: 'input', type: 'text', autocomplete: 'off',
+      id: 'card-manual-model-' + scope, 'data-testid': 'card-manual-model-id',
+      placeholder: 'Model ID вручную',
+    });
+    const manualBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button',
+      text: 'Добавить модель вручную',
+    });
+    editor.append(el('div', { class: 'model-manual-add' },
+      el('div', { class: 'field' },
+        el('label', { for: 'card-manual-model-' + scope }, 'Model ID вручную'),
+        manualInput),
+      manualBtn));
+    editor.append(el('p', { class: 'muted small', text: 'Ручное добавление не проверяет модель и не делает сетевых вызовов.' }));
+
+    const picker = createModelPicker({
+      scope: 'card-' + scope,
+      connectionId: connection.id,
+      rowsEl: rows,
+      chipsEl: chips,
+      countEl: count,
+      filterEl: filterInput,
+      statusEl: status,
+    });
+    const existingModels = Array.isArray(connection._models) ? connection._models : [];
+    const selectedIds = existingModels.filter((m) => m.enabled !== false).map((m) => m.model_id);
+    const primary = existingModels.find((m) => m.is_primary);
+    picker.setModels(existingModels, selectedIds, primary ? primary.model_id : '');
+    card._editorState = { picker, connection, baseInput, keyInput, nameInput, status, editor };
+
+    filterInput.addEventListener('input', () => applyConnectionModelFilter(picker));
+    manualBtn.addEventListener('click', () => {
+      if (addManualToPicker(picker, manualInput.value)) {
+        manualInput.value = '';
+        manualInput.focus();
+      }
+    });
+    manualInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        if (addManualToPicker(picker, manualInput.value)) {
+          manualInput.value = '';
+          manualInput.focus();
+        }
+      }
+    });
+
+    testBtn.addEventListener('click', async () => {
+      status.textContent = 'Проверяем подключение: запрос списка моделей к провайдеру…';
+      testBtn.disabled = true;
+      try {
+        const body = { connection_id: connection.id, base_url: baseInput.value.trim() };
+        const typedKey = keyInput.value;
+        if (typedKey) body.api_key = typedKey;
+        const data = await api('api/connections/test', { method: 'POST', body });
+        if (!data || !data.ok) {
+          status.textContent = 'Проверка не прошла: ' + ((data && data.detail) || 'неизвестная ошибка');
+          return;
+        }
+        const fetched = Array.isArray(data.models) ? data.models : [];
+        const merged = [];
+        const byId = {};
+        picker.models.forEach((m) => { byId[m.model_id] = m; });
+        fetched.forEach((fresh) => {
+          const old = byId[fresh.model_id];
+          if (old) {
+            const combined = cloneModelDetail(old);
+            if (combined.context_window === null || combined.context_window === undefined) {
+              combined.context_window = fresh.context_window;
+              combined.context_source = fresh.context_source;
+            }
+            if (!modelHasKnownPrice(combined) && (fresh.price_input_per_1m !== null || fresh.price_output_per_1m !== null)) {
+              combined.price_input_per_1m = fresh.price_input_per_1m;
+              combined.price_output_per_1m = fresh.price_output_per_1m;
+              combined.price_source = fresh.price_source;
+              combined.price_declared_at = fresh.price_declared_at;
+            }
+            if (!combined.capabilities || !combined.capabilities.length) {
+              combined.capabilities = Array.isArray(fresh.capabilities) ? fresh.capabilities : [];
+            }
+            merged.push(combined);
+            delete byId[fresh.model_id];
+          } else {
+            merged.push(cloneModelDetail(fresh));
+          }
+        });
+        Object.keys(byId).forEach((id) => merged.push(byId[id]));
+        const keptSelected = new Set(Array.from(picker.selected));
+        picker.models = merged;
+        picker.selected = keptSelected;
+        picker.render();
+        status.textContent = 'Найдено моделей: ' + fetched.length + '. Отметьте нужные и выберите основную.';
+      } catch (err) {
+        status.textContent = 'Проверка не выполнена: ' + err.message;
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      const chosen = picker.getSelectedPayload();
+      if (!chosen.length) {
+        status.textContent = 'Выберите хотя бы одну модель.';
+        return;
+      }
+      if (!picker.primaryId || !picker.selected.has(picker.primaryId)) {
+        status.textContent = 'Выберите основную модель (radio «Основная»).';
+        return;
+      }
+      const body = {
+        connection_id: connection.id,
+        base_url: baseInput.value.trim(),
+        provider: connection.provider || 'custom',
+        auth_type: AUTH_SELECT_VALUE[connection.auth_type] || connection.auth_type || 'bearer',
+        default_model: picker.primaryId,
+        primary_model_id: picker.primaryId,
+        models: chosen,
+      };
+      if (nameInput.value.trim()) body.name = nameInput.value.trim();
+      if (keyInput.value) body.api_key = keyInput.value;
+      saveBtn.disabled = true;
+      status.textContent = 'Сохраняем подключение…';
+      try {
+        await api('api/connections/save', { method: 'POST', body });
+        closeCardEditor(card);
+        showToast('Подключение сохранено. Основная модель: ' + picker.primaryId + '.', 'success');
+        await reloadProvidersPreservingScroll();
+      } catch (err) {
+        status.textContent = 'Не удалось сохранить: ' + err.message;
+        saveBtn.disabled = false;
+      }
+    });
+
+    cancelBtn.addEventListener('click', () => closeCardEditor(card));
+
+    card.append(editor);
+    card.classList.add('is-editing');
+  }
+
+  async function deleteConnection(connection) {
+    const sure = window.confirm('Удалить подключение «' + (connection.name || connection.id) + '»? Ключ будет удалён вместе с ним.');
+    if (!sure) return;
+    try {
+      await api('api/connections/' + encodeURIComponent(connection.id), { method: 'DELETE' });
+      showToast('Подключение удалено.', 'success');
+      await reloadProvidersPreservingScroll();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+
+  async function assignModelRole(connectionId, modelId, role, assigned) {
+    return api('api/connections/' + encodeURIComponent(connectionId)
+      + '/models/' + encodeURIComponent(modelId) + '/roles', {
+      method: 'POST', body: { role: role, assigned: Boolean(assigned) },
+    });
+  }
+
+  async function deleteModelFromConnection(connection, modelId) {
+    const sure = window.confirm('Удалить модель «' + modelId + '» из каталога этого подключения?');
+    if (!sure) return;
+    await api('api/connections/' + encodeURIComponent(connection.id)
+      + '/models/' + encodeURIComponent(modelId), { method: 'DELETE' });
+  }
+
+  async function checkConnectionLive(connection, card, statusSlot) {
+    if (!statusSlot) return;
+    clear(statusSlot);
+    statusSlot.textContent = 'Проверка подключения и получение моделей…';
+    try {
+      const data = await api('api/connections/' + encodeURIComponent(connection.id) + '/check', {
+        method: 'POST', body: {},
+      });
+      clear(statusSlot);
+      if (data && data.ok) {
+        statusSlot.append(successBox('Проверка подключения пройдена: доступно моделей: '
+          + (data.models_count === undefined ? '—' : data.models_count) + '. ' + (data.note || '')));
+      } else {
+        statusSlot.append(errorBox('Проверка подключения не прошла: '
+          + ((data && data.detail) || 'неизвестная ошибка')));
+      }
+    } catch (err) {
+      clear(statusSlot);
+      statusSlot.append(errorBox('Проверка подключения не выполнена: ' + err.message));
+      if (isLiveGateError(err.message)) {
+        await refreshAppState();
+        updateConnectionTestLiveState();
+      }
+    }
+  }
+
+  async function fetchConnectionModels(connection, card, box, statusSlot) {
+    if (statusSlot) {
+      clear(statusSlot);
+      statusSlot.textContent = 'Получаем модели от провайдера…';
+    }
+    try {
+      const data = await api('api/connections/' + encodeURIComponent(connection.id) + '/fetch-models', {
+        method: 'POST', body: {},
+      });
+      if (statusSlot) {
+        clear(statusSlot);
+        statusSlot.append(successBox('Получено моделей: ' + (data.count || 0) + '. '
+          + 'Нажмите «Добавить выбранную модель» после выбора в списке.'));
+      }
+      if (box && Array.isArray(data.models)) {
+        clear(box);
+        const select = el('select', { class: 'input', 'aria-label': 'Модели от провайдера' });
+        data.models.forEach((id) => select.append(el('option', { value: id, text: id })));
+        box.append(select);
+      }
+    } catch (err) {
+      if (statusSlot) {
+        clear(statusSlot);
+        statusSlot.append(errorBox('Не удалось получить модели: ' + err.message));
+      }
+      if (isLiveGateError(err.message)) {
+        await refreshAppState();
+        updateConnectionTestLiveState();
+      }
+    }
+  }
+
+  function parseHeaderLines(text) {
+    const result = {};
+    String(text || '').split(/\r?\n/).forEach((rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      const colonIndex = line.indexOf(':');
+      if (colonIndex <= 0) {
+        throw new Error('Строка «' + line + '» не в формате «Имя: значение».');
+      }
+      result[line.slice(0, colonIndex).trim()] = line.slice(colonIndex + 1).trim();
+    });
+    return result;
+  }
+
+  function parseNumericField(raw) {
+    const text = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (text === '') return { value: null, error: null };
+    const num = Number(text);
+    if (!Number.isFinite(num)) {
+      return {
+        value: null,
+        error: 'Введите конечное число (например, 0.5). Пустое поле — снять значение.',
+      };
+    }
+    return { value: num, error: null };
+  }
+
+  function setFieldInvalid(node, invalid) {
+    if (!node) return;
+    if (invalid) node.setAttribute('aria-invalid', 'true');
+    else node.removeAttribute('aria-invalid');
   }
 
   // ============================================================
@@ -4364,9 +4754,13 @@
   }
 
   function wireStaticHandlers() {
-    $('#btn-submit-task').addEventListener('click', () => submitTask());
+    ensureTopPicker();
+    $('#btn-submit-task').addEventListener('click', () => submitNewTask());
     $('#request-text').addEventListener('keydown', (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') submitTask();
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        submitNewTask();
+      }
     });
     $('#btn-refresh-tasks').addEventListener('click', () => loadTasks());
     $('#task-select').addEventListener('change', () => onPromptTaskChange());
@@ -4408,7 +4802,7 @@
     const addManualBtn = $('#btn-add-manual-model');
     if (addManualBtn) addManualBtn.addEventListener('click', addManualModelFromInput);
     const modelFilter = $('#conn-model-filter');
-    if (modelFilter) modelFilter.addEventListener('input', applyConnectionModelFilter);
+    if (modelFilter) modelFilter.addEventListener('input', () => applyConnectionModelFilter(appState.topPicker));
     const manualModelInput = $('#conn-manual-model-id');
     if (manualModelInput) {
       manualModelInput.addEventListener('keydown', (event) => {

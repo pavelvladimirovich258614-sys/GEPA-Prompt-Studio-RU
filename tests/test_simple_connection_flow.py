@@ -411,7 +411,10 @@ class TestSaveAndUse:
         assert primary["availability"] == "unknown"  # список ≠ проверка генерации
         assert "prompt_generator_model" in primary["roles"]
         assert "task_model" in primary["roles"]
-        assert len(primary["roles"]) == 6
+        # vision — по подтверждённой capability мока; audio не подтверждена
+        assert len(primary["roles"]) == 5
+        assert "vision_model" in primary["roles"]
+        assert "audio_model" not in primary["roles"]
 
         other = by_id[chosen[1]]
         assert other["is_primary"] is False

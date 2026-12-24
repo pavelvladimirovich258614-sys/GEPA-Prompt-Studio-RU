@@ -12,8 +12,13 @@ level middleware already requires X-Studio-Request: 1 on every mutation):
 - POST   /api/connections/{connection_id}/models
          {"model_id": str, "max_cost_usd": number|null} → 201 model entry
 - PATCH  /api/connections/{connection_id}/models/{model_id}
-         {"enabled"?: bool, "is_primary"?: bool, "max_cost_usd"?: number|null}
-         (explicit null REMOVES the limit; absent fields stay untouched)
+         {"enabled"?: bool, "is_primary"?: bool, "max_cost_usd"?: number|null,
+          "price_input_per_1m"?: number|null, "price_output_per_1m"?: number|null,
+          "context_window"?: int|null, "context_source"?: str|null}
+         (explicit null REMOVES the limit / RESETS the price or context to
+         «unknown»; absent fields stay untouched). Price/context PATCH works
+         for ANY model of the connection and never rewrites the connection's
+         own tariff or other models.
 - POST   /api/connections/{connection_id}/models/{model_id}/roles
          {"role": one of the 6 known roles, "assigned": bool}
 - DELETE /api/connections/{connection_id}/models/{model_id}
@@ -26,7 +31,8 @@ Rules:
 """
 
 import math
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -56,6 +62,16 @@ class ModelPatchBody(BaseModel):
     enabled: Optional[bool] = None
     is_primary: Optional[bool] = None
     max_cost_usd: Optional[float] = None
+    # Per-model price/context (manual, declared by the user). Typed as Any
+    # on purpose: the domain validation below must answer HTTP 422 with a
+    # Russian message for EVERY invalid value (negative, NaN/Inf, bool,
+    # fractional context window, string) — pydantic type errors would be
+    # converted into a generic 400 by the app-level RequestValidationError
+    # handler before this endpoint ever runs.
+    price_input_per_1m: Any = None
+    price_output_per_1m: Any = None
+    context_window: Any = None
+    context_source: Any = None
 
     model_config = {"extra": "forbid"}
 
@@ -112,6 +128,65 @@ def _validate_limit(value: Optional[float]) -> None:
         raise HTTPException(status_code=400, detail=(
             "Лимит стоимости не может быть отрицательным."
         ))
+
+
+def _validate_price_422(value: Any, title: str) -> Optional[float]:
+    """Per-model declared price per 1M tokens: finite number >= 0 or None."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise HTTPException(status_code=422, detail=(
+            f"{title}: укажите число не меньше нуля или оставьте поле пустым."
+        ))
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise HTTPException(status_code=422, detail=(
+            f"{title}: значение слишком велико или некорректно."
+        ))
+    if not math.isfinite(number):
+        raise HTTPException(status_code=422, detail=(
+            f"{title}: значение должно быть конечным числом."
+        ))
+    if number < 0:
+        raise HTTPException(status_code=422, detail=(
+            f"{title} не может быть отрицательной."
+        ))
+    return number
+
+
+def _validate_context_window_422(value: Any) -> Optional[int]:
+    """Per-model context window: positive integer or None (unknown)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(status_code=422, detail=(
+            "Размер контекста модели должен быть положительным целым числом "
+            "или null (не сообщается провайдером)."
+        ))
+    if value <= 0:
+        raise HTTPException(status_code=422, detail=(
+            "Размер контекста модели должен быть больше нуля."
+        ))
+    return int(value)
+
+
+def _validate_context_source_422(value: Any) -> Optional[str]:
+    """Context window provenance: short string or None (not reported)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=(
+            "Источник данных о контексте должен быть строкой или null."
+        ))
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > 120:
+        raise HTTPException(status_code=422, detail=(
+            "Источник данных о контексте слишком длинный: не больше 120 символов."
+        ))
+    return text
 
 
 def _ru_model_error(message: str) -> str:
@@ -207,15 +282,34 @@ def api_patch_model(connection_id: str, model_id: str, body: ModelPatchBody,
     if not data:
         raise HTTPException(status_code=400, detail=(
             "Нечего обновлять: передайте хотя бы одно поле модели "
-            "(enabled, is_primary, max_cost_usd)."
+            "(enabled, is_primary, max_cost_usd, price_input_per_1m, "
+            "price_output_per_1m, context_window, context_source)."
         ))
     entry = _require_model(ctx, connection_id, model_id)
     # --- validation of ALL fields first (nothing applied yet) ---
+    validated: dict = {}
     if "max_cost_usd" in data:
         _validate_limit(data["max_cost_usd"])
+        validated["max_cost_usd"] = data["max_cost_usd"]
+    if "price_input_per_1m" in data:
+        validated["price_input_per_1m"] = _validate_price_422(
+            data["price_input_per_1m"], "Цена входных токенов"
+        )
+    if "price_output_per_1m" in data:
+        validated["price_output_per_1m"] = _validate_price_422(
+            data["price_output_per_1m"], "Цена выходных токенов"
+        )
+    if "context_window" in data:
+        validated["context_window"] = _validate_context_window_422(
+            data["context_window"]
+        )
+    if "context_source" in data:
+        validated["context_source"] = _validate_context_source_422(
+            data["context_source"]
+        )
     # enabled/is_primary are strictly typed by the pydantic schema; there is
     # nothing else that can fail below.
-    # --- apply ---
+    # --- apply (only the fields actually sent; everything else untouched) ---
     registry = ctx.model_registry
     if "enabled" in data:
         registry.set_enabled(connection_id, model_id, bool(data["enabled"]))
@@ -225,9 +319,38 @@ def api_patch_model(connection_id: str, model_id: str, body: ModelPatchBody,
         else:
             # Unmark this model only; another primary (if any) is untouched.
             registry.get(connection_id, model_id).is_primary = False
-    if "max_cost_usd" in data:
+    if "max_cost_usd" in validated:
         # Explicit null removes the limit; an absent key never touches it.
-        registry.get(connection_id, model_id).max_cost_usd = data["max_cost_usd"]
+        entry.max_cost_usd = validated["max_cost_usd"]
+    # Per-model price/context: assigned directly on THIS model entry (the
+    # registry's set_model_metadata treats None as «keep current», which
+    # would make an explicit reset to «unknown» impossible). The connection
+    # tariff (ConnectionConfig.price_*) and all other models are NOT touched.
+    price_touched = (
+        "price_input_per_1m" in validated or "price_output_per_1m" in validated
+    )
+    if "price_input_per_1m" in validated:
+        entry.price_input_per_1m = validated["price_input_per_1m"]
+    if "price_output_per_1m" in validated:
+        entry.price_output_per_1m = validated["price_output_per_1m"]
+    if price_touched:
+        if entry.price_input_per_1m is None and entry.price_output_per_1m is None:
+            # Reset to «unknown»: no stale provenance may survive.
+            entry.price_source = None
+            entry.price_declared_at = None
+        else:
+            entry.price_source = "manual"
+            entry.price_declared_at = datetime.now(timezone.utc).isoformat()
+    if "context_window" in validated:
+        entry.context_window = validated["context_window"]
+        if entry.context_window is None and "context_source" not in validated:
+            # No window → the provenance of a former window is stale.
+            entry.context_source = None
+        elif entry.context_window is not None and "context_source" not in validated:
+            # A manually entered window must not be presented as provider data.
+            entry.context_source = "manual"
+    if "context_source" in validated:
+        entry.context_source = validated["context_source"]
     registry.save()
     return entry.public_dict()
 
