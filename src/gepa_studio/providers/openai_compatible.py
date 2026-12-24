@@ -455,6 +455,7 @@ class OpenAICompatibleProvider(BaseProvider):
             self._sync_http = httpx.Client(
                 transport=_AuthRewriteTransport(inner, self),
                 timeout=self.budget.timeout_seconds,
+                follow_redirects=False,
             )
             self._sync_client = OpenAI(
                 api_key=_SDK_PLACEHOLDER_KEY,
@@ -472,6 +473,7 @@ class OpenAICompatibleProvider(BaseProvider):
             self._async_http = httpx.AsyncClient(
                 transport=_AsyncAuthRewriteTransport(inner, self),
                 timeout=self.budget.timeout_seconds,
+                follow_redirects=False,
             )
             self._async_client = AsyncOpenAI(
                 api_key=_SDK_PLACEHOLDER_KEY,

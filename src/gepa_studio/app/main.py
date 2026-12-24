@@ -1698,6 +1698,15 @@ def create_app(
             raise HTTPException(status_code=500, detail=(
                 "Не удалось удалить подключение. Подробности в журнале сервера."
             ))
+        # Do not leave orphan ModelEntry records of the deleted connection.
+        try:
+            orphan_ids = [e.model_id for e in ctx.model_registry.list_models(connection_id)]
+            for model_id in orphan_ids:
+                ctx.model_registry.remove_model(connection_id, model_id)
+            if orphan_ids:
+                ctx.model_registry.save()
+        except Exception:
+            logger.exception("orphan model cleanup failed for connection %s", connection_id)
         return {"status": "deleted", "id": connection_id}
 
     @app.get("/api/models")

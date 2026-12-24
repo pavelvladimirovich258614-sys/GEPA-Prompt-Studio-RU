@@ -872,7 +872,7 @@
         noneNote.hidden = false;
       });
 
-      card.append(
+      appendChildren(card, [
         el('label', { for: fieldId },
           el('strong', { text: 'Вопрос ' + (index + 1) + ' из ' + questions.length + '. ' }),
           question.text || ''),
@@ -881,7 +881,8 @@
         control,
         question.hint ? el('p', { class: 'field-hint', text: question.hint }) : null,
         el('div', { class: 'question-actions' }, noneBtn),
-        noneNote);
+        noneNote,
+      ]);
       list.append(card);
     });
 
@@ -1217,13 +1218,14 @@
         card.classList.add('answered-none');
         noneNote.hidden = false;
       });
-      card.append(
+      appendChildren(card, [
         el('label', { for: fieldId }, el('strong', { text: 'Вопрос ' + (index + 1) + ' из ' + questions.length + '. ' }), question.text || ''),
         el('div', { class: 'row-gap' }, question.required ? badge('Обязательный', 'warn') : badge('Необязательный', 'muted')),
         control,
         question.hint ? el('p', { class: 'field-hint', text: question.hint }) : null,
         el('div', { class: 'question-actions' }, noneBtn),
-        noneNote);
+        noneNote,
+      ]);
       list.append(card);
     });
     const errorSlot = el('div', { class: 'error-box', role: 'alert', hidden: true });
@@ -3097,6 +3099,8 @@
           summary.textContent = 'Отметьте нужные модели и явно выберите основную (radio «Основная»). Первая строка автоматически основной не становится.';
         }
         if (box) box.hidden = false;
+        const saveAndUseBtn = $('#btn-save-and-use');
+        if (saveAndUseBtn) saveAndUseBtn.disabled = false;
       } else {
         appState.connectionTest = null;
         const detail = (data && data.detail) || 'неизвестная ошибка';
@@ -3180,6 +3184,7 @@
       const primaryId = saved && saved.primary_model_id ? saved.primary_model_id : picker.primaryId;
       showToast('Подключение сохранено. Основная модель: ' + primaryId + '.', 'success');
       resetConnectionForm();
+      if (saveBtn) saveBtn.disabled = false;
       await reloadProvidersPreservingScroll();
     } catch (err) {
       clear(resultSlot);

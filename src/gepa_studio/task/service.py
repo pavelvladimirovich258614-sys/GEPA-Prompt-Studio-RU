@@ -901,7 +901,7 @@ class TaskPreparationService:
         askable = any(b.askable for b in blockers)
         if not blockers:
             status = TaskPreparationStatus.READY
-            note = "Готова к следующему шагу (генерация промптов — следующий подэтап)."
+            note = "Готова к следующему шагу."
         elif askable:
             status = TaskPreparationStatus.NEEDS_CLARIFICATION
             note = "Нужны уточнения: ответьте на обязательные вопросы."
