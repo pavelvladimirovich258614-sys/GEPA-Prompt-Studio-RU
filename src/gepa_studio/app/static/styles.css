@@ -811,6 +811,127 @@ textarea.input {
   margin-top: 10px;
 }
 
+.providers-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  margin: 10px 0 14px;
+}
+
+/* Причина недоступности кнопки — крупно и заметно рядом с ней. */
+.live-reason {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--warn-border);
+  border-left: 4px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.section-lead-small {
+  margin: 4px 0 12px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.simple-connect-grid {
+  margin-bottom: 8px;
+}
+
+.test-models {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  display: grid;
+  gap: 8px;
+}
+
+.models-select-list {
+  display: grid;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.model-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+  font-weight: 400;
+}
+
+.model-option:hover {
+  border-color: var(--accent-border);
+}
+
+.model-option-check {
+  margin-top: 3px;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+}
+
+.model-option-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.model-option-id {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.model-option-context,
+.model-option-price,
+.model-option-caps {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.model-manual-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+  margin-top: 4px;
+}
+
+.model-manual-add .field {
+  flex: 1 1 220px;
+  margin: 0;
+}
+
+.advanced-block {
+  margin-top: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--surface-soft);
+}
+
+.advanced-block > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.advanced-block[open] > summary {
+  margin-bottom: 8px;
+}
+
 .inline-form {
   border: 1px solid var(--accent-border);
   border-radius: 8px;

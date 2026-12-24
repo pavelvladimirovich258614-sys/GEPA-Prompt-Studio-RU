@@ -56,6 +56,7 @@ Revision 4 (independent review 2026-12-24):
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from typing import Optional, Sequence
 
@@ -88,6 +89,197 @@ except ImportError:  # pragma: no cover
     _OPENAI_AVAILABLE = False
 
 _SDK_PLACEHOLDER_KEY = "sdk-placeholder-key"
+
+# Real response field names different providers use for the model context
+# window. Only fields actually present in the /models answer are read; a
+# missing field means "not reported by the provider" (None), never a guess.
+_CONTEXT_WINDOW_KEYS = (
+    "context_length",
+    "context_window",
+    "max_context_tokens",
+    "max_context_length",
+    "max_input_tokens",
+    "context_size",
+    "max_sequence_length",
+    "max_model_len",
+)
+
+
+def _positive_int(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _price_number(value, *, per_token: bool = False) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    if per_token:
+        num *= 1_000_000
+    return round(num, 6)
+
+
+def _extract_context_window(raw: dict) -> tuple[Optional[int], Optional[str]]:
+    """Context window from the provider answer (top level or top_provider)."""
+    for key in _CONTEXT_WINDOW_KEYS:
+        value = _positive_int(raw.get(key))
+        if value is not None:
+            return value, key
+    nested = raw.get("top_provider")
+    if isinstance(nested, dict):
+        for key in _CONTEXT_WINDOW_KEYS:
+            value = _positive_int(nested.get(key))
+            if value is not None:
+                return value, f"top_provider.{key}"
+    return None, None
+
+
+def _extract_prices(raw: dict) -> tuple[Optional[float], Optional[float], Optional[str]]:
+    """Per-1M prices when the provider reports them.
+
+    Supported real shapes:
+    - price_input_per_1m / price_output_per_1m (already per 1M tokens);
+    - pricing {prompt, completion} (OpenRouter: USD per token as strings);
+    - input_cost_per_token / output_cost_per_token (USD per token);
+    - input_price_per_million / output_price_per_million.
+    Nothing is invented: missing or non-numeric fields stay None.
+    """
+    direct_in = raw.get("price_input_per_1m")
+    direct_out = raw.get("price_output_per_1m")
+    if direct_in is not None or direct_out is not None:
+        return (_price_number(direct_in), _price_number(direct_out), "provider_api")
+    pricing = raw.get("pricing")
+    if isinstance(pricing, dict):
+        prompt = pricing.get("prompt")
+        completion = pricing.get("completion")
+        if prompt is not None or completion is not None:
+            return (
+                _price_number(prompt, per_token=True),
+                _price_number(completion, per_token=True),
+                "provider_api",
+            )
+    per_token_in = raw.get("input_cost_per_token")
+    per_token_out = raw.get("output_cost_per_token")
+    if per_token_in is not None or per_token_out is not None:
+        return (
+            _price_number(per_token_in, per_token=True),
+            _price_number(per_token_out, per_token=True),
+            "provider_api",
+        )
+    million_in = raw.get("input_price_per_million")
+    million_out = raw.get("output_price_per_million")
+    if million_in is not None or million_out is not None:
+        return (
+            _price_number(million_in),
+            _price_number(million_out),
+            "provider_api",
+        )
+    return None, None, None
+
+
+def _extract_capabilities(raw: dict) -> list[str]:
+    """Capabilities explicitly reported by the provider answer."""
+    result: list[str] = []
+    caps = raw.get("capabilities")
+    if isinstance(caps, dict):
+        result.extend(
+            str(name) for name, enabled in caps.items()
+            if enabled is True and isinstance(name, str)
+        )
+    elif isinstance(caps, list):
+        result.extend(str(item) for item in caps if isinstance(item, str))
+    architecture = raw.get("architecture")
+    if isinstance(architecture, dict):
+        for kind in ("input_modalities", "output_modalities"):
+            values = architecture.get(kind)
+            if isinstance(values, list):
+                result.extend(
+                    f"{kind.split('_')[0]}:{item}"
+                    for item in values if isinstance(item, str)
+                )
+    for kind in ("input_modalities", "output_modalities"):
+        values = raw.get(kind)
+        if isinstance(values, list):
+            result.extend(
+                f"{kind.split('_')[0]}:{item}"
+                for item in values if isinstance(item, str)
+            )
+    return sorted(dict.fromkeys(result))
+
+
+def _json_safe(value, *, depth: int = 0):
+    """Keep real JSON-serializable provider fields; drop anything else."""
+    if depth > 4:
+        return None
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        if isinstance(value, str) and len(value) > 500:
+            return value[:500]
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+    if isinstance(value, list):
+        items = [_json_safe(item, depth=depth + 1) for item in value[:50]]
+        return [item for item in items if item is not None]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in list(value.items())[:50]:
+            if not isinstance(key, str):
+                continue
+            safe = _json_safe(item, depth=depth + 1)
+            if safe is not None:
+                result[key] = safe
+        return result
+    return None
+
+
+def normalize_model_details(raw_models: Sequence[dict]) -> list[dict]:
+    """Normalize raw GET /models entries into honest per-model metadata."""
+    details: list[dict] = []
+    for raw in raw_models:
+        if not isinstance(raw, dict):
+            continue
+        model_id = raw.get("id") or raw.get("model") or raw.get("name")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        context_window, context_source = _extract_context_window(raw)
+        price_in, price_out, price_source = _extract_prices(raw)
+        metadata = _json_safe({k: v for k, v in raw.items() if k != "id"})
+        details.append({
+            "model_id": model_id.strip(),
+            "context_window": context_window,
+            "context_source": context_source,
+            "price_input_per_1m": price_in,
+            "price_output_per_1m": price_out,
+            "price_source": price_source,
+            "price_declared_at": None,
+            "capabilities": _extract_capabilities(raw),
+            "metadata": metadata if isinstance(metadata, dict) else {},
+        })
+    return sorted(details, key=lambda item: item["model_id"])
+
+
+def _raw_models_from_response(response) -> list[dict]:
+    raws: list[dict] = []
+    for model in response.data:
+        raw: dict = {}
+        if hasattr(model, "model_dump"):
+            try:
+                dumped = model.model_dump()
+                if isinstance(dumped, dict):
+                    raw = dict(dumped)
+            except Exception:
+                raw = {}
+        model_id = raw.get("id") or getattr(model, "id", None)
+        if model_id is not None:
+            raw["id"] = model_id
+        raws.append(raw)
+    return raws
 
 
 # ---------------------------------------------------------------------------
@@ -757,12 +949,14 @@ class OpenAICompatibleProvider(BaseProvider):
     # Model listing — same unified pre-send control as generation
     # ------------------------------------------------------------------
 
-    def list_models(self) -> list[str]:
+    def _fetch_models_raw_sync(self) -> list[dict]:
         """GET /models through the unified pre-send budget control.
 
         max_calls=0 (or an exhausted budget) blocks this auxiliary request
         too. Cost is unknown for auxiliary calls unless prices exist, so the
-        unknown-cost policy applies here as well.
+        unknown-cost policy applies here as well. Exactly one GET /models is
+        sent: no URL from the response is ever followed, and the API key is
+        only ever attached to this provider's own base URL by the transport.
         """
         self.require_configured()
         reservation = self.tracker.preflight(
@@ -800,7 +994,7 @@ class OpenAICompatibleProvider(BaseProvider):
                     reservation=reservation, logical_call_id=call_id,
                 )
             raise mapped from None  # no unsanitized chain in the traceback
-        ids = sorted(m.id for m in response.data)
+        raws = _raw_models_from_response(response)
         self._record_usage(
             model=self.model, prompt_tokens=0, completion_tokens=0,
             latency=self._now() - start, success=True, attempts=1,
@@ -808,9 +1002,9 @@ class OpenAICompatibleProvider(BaseProvider):
             billable=False,  # declared non-billable metadata call (not verified)
             logical_call_id=call_id,
         )
-        return ids
+        return raws
 
-    async def alist_models(self) -> list[str]:
+    async def _fetch_models_raw_async(self) -> list[dict]:
         self.require_configured()
         reservation = self.tracker.preflight(
             0, 0,
@@ -854,7 +1048,7 @@ class OpenAICompatibleProvider(BaseProvider):
                     reservation=reservation, logical_call_id=call_id,
                 )
             raise mapped from None  # no unsanitized chain in the traceback
-        ids = sorted(m.id for m in response.data)
+        raws = _raw_models_from_response(response)
         self._record_usage(
             model=self.model, prompt_tokens=0, completion_tokens=0,
             latency=self._now() - start, success=True, attempts=1,
@@ -862,4 +1056,20 @@ class OpenAICompatibleProvider(BaseProvider):
             billable=False,  # declared non-billable metadata call (not verified)
             logical_call_id=call_id,
         )
-        return ids
+        return raws
+
+    def list_models(self) -> list[str]:
+        """GET /models: sorted model ids (compatibility method)."""
+        raws = self._fetch_models_raw_sync()
+        return sorted(str(raw["id"]) for raw in raws if raw.get("id") is not None)
+
+    def list_model_details(self) -> list[dict]:
+        """GET /models with real per-model metadata (context, prices, caps)."""
+        return normalize_model_details(self._fetch_models_raw_sync())
+
+    async def alist_models(self) -> list[str]:
+        raws = await self._fetch_models_raw_async()
+        return sorted(str(raw["id"]) for raw in raws if raw.get("id") is not None)
+
+    async def alist_model_details(self) -> list[dict]:
+        return normalize_model_details(await self._fetch_models_raw_async())

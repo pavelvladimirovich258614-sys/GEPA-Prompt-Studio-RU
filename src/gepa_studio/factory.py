@@ -37,6 +37,64 @@ from .registry import price_for_model
 from .types import BudgetConfig, ProviderConfig
 
 
+def resolve_model_tariff(
+    cfg: ConnectionConfig,
+    model_id: str,
+    model_entry: Optional[ModelEntry] = None,
+) -> tuple[Optional[float], Optional[float], Optional[str], Optional[str]]:
+    """Declared (input, output, source, declared_at) tariff for ONE model.
+
+    Order:
+    1. saved per-model prices (provider API or declared catalog) on the
+       model entry of THIS concrete model;
+    2. the connection's declared tariff ONLY for its default model;
+    3. declared per-model catalog price_for_model(provider, model_id).
+
+    The default model's connection tariff is NEVER inherited by another
+    model; a model without any price keeps (None, None) — unknown cost is
+    blocked by the default policy, never treated as free.
+    """
+    if (
+        model_entry is not None
+        and model_entry.model_id == model_id
+        and model_entry.price_input_per_1m is not None
+        and model_entry.price_output_per_1m is not None
+    ):
+        return (
+            model_entry.price_input_per_1m,
+            model_entry.price_output_per_1m,
+            model_entry.price_source,
+            model_entry.price_declared_at,
+        )
+    if model_id == cfg.default_model:
+        # The connection's declared tariff belongs to its default model.
+        # Without it the price stays unknown (blocked by the default policy)
+        # until the user declares one — a catalog entry is not substituted
+        # for the connection's own tariff here.
+        if (
+            cfg.price_input_per_1m is not None
+            and cfg.price_output_per_1m is not None
+        ):
+            return (
+                cfg.price_input_per_1m,
+                cfg.price_output_per_1m,
+                cfg.price_source,
+                cfg.price_declared_at,
+            )
+        return (None, None, None, None)
+    # Another model: never inherit the connection tariff. Consult the
+    # declared per-model catalog for known providers; otherwise UNKNOWN.
+    catalog_price = price_for_model(cfg.provider, model_id or "")
+    if catalog_price is not None:
+        return (
+            catalog_price.input_per_1m,
+            catalog_price.output_per_1m,
+            catalog_price.source,
+            catalog_price.declared_at,
+        )
+    return (None, None, None, None)
+
+
 def build_provider(
     cfg: ConnectionConfig,
     store: ConnectionStore,
@@ -82,28 +140,19 @@ def build_provider(
     )
 
     # --- Tariff for the CONCRETE model (declared, not verified billing) ---
-    price_input = price_output = None
-    price_source = price_declared_at = None
-    if (
-        effective_model == cfg.default_model
-        and cfg.price_input_per_1m is not None
-        and cfg.price_output_per_1m is not None
-    ):
-        # The connection's declared tariff belongs to its default model.
-        price_input = cfg.price_input_per_1m
-        price_output = cfg.price_output_per_1m
-        price_source = cfg.price_source
-        price_declared_at = cfg.price_declared_at
-    else:
-        # Another model: never inherit the connection tariff. Consult the
-        # declared per-model catalog for known providers; otherwise the
-        # price stays UNKNOWN (paid calls blocked by the default policy).
-        catalog_price = price_for_model(cfg.provider, effective_model or "")
-        if catalog_price is not None:
-            price_input = catalog_price.input_per_1m
-            price_output = catalog_price.output_per_1m
-            price_source = catalog_price.source
-            price_declared_at = catalog_price.declared_at
+    price_input, price_output, price_source, price_declared_at = resolve_model_tariff(
+        cfg, effective_model or "", model_entry
+    )
+
+    # --- Context window for the CONCRETE model ---
+    # The model's own context_window (from the provider API / catalog) goes
+    # to the provider pre-send check; the connection-level value is only a
+    # fallback when the model itself does not report one.
+    context_window = (
+        model_entry.context_window
+        if model_entry is not None and model_entry.context_window is not None
+        else cfg.context_window
+    )
 
     # --- Budgets: run + connection + model, scoped, no duplicates ---
     # The unknown-cost policy of auto-created scoped budgets follows the run
@@ -151,7 +200,7 @@ def build_provider(
         auth_style=cfg.auth_type.value,
         default_headers=dict(cfg.extra_headers),
         auth_header_name=cfg.auth_header_name,
-        context_window=cfg.context_window,
+        context_window=context_window,
         notes="Built from saved connection " + cfg.id,
     )
     return OpenAICompatibleProvider(
@@ -165,7 +214,7 @@ def build_provider(
         secret_header_values=secret_header_values,
         default_temperature=cfg.temperature,
         default_max_tokens=cfg.max_tokens,
-        context_window=cfg.context_window,
+        context_window=context_window,
         transport=transport,
         async_transport=async_transport,
         connection_id=cfg.id,

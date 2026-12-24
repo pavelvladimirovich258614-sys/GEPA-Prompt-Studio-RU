@@ -29,9 +29,11 @@ runtime classes (string annotations would degrade them to query params).
 """
 
 import logging
+import math
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -39,13 +41,13 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import gepa_studio
 from gepa_studio.connections import ConnectionConfig, ConnectionStore
 from gepa_studio.models import ModelRegistry
-from gepa_studio.registry import ProviderRegistry
+from gepa_studio.registry import ProviderRegistry, price_for_model
 from gepa_studio.secrets import SecretStore, default_secret_store
 from gepa_studio.storage import HistoryStore, UnsupportedExportFormat, export_run
 from gepa_studio.strategies import STRATEGIES, StrategyLevel
@@ -53,7 +55,13 @@ from gepa_studio.task import TaskPreparationService, TaskSpecError
 from gepa_studio.task.service import TaskPreparationError
 from gepa_studio.task.spec import requirements_signature
 from gepa_studio.pricing import CostTracker
-from gepa_studio.types import AuthType, BudgetConfig, BudgetExceededError, UnknownCostError
+from gepa_studio.types import (
+    AuthType,
+    BudgetConfig,
+    BudgetExceededError,
+    ModelRole,
+    UnknownCostError,
+)
 
 from .demo import (
     DEMO_EXAMPLES,
@@ -1097,6 +1105,454 @@ def create_app(
             ))
         return _connection_item(ctx, created.id)
 
+    class ConnectionTestBody(BaseModel):
+        # Pre-save connection test: URL + key (no provider choice required).
+        model_config = ConfigDict(extra="forbid")
+
+        base_url: str = ""
+        api_key: Optional[str] = None
+        connection_id: Optional[str] = None
+        provider: Optional[str] = None
+        auth_type: Optional[str] = None
+        auth_header_name: Optional[str] = None
+        safe_headers: Optional[dict[str, str]] = None
+
+    class SelectedModelBody(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        model_id: str
+        context_window: Optional[int] = None
+        context_source: Optional[str] = None
+        price_input_per_1m: Optional[float] = None
+        price_output_per_1m: Optional[float] = None
+        price_source: Optional[str] = None
+        price_declared_at: Optional[str] = None
+        capabilities: Optional[list[str]] = None
+        metadata: Optional[dict] = None
+        added_manually: bool = False
+
+    class ConnectionSaveBody(ConnectionBody):
+        # name is optional here: the server derives a readable one if empty.
+        name: str = ""
+        connection_id: Optional[str] = None
+        primary_model_id: Optional[str] = None
+        models: list[SelectedModelBody] = Field(default_factory=list)
+
+    @app.post("/api/connections/test")
+    def api_test_connection(body: ConnectionTestBody, request: Request):
+        """Check URL + key BEFORE saving anything.
+
+        The key is used in memory only for this one GET /models metadata
+        request (isolated non-billable tracker) and is never written to the
+        SecretStore, logged or returned. For an existing connection an empty
+        key field reuses the already stored key. Only the entered Base URL is
+        contacted; URLs from the provider answer are never followed.
+        """
+        ctx: AppContext = request.app.state.context
+        from . import bindings
+
+        if not bindings.live_calls_enabled(ctx):
+            raise HTTPException(status_code=400, detail=_live_gate_closed_detail())
+
+        existing_cfg = None
+        existing_id = (body.connection_id or "").strip() or None
+        if existing_id:
+            if is_demo_connection_id(existing_id):
+                raise HTTPException(status_code=400, detail=(
+                    "Демо-подключение доступно только для просмотра: сетевые "
+                    "проверки для него не выполняются."
+                ))
+            try:
+                existing_cfg = ctx.connections.get(existing_id)
+            except KeyError:
+                raise HTTPException(status_code=404, detail="Подключение не найдено.")
+
+        base_url = (body.base_url or "").strip()
+        if not base_url and existing_cfg is not None:
+            base_url = existing_cfg.base_url
+        base_url = _validate_connection_base_url(base_url)
+
+        specs = ProviderRegistry().all_specs()
+        provider_name = (body.provider or "").strip().lower()
+        if provider_name and provider_name != "custom" and provider_name not in specs:
+            raise HTTPException(status_code=400, detail=(
+                "Провайдер не найден в каталоге: выберите из списка или "
+                "оставьте поле пустым — адрес определится по Base URL."
+            ))
+        if not provider_name:
+            matched = _detect_provider_by_base_url(base_url, specs)
+            if matched:
+                provider_name = matched
+            elif (existing_cfg is not None
+                  and (not (body.base_url or "").strip()
+                       or base_url == existing_cfg.base_url)):
+                provider_name = existing_cfg.provider or "custom"
+            else:
+                provider_name = "custom"
+        spec = specs.get(provider_name)
+        if spec is not None and getattr(spec, "protocol", "") != "openai_compatible":
+            raise HTTPException(status_code=400, detail=(
+                "Провайдер этого подключения не поддерживается: адаптер не "
+                "реализован (добавление ключа не делает его рабочим)."
+            ))
+
+        if body.auth_type:
+            auth_type = _parse_auth_type(body.auth_type)
+        elif spec is not None:
+            auth_type = _parse_auth_type(_AUTH_TYPE_FROM_STYLE.get(
+                getattr(spec, "auth_style", "bearer") or "bearer", "bearer"
+            ))
+        elif existing_cfg is not None:
+            auth_type = existing_cfg.auth_type
+        else:
+            auth_type = AuthType.BEARER
+        auth_header_name = (body.auth_header_name or "").strip() or None
+        if auth_type is AuthType.CUSTOM_HEADER and not auth_header_name:
+            auth_header_name = (
+                getattr(spec, "auth_header_name", None) if spec is not None else None
+            ) or (existing_cfg.auth_header_name if existing_cfg is not None else None)
+        if auth_type is AuthType.CUSTOM_HEADER and not auth_header_name:
+            raise HTTPException(status_code=400, detail=(
+                "Для типа авторизации «Особый секретный заголовок» укажите имя "
+                "заголовка авторизации."
+            ))
+
+        typed_key = (body.api_key or "").strip() if body.api_key is not None else ""
+        stored_key = (
+            ctx.connections.get_api_key(existing_id)
+            if existing_cfg is not None else None
+        )
+        api_key = typed_key or stored_key
+        if auth_type is not AuthType.NONE and not api_key:
+            detail = (
+                "Сначала сохраните API-ключ для этого подключения."
+                if existing_cfg is not None and not typed_key
+                else "Укажите API-ключ: без него провайдер не подтвердит доступ."
+            )
+            raise HTTPException(status_code=400, detail=detail)
+
+        extra_headers: dict[str, str] = {}
+        if spec is not None:
+            extra_headers.update(dict(getattr(spec, "default_headers", {}) or {}))
+        if existing_cfg is not None and existing_cfg.provider == provider_name:
+            extra_headers.update(dict(existing_cfg.extra_headers or {}))
+        if body.safe_headers:
+            extra_headers.update(dict(body.safe_headers))
+
+        default_model = (
+            (getattr(spec, "default_model", None) if spec is not None else None)
+            or (existing_cfg.default_model if existing_cfg is not None else "")
+            or "test-model"
+        )
+        test_id = existing_cfg.id if existing_cfg is not None else (
+            "__test_" + uuid.uuid4().hex[:10]
+        )
+        test_cfg = ConnectionConfig(
+            id=test_id,
+            name="Тест подключения",
+            provider=provider_name,
+            base_url=base_url,
+            default_model=default_model,
+            auth_type=auth_type,
+            auth_header_name=auth_header_name,
+            extra_headers=dict(extra_headers),
+            safe_header_names=list(extra_headers.keys()),
+            max_cost_usd=(existing_cfg.max_cost_usd if existing_cfg is not None else None),
+            max_calls=(existing_cfg.max_calls if existing_cfg is not None else None),
+            timeout_seconds=(
+                existing_cfg.timeout_seconds
+                if existing_cfg is not None and existing_cfg.timeout_seconds else 60.0
+            ),
+            max_retries=0,
+            enabled=True,
+        )
+        problems = test_cfg.validate()
+        if problems:
+            raise HTTPException(status_code=400, detail=_ru_connection_error("; ".join(problems)))
+
+        secret_header_values = (
+            ctx.connections.get_secret_headers(existing_id)
+            if existing_cfg is not None else {}
+        )
+        store_view = _EphemeralSecretStoreView(
+            test_id, api_key=api_key, secret_headers=secret_header_values
+        )
+        tracker = _metadata_live_tracker()
+        started = time.monotonic()
+        try:
+            provider = _build_connection_metadata_provider(
+                ctx, test_cfg, tracker=tracker, store=store_view
+            )
+            details = provider.list_model_details()
+        except (BudgetExceededError, UnknownCostError) as exc:
+            raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
+        except Exception as exc:
+            logger.info(
+                "connection test failed: provider=%s error=%s",
+                provider_name, type(exc).__name__,
+            )
+            return {
+                "ok": False,
+                "detail": _ru_provider_live_error(exc),
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "provider": provider_name,
+                "auth_type": auth_type.value,
+            }
+        details = _enrich_model_details_with_catalog(provider_name, details)
+        limit = 500
+        return {
+            "ok": True,
+            "provider": provider_name,
+            "auth_type": auth_type.value,
+            "base_url": base_url,
+            "models": details[:limit],
+            "count": len(details),
+            "truncated": len(details) > limit,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "note": (
+                "Провайдер ответил на запрос списка моделей (метаданные, без "
+                "генерации токенов). Ключ не сохранён. Получение списка не "
+                "подтверждает работу генерации."
+            ),
+        }
+
+    @app.post("/api/connections/save")
+    def api_save_connection_with_models(body: ConnectionSaveBody, request: Request):
+        """Save the connection and the user's selected models in one step.
+
+        The API key goes only to the existing SecretStore. Selected models
+        are stored with their real metadata (context window, prices,
+        capabilities); availability stays UNKNOWN (listing never confirms
+        generation). The first/selected model becomes primary automatically
+        and gets the technical roles, so no manual role assignment is needed.
+        """
+        ctx: AppContext = request.app.state.context
+        existing = None
+        conn_id = (body.connection_id or "").strip() or None
+        if conn_id:
+            _reject_demo_connection(ctx, conn_id)
+            try:
+                existing = ctx.connections.get(conn_id)
+            except KeyError:
+                raise HTTPException(status_code=404, detail="Подключение не найдено.")
+        raw_base_url = (body.base_url or "").strip()
+        if not raw_base_url and existing is not None:
+            raw_base_url = existing.base_url
+        base_url = _validate_connection_base_url(raw_base_url)
+        specs = ProviderRegistry().all_specs()
+        provided = set(body.model_fields_set)
+        provider_name = (body.provider or "").strip().lower()
+        if provider_name and provider_name != "custom" and provider_name not in specs:
+            raise HTTPException(status_code=400, detail=(
+                "Провайдер не найден в каталоге: выберите из списка или "
+                "оставьте поле пустым."
+            ))
+        if not provider_name:
+            matched = _detect_provider_by_base_url(base_url, specs)
+            if matched:
+                provider_name = matched
+            elif existing is not None and base_url == existing.base_url:
+                provider_name = existing.provider or "custom"
+            else:
+                provider_name = "custom"
+        spec = specs.get(provider_name)
+
+        api_key = (body.api_key or "").strip()
+        if body.api_key is not None and not api_key:
+            raise HTTPException(status_code=400, detail="Ключ не может быть пустым.")
+
+        selected: list[tuple[str, SelectedModelBody]] = []
+        seen: set[str] = set()
+        for m in body.models:
+            mid = (m.model_id or "").strip()
+            if not mid:
+                raise HTTPException(status_code=400, detail=(
+                    "Model ID не может быть пустым."
+                ))
+            if mid in seen:
+                continue
+            seen.add(mid)
+            _validate_selected_model_metadata(m)
+            selected.append((mid, m))
+        selected_ids = [mid for mid, _ in selected]
+        primary_id = (body.primary_model_id or "").strip()
+        if primary_id and primary_id not in selected_ids:
+            if existing is not None and primary_id in {
+                e.model_id for e in ctx.model_registry.list_models(conn_id)
+            }:
+                pass
+            else:
+                primary_id = ""
+        if not primary_id and selected_ids:
+            primary_id = selected_ids[0]
+
+        name = (body.name or "").strip()
+        if not name:
+            name = (existing.name if existing is not None else
+                    _auto_connection_name(provider_name, base_url))
+        default_model = (body.default_model or "").strip()
+        if not default_model:
+            if existing is not None:
+                # Editing an existing connection keeps its default model unless
+                # explicitly changed: the connection's declared tariff belongs
+                # to that model and must not silently move to another model.
+                default_model = existing.default_model or primary_id
+            else:
+                default_model = primary_id or ""
+
+        auth_type = (
+            _parse_auth_type(body.auth_type) if "auth_type" in provided else
+            (_parse_auth_type(_AUTH_TYPE_FROM_STYLE.get(
+                getattr(spec, "auth_style", "bearer") or "bearer", "bearer"
+            )) if spec is not None else
+             (existing.auth_type if existing is not None else AuthType.BEARER))
+        )
+        auth_header_name = (body.auth_header_name or "").strip() or None
+        if auth_header_name is None:
+            auth_header_name = (
+                (getattr(spec, "auth_header_name", None) if spec is not None else None)
+                or (existing.auth_header_name if existing is not None else None)
+            )
+
+        try:
+            if existing is None:
+                safe_headers: dict[str, str] = {}
+                if spec is not None:
+                    safe_headers.update(dict(getattr(spec, "default_headers", {}) or {}))
+                if body.safe_headers:
+                    safe_headers.update(dict(body.safe_headers))
+                cfg = ConnectionConfig(
+                    id="",
+                    name=name,
+                    provider=provider_name,
+                    base_url=base_url,
+                    default_model=default_model,
+                    auth_type=auth_type,
+                    auth_header_name=auth_header_name,
+                    extra_headers=dict(safe_headers),
+                    safe_header_names=list(safe_headers.keys()),
+                    max_cost_usd=body.max_cost_usd,
+                    max_calls=body.max_calls,
+                    price_input_per_1m=body.price_input_per_1m,
+                    price_output_per_1m=body.price_output_per_1m,
+                    temperature=body.temperature,
+                    max_tokens=body.max_tokens,
+                    timeout_seconds=(body.timeout_seconds if body.timeout_seconds else 60.0),
+                    max_retries=(body.max_retries if body.max_retries is not None else 3),
+                    context_window=body.context_window,
+                    enabled=body.enabled,
+                )
+                created = ctx.connections.create(
+                    cfg,
+                    api_key=(api_key or None),
+                    secret_header_values=(body.secret_headers or None),
+                )
+                conn_id = created.id
+            else:
+                fields: dict[str, Any] = {
+                    "name": name,
+                    "provider": provider_name,
+                    "base_url": base_url,
+                    "default_model": default_model,
+                    "auth_type": auth_type,
+                    "auth_header_name": auth_header_name,
+                }
+                if "safe_headers" in provided:
+                    safe_headers = dict(body.safe_headers or {})
+                    if provider_name in specs:
+                        safe_headers = {
+                            **dict(getattr(specs[provider_name], "default_headers", {}) or {}),
+                            **safe_headers,
+                        }
+                    fields["extra_headers"] = safe_headers
+                    fields["safe_header_names"] = list(safe_headers.keys())
+                elif provider_name != existing.provider and spec is not None:
+                    safe_headers = dict(getattr(spec, "default_headers", {}) or {})
+                    fields["extra_headers"] = safe_headers
+                    fields["safe_header_names"] = list(safe_headers.keys())
+                for opt in (
+                    "max_cost_usd", "max_calls", "price_input_per_1m",
+                    "price_output_per_1m", "temperature", "max_tokens",
+                    "timeout_seconds", "max_retries", "context_window", "enabled",
+                ):
+                    if opt in provided:
+                        fields[opt] = getattr(body, opt)
+                ctx.connections.update(
+                    conn_id,
+                    api_key=(api_key or None),
+                    secret_header_values=(body.secret_headers or None),
+                    **fields,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_ru_connection_error(str(exc)))
+
+        registry = ctx.model_registry
+        for mid, meta in selected:
+            try:
+                entry = registry.get(conn_id, mid)
+                exists = True
+            except KeyError:
+                entry = registry.add_model(
+                    conn_id, mid,
+                    added_manually=bool(meta.added_manually),
+                    context_window=meta.context_window,
+                    context_source=meta.context_source,
+                    price_input_per_1m=meta.price_input_per_1m,
+                    price_output_per_1m=meta.price_output_per_1m,
+                    price_source=meta.price_source,
+                    price_declared_at=meta.price_declared_at,
+                    capabilities=meta.capabilities,
+                    metadata=meta.metadata,
+                )
+                exists = False
+            if exists:
+                entry.enabled = True
+                registry.set_model_metadata(
+                    conn_id, mid,
+                    context_window=meta.context_window,
+                    context_source=meta.context_source,
+                    price_input_per_1m=meta.price_input_per_1m,
+                    price_output_per_1m=meta.price_output_per_1m,
+                    price_source=meta.price_source,
+                    price_declared_at=meta.price_declared_at,
+                    capabilities=meta.capabilities,
+                    metadata=meta.metadata,
+                )
+            # Declared per-model catalog price when the provider API gave none.
+            if entry.price_input_per_1m is None and entry.price_output_per_1m is None:
+                catalog_price = price_for_model(provider_name, mid)
+                if catalog_price is not None:
+                    entry.price_input_per_1m = catalog_price.input_per_1m
+                    entry.price_output_per_1m = catalog_price.output_per_1m
+                    entry.price_source = catalog_price.source
+                    entry.price_declared_at = catalog_price.declared_at
+
+        if primary_id:
+            try:
+                primary_entry = registry.get(conn_id, primary_id)
+            except KeyError:
+                primary_entry = None
+            if primary_entry is not None:
+                primary_entry.enabled = True
+                registry.set_primary(conn_id, primary_id)
+                # The user-chosen model is usable for normal prompt generation
+                # without manual assignment of the six technical roles. Other
+                # (possibly paid) models are never auto-assigned or auto-primary.
+                for role in ModelRole:
+                    registry.assign_role(conn_id, primary_id, role)
+        try:
+            registry.save()
+        except Exception:
+            logger.exception("model registry save failed")
+            raise HTTPException(status_code=500, detail=(
+                "Не удалось сохранить каталог моделей. Подробности в журнале сервера."
+            ))
+        return {
+            "connection": _connection_item(ctx, conn_id),
+            "models": [e.public_dict() for e in registry.list_models(conn_id)],
+            "primary_model_id": primary_id,
+        }
+
     class ConnectionPatchBody(BaseModel):
         # Unknown fields are REJECTED (same as ConnectionBody).
         model_config = ConfigDict(extra="forbid")
@@ -1278,7 +1734,7 @@ def create_app(
         tracker = _metadata_live_tracker()
         try:
             provider = _build_connection_metadata_provider(ctx, cfg, tracker=tracker)
-            models = provider.list_models()
+            details = provider.list_model_details()
         except (BudgetExceededError, UnknownCostError) as exc:
             raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
         except Exception as exc:
@@ -1290,10 +1746,13 @@ def create_app(
                 "detail": _ru_provider_live_error(exc),
                 "latency_ms": int((time.monotonic() - started) * 1000),
             }
+        details = _enrich_model_details_with_catalog(cfg.provider, details)
+        sample = [item["model_id"] for item in details[:8]]
         return {
             "ok": True,
-            "models_count": len(models),
-            "sample": list(models[:8]),
+            "models_count": len(details),
+            "sample": sample,
+            "model_details": details[:8],
             "latency_ms": int((time.monotonic() - started) * 1000),
             "note": (
                 "Провайдер ответил на запрос списка моделей (метаданные, без "
@@ -1308,7 +1767,7 @@ def create_app(
         tracker = _metadata_live_tracker()
         try:
             provider = _build_connection_metadata_provider(ctx, cfg, tracker=tracker)
-            models = provider.list_models()
+            details = provider.list_model_details()
         except (BudgetExceededError, UnknownCostError) as exc:
             raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
         except Exception as exc:
@@ -1317,12 +1776,15 @@ def create_app(
                 connection_id, type(exc).__name__,
             )
             raise HTTPException(status_code=502, detail=_ru_provider_live_error(exc))
+        details = _enrich_model_details_with_catalog(cfg.provider, details)
+        models = [item["model_id"] for item in details]
         limit = 500
-        truncated = len(models) > limit
+        truncated = len(details) > limit
         return {
             "connection_id": cfg.id,
-            "models": list(models[:limit]),
-            "count": len(models),
+            "models": models[:limit],
+            "model_details": details[:limit],
+            "count": len(details),
             "truncated": truncated,
             "note": (
                 "Список получен запросом к провайдеру (метаданные, без генерации "
@@ -1471,8 +1933,11 @@ def _ru_connection_error(message: str) -> str:
 
 
 def _parse_auth_type(value: str) -> AuthType:
+    # The catalog and the UI form spell the x-api-key value as «x-api-key»,
+    # the enum value is x_api_key: accept both spellings.
+    normalized = str(value or "").strip().lower().replace("-", "_")
     try:
-        return AuthType(value)
+        return AuthType(normalized)
     except ValueError:
         raise HTTPException(status_code=400, detail=(
             "Неизвестный тип авторизации: доступны bearer, x_api_key, "
@@ -1512,6 +1977,12 @@ def _connection_item(ctx: AppContext, connection_id: str) -> dict:
     item["auth_header_name"] = cfg.auth_header_name
     # Whether the adapter exists (GigaChat/YandexGPT: declared, unsupported).
     item["adapter_supported"] = _adapter_supported_for_connection(cfg)
+    # Optional numeric settings shown/edited in the collapsed «Дополнительно».
+    for field_name in (
+        "temperature", "max_tokens", "timeout_seconds", "max_retries",
+        "context_window",
+    ):
+        item[field_name] = getattr(cfg, field_name, None)
     return item
 
 
@@ -1558,6 +2029,131 @@ def _live_gate_closed_detail() -> str:
         "Живые вызовы отключены: облачный режим выключен на этом экземпляре "
         "(запустите приложение с флагом --enable-live)."
     )
+
+
+class _EphemeralSecretStoreView:
+    """In-memory SecretStore facade for the pre-save connection test.
+
+    Nothing is written to disk: the key (typed by the user or already stored
+    for an existing connection) is provided to build_provider for the ONE
+    metadata request and never persisted or returned.
+    """
+
+    def __init__(self, connection_id: str, *, api_key: Optional[str] = None,
+                 secret_headers: Optional[dict[str, str]] = None):
+        self._connection_id = connection_id
+        self._api_key = api_key
+        self._secret_headers = dict(secret_headers or {})
+
+    def get_api_key(self, connection_id: str) -> Optional[str]:
+        return self._api_key if connection_id == self._connection_id else None
+
+    def get_secret_headers(self, connection_id: str) -> dict[str, str]:
+        return (dict(self._secret_headers)
+                if connection_id == self._connection_id else {})
+
+
+def _validate_connection_base_url(base_url: str) -> str:
+    """Base URL of a provider connection: http(s), host, no credentials.
+
+    The API key is only ever attached to THIS entered address; userinfo in
+    the URL or non-http(s) schemes are rejected before any request.
+    """
+    text = (base_url or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail=(
+            "Укажите Base URL: адрес API провайдера обязателен."
+        ))
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in text):
+        raise HTTPException(status_code=400, detail=(
+            "Некорректный Base URL: адрес не должен содержать пробелы и "
+            "управляющие символы."
+        ))
+    try:
+        parts = urlsplit(text)
+        hostname = parts.hostname
+    except ValueError:
+        raise HTTPException(status_code=400, detail=(
+            "Некорректный Base URL: проверьте адрес API."
+        ))
+    if parts.scheme not in ("http", "https") or not hostname:
+        raise HTTPException(status_code=400, detail=(
+            "Некорректный Base URL: укажите полный адрес API, начинающийся с "
+            "http:// или https://."
+        ))
+    if parts.username or parts.password:
+        raise HTTPException(status_code=400, detail=(
+            "Некорректный Base URL: не указывайте логин и пароль в адресе."
+        ))
+    return text
+
+
+def _detect_provider_by_base_url(base_url: str, specs: dict) -> Optional[str]:
+    """Known catalog provider whose Base URL matches the entered one."""
+    normalized = (base_url or "").strip().rstrip("/").lower()
+    if not normalized:
+        return None
+    for name, spec in specs.items():
+        spec_base = (getattr(spec, "base_url", None) or "").strip().rstrip("/").lower()
+        if spec_base and spec_base == normalized:
+            return name
+    return None
+
+
+def _auto_connection_name(provider_name: str, base_url: str) -> str:
+    """Readable default connection name (provider title or URL host)."""
+    title = _PROVIDER_TITLES_RU.get((provider_name or "").lower())
+    if title:
+        return title
+    try:
+        host = urlsplit(base_url).hostname or ""
+    except ValueError:
+        host = ""
+    if host:
+        return "Подключение · " + host
+    return "Подключение"
+
+
+def _enrich_model_details_with_catalog(provider_name: str, details: list[dict]) -> list[dict]:
+    """Add declared per-model catalog prices when the API reported none.
+
+    Declared prices are not verified billing and belong only to the exact
+    model id (price_for_model). Nothing is invented for unknown models.
+    """
+    enriched: list[dict] = []
+    for raw in details:
+        item = dict(raw)
+        if item.get("price_input_per_1m") is None or item.get("price_output_per_1m") is None:
+            catalog_price = price_for_model(provider_name, item.get("model_id", ""))
+            if catalog_price is not None:
+                item["price_input_per_1m"] = catalog_price.input_per_1m
+                item["price_output_per_1m"] = catalog_price.output_per_1m
+                item["price_source"] = catalog_price.source
+                item["price_declared_at"] = catalog_price.declared_at
+        item.setdefault("price_declared_at", None)
+        enriched.append(item)
+    return enriched
+
+
+def _validate_selected_model_metadata(meta) -> None:
+    """Validate per-model metadata before any store mutation."""
+    if meta.context_window is not None:
+        if isinstance(meta.context_window, bool) or not isinstance(meta.context_window, int) \
+                or meta.context_window <= 0:
+            raise HTTPException(status_code=400, detail=(
+                "Размер контекста модели должен быть положительным целым числом."
+            ))
+    for value, title in (
+        (meta.price_input_per_1m, "Цена входных токенов"),
+        (meta.price_output_per_1m, "Цена выходных токенов"),
+    ):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or math.isnan(value) or math.isinf(value) or value < 0:
+            raise HTTPException(status_code=400, detail=(
+                f"{title} должна быть конечным числом не меньше нуля."
+            ))
 
 
 def _provider_catalog_fields(spec) -> dict:
@@ -1654,8 +2250,14 @@ def _metadata_live_tracker() -> CostTracker:
     )
 
 
-def _build_connection_metadata_provider(ctx: AppContext, cfg, *, tracker: CostTracker):
-    """Build the provider for a metadata call via the EXISTING factory."""
+def _build_connection_metadata_provider(
+    ctx: AppContext, cfg, *, tracker: CostTracker, store=None,
+):
+    """Build the provider for a metadata call via the EXISTING factory.
+
+    ``store`` defaults to the app's ConnectionStore; the pre-save test passes
+    an in-memory facade so the typed key never touches the SecretStore.
+    """
     from gepa_studio.factory import build_provider
 
     transport = async_transport = None
@@ -1664,7 +2266,7 @@ def _build_connection_metadata_provider(ctx: AppContext, cfg, *, tracker: CostTr
         transport = tf()
         async_transport = tf()
     return build_provider(
-        cfg, ctx.connections, tracker=tracker,
+        cfg, store if store is not None else ctx.connections, tracker=tracker,
         transport=transport, async_transport=async_transport,
     )
 

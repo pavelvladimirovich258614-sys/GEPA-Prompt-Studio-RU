@@ -247,81 +247,131 @@
         <strong>Живые вызовы моделей.</strong> Проверка подключения, получение списка моделей, генерация промпта и запуски PRO/DEEP выполняются только по вашему явному действию в интерфейсе. Сохранение ключа само по себе сетевых запросов не делает.
       </div>
 
-      <details class="card form-card" id="connection-form-card">
+      <div class="providers-toolbar">
+        <button id="btn-refresh-providers-state" class="btn btn-primary btn-small" type="button">Обновить состояние</button>
+        <span class="muted small">Перечитывает состояние сервера (включён ли облачный режим) и обновляет кнопки без перезагрузки страницы.</span>
+      </div>
+
+      <details class="card form-card" id="connection-form-card" open>
         <summary>Добавить подключение</summary>
-        <form id="connection-form">
-          <div class="form-grid">
-            <div class="field">
-              <label for="conn-name">Название подключения</label>
-              <input id="conn-name" class="input" type="text" autocomplete="off">
-            </div>
-            <div class="field">
-              <label for="conn-provider">Провайдер (из каталога)</label>
-              <select id="conn-provider" class="input">
-                <option value="">— выберите провайдера из каталога —</option>
-              </select>
-              <p class="field-hint" id="conn-provider-hint">При выборе провайдера известные Base URL, тип авторизации и модель по умолчанию заполнятся автоматически — их можно изменить.</p>
-            </div>
+        <form id="connection-form" novalidate>
+          <p class="section-lead-small">Введите адрес API и ключ и нажмите «Тест подключения»: приложение проверит доступ и покажет доступные модели с размером контекста. Ключ при тесте не сохраняется.</p>
+          <div class="form-grid simple-connect-grid">
             <div class="field">
               <label for="conn-base-url">Base URL (адрес API)</label>
-              <input id="conn-base-url" class="input" type="text" autocomplete="off">
+              <input id="conn-base-url" class="input" type="text" autocomplete="off" placeholder="api.example.com/v1">
               <p class="field-hint">Адрес API провайдера, который вы используете.</p>
             </div>
             <div class="field">
-              <label for="conn-default-model">Model ID по умолчанию</label>
-              <input id="conn-default-model" class="input" type="text" autocomplete="off">
-              <p class="field-hint">Заполняется из каталога; можно изменить. Идентификатор модели не переводится.</p>
-            </div>
-            <div class="field">
-              <label for="conn-auth-type">Тип авторизации</label>
-              <select id="conn-auth-type" class="input">
-                <option value="bearer" selected>Bearer-токен (заголовок Authorization)</option>
-                <option value="x-api-key">Заголовок x-api-key</option>
-                <option value="custom_header">Особый секретный заголовок</option>
-                <option value="none">Без авторизации</option>
-              </select>
-            </div>
-            <div class="field" id="conn-auth-header-field" hidden>
-              <label for="conn-auth-header-name">Имя заголовка авторизации</label>
-              <input id="conn-auth-header-name" class="input" type="text" autocomplete="off" placeholder="Например: X-Company-Key">
-              <p class="field-hint">Только имя заголовка — оно не секрет и хранится в обычном конфиге. Само значение ключа уйдёт в защищённое хранилище.</p>
-            </div>
-            <div class="field">
-              <label for="conn-api-key">API-ключ (необязательно)</label>
+              <label for="conn-api-key">API-ключ</label>
               <input id="conn-api-key" class="input" type="password" autocomplete="new-password">
-              <p class="field-hint">Отправляется один раз в приложение на сервере и не сохраняется в браузере.</p>
-            </div>
-            <div class="field">
-              <label for="conn-secret-headers">Секретные заголовки (необязательно)</label>
-              <textarea id="conn-secret-headers" class="input" rows="2" placeholder="По одному в строке: Имя: значение"></textarea>
-              <p class="field-hint">Уйдут в защищённое хранилище, в конфиге останется только ссылка.</p>
-            </div>
-            <div class="field">
-              <label for="conn-safe-headers">Обычные заголовки (необязательно)</label>
-              <textarea id="conn-safe-headers" class="input" rows="2" placeholder="По одному в строке: Имя: значение"></textarea>
-            </div>
-            <div class="field">
-              <label for="conn-max-cost">Лимит стоимости, $ (необязательно)</label>
-              <input id="conn-max-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal">
-            </div>
-            <div class="field">
-              <label for="conn-max-calls">Лимит вызовов (необязательно)</label>
-              <input id="conn-max-calls" class="input" type="number" min="0" step="1" inputmode="numeric">
-            </div>
-            <div class="field">
-              <label for="conn-price-in">Цена входных токенов, $ за 1 млн (необязательно)</label>
-              <input id="conn-price-in" class="input" type="number" min="0" step="0.0001" inputmode="decimal">
-              <p class="field-hint">Заявленная цена: без неё вызовы блокируются политикой неизвестных цен.</p>
-            </div>
-            <div class="field">
-              <label for="conn-price-out">Цена выходных токенов, $ за 1 млн (необязательно)</label>
-              <input id="conn-price-out" class="input" type="number" min="0" step="0.0001" inputmode="decimal">
+              <p class="field-hint">Ключ передаётся на сервер по защищённому соединению и не сохраняется в браузере. При тесте существующего подключения пустое поле — используется уже сохранённый ключ.</p>
             </div>
           </div>
           <div class="row-gap">
-            <button class="btn btn-primary" type="submit">Добавить подключение</button>
-            <button class="btn btn-ghost" type="button" id="btn-reset-connection-form">Очистить форму</button>
+            <button class="btn btn-primary" type="button" id="btn-test-connection">Тест подключения</button>
+            <span id="connection-edit-note" class="muted small" hidden></span>
           </div>
+          <div id="connection-live-reason" class="live-reason" role="note" hidden></div>
+          <div id="connection-test-result" class="inline-status" role="status" aria-live="polite"></div>
+          <section id="connection-test-models" class="test-models" hidden aria-label="Модели провайдера">
+            <h4 id="connection-test-models-title" class="models-title">Модели от провайдера</h4>
+            <p id="connection-test-summary" class="muted small"></p>
+            <div class="field">
+              <label for="conn-model-filter">Поиск по Model ID</label>
+              <input id="conn-model-filter" class="input" type="text" autocomplete="off" placeholder="Например, mistral или large">
+            </div>
+            <div id="connection-models-list" class="models-select-list" role="group" aria-label="Список моделей провайдера"></div>
+            <div class="model-manual-add">
+              <div class="field">
+                <label for="conn-manual-model-id">Model ID вручную</label>
+                <input id="conn-manual-model-id" class="input" type="text" autocomplete="off" placeholder="Если API не отдал список или нужной модели нет">
+              </div>
+              <button class="btn btn-ghost btn-small" type="button" id="btn-add-manual-model">Добавить Model ID вручную</button>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-primary" type="button" id="btn-save-and-use">Сохранить и использовать</button>
+              <span id="connection-save-note" class="muted small"></span>
+            </div>
+          </section>
+          <details class="advanced-block" id="connection-advanced">
+            <summary>Дополнительно</summary>
+            <p class="muted small">Название, провайдер, авторизация, заголовки, температура, лимиты, цены и ручное переопределение контекста. Для простого подключения заполнять не нужно.</p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="conn-name">Название подключения</label>
+                <input id="conn-name" class="input" type="text" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="conn-provider">Провайдер (из каталога)</label>
+                <select id="conn-provider" class="input">
+                  <option value="">— выберите провайдера из каталога —</option>
+                </select>
+                <p class="field-hint" id="conn-provider-hint">При выборе провайдера известные Base URL, тип авторизации и модель по умолчанию заполнятся автоматически — их можно изменить.</p>
+              </div>
+              <div class="field">
+                <label for="conn-default-model">Model ID по умолчанию</label>
+                <input id="conn-default-model" class="input" type="text" autocomplete="off">
+                <p class="field-hint">Заполняется из каталога; можно изменить. Идентификатор модели не переводится.</p>
+              </div>
+              <div class="field">
+                <label for="conn-auth-type">Тип авторизации</label>
+                <select id="conn-auth-type" class="input">
+                  <option value="bearer" selected>Bearer-токен (заголовок Authorization)</option>
+                  <option value="x-api-key">Заголовок x-api-key</option>
+                  <option value="custom_header">Особый секретный заголовок</option>
+                  <option value="none">Без авторизации</option>
+                </select>
+              </div>
+              <div class="field" id="conn-auth-header-field" hidden>
+                <label for="conn-auth-header-name">Имя заголовка авторизации</label>
+                <input id="conn-auth-header-name" class="input" type="text" autocomplete="off" placeholder="Например: X-Company-Key">
+                <p class="field-hint">Только имя заголовка — оно не секрет и хранится в обычном конфиге. Само значение ключа уйдёт в защищённое хранилище.</p>
+              </div>
+              <div class="field">
+                <label for="conn-secret-headers">Секретные заголовки (необязательно)</label>
+                <textarea id="conn-secret-headers" class="input" rows="2" placeholder="По одному в строке: Имя: значение"></textarea>
+                <p class="field-hint">Уйдут в защищённое хранилище, в конфиге останется только ссылка.</p>
+              </div>
+              <div class="field">
+                <label for="conn-safe-headers">Обычные заголовки (необязательно)</label>
+                <textarea id="conn-safe-headers" class="input" rows="2" placeholder="По одному в строке: Имя: значение"></textarea>
+              </div>
+              <div class="field">
+                <label for="conn-max-cost">Лимит стоимости, $ (необязательно)</label>
+                <input id="conn-max-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal">
+              </div>
+              <div class="field">
+                <label for="conn-max-calls">Лимит вызовов (необязательно)</label>
+                <input id="conn-max-calls" class="input" type="number" min="0" step="1" inputmode="numeric">
+              </div>
+              <div class="field">
+                <label for="conn-price-in">Цена входных токенов, $ за 1 млн (необязательно)</label>
+                <input id="conn-price-in" class="input" type="number" min="0" step="0.0001" inputmode="decimal">
+                <p class="field-hint">Заявленная цена: без неё вызовы блокируются политикой неизвестных цен.</p>
+              </div>
+              <div class="field">
+                <label for="conn-price-out">Цена выходных токенов, $ за 1 млн (необязательно)</label>
+                <input id="conn-price-out" class="input" type="number" min="0" step="0.0001" inputmode="decimal">
+              </div>
+              <div class="field">
+                <label for="conn-temperature">Температура, 0–2 (необязательно)</label>
+                <input id="conn-temperature" class="input" type="number" min="0" max="2" step="0.1" inputmode="decimal">
+              </div>
+              <div class="field">
+                <label for="conn-max-tokens">Лимит токенов ответа (необязательно)</label>
+                <input id="conn-max-tokens" class="input" type="number" min="1" step="1" inputmode="numeric">
+              </div>
+              <div class="field">
+                <label for="conn-context-window">Контекст модели, токенов (переопределение)</label>
+                <input id="conn-context-window" class="input" type="number" min="1" step="1" inputmode="numeric">
+                <p class="field-hint">Обычно определяется автоматически из ответа API. Заполняйте только для ручного переопределения.</p>
+              </div>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-ghost" type="button" id="btn-reset-connection-form">Очистить форму</button>
+            </div>
+          </details>
           <div id="connection-form-status" role="status" aria-live="polite"></div>
         </form>
       </details>

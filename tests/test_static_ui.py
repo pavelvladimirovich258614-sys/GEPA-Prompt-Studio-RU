@@ -631,6 +631,81 @@ class TestHistoryAndRerun:
         assert "renderChainResultSteps" in js
 
 
+class TestSimpleConnectionFlowUi:
+    """Простое подключение модели: тест до сохранения и свежесть состояния."""
+
+    def test_simple_fields_and_test_button_in_html(self, html):
+        assert 'id="btn-test-connection"' in html
+        assert 'Тест подключения' in html
+        assert 'id="connection-advanced"' in html
+        assert '<summary>Дополнительно</summary>' in html
+        assert 'id="connection-test-models"' in html
+        assert 'id="btn-save-and-use"' in html
+        assert 'Сохранить и использовать' in html
+        assert 'id="conn-manual-model-id"' in html
+        assert 'id="conn-model-filter"' in html
+
+    def test_refresh_state_button_and_handler(self, html, js):
+        assert 'id="btn-refresh-providers-state"' in html
+        assert 'Обновить состояние' in html + js
+        assert 'refreshProvidersState' in js
+        assert "api('api/state')" in js
+
+    def test_providers_section_rereads_state(self, js):
+        # Корневая причина старого сбоя: liveCallsEnabled читался только при
+        # полной загрузке страницы. Теперь раздел перечитывает /api/state.
+        start = js.index('async function loadProvidersSection')
+        block = js[start:start + 700]
+        assert 'refreshAppState' in block
+        assert "api('api/state')" in js
+
+    def test_live_gate_errors_reread_state(self, js):
+        assert 'isLiveGateError' in js
+        assert 'refreshAppState' in js
+        # В обработчиках ошибок гейта перечитывается состояние.
+        start = js.index('async function checkConnectionLive')
+        block = js[start:start + 2200]
+        assert 'isLiveGateError' in block and 'refreshAppState' in block
+        start2 = js.index('async function fetchConnectionModels')
+        block2 = js[start2:start2 + 3200]
+        assert 'isLiveGateError' in block2 and 'refreshAppState' in block2
+
+    def test_reason_is_shown_prominently(self, html, js, css):
+        # Причина недоступности — крупным блоком рядом с кнопкой, не tooltip.
+        assert 'id="connection-live-reason"' in html
+        assert "class: 'live-reason'" in js
+        assert 'Проверка и получение моделей недоступны.' in js
+        assert '.live-reason' in css
+
+    def test_test_and_save_endpoints_wired(self, js):
+        assert "api('api/connections/test'" in js
+        assert "api('api/connections/save'" in js
+        assert 'runConnectionTest' in js
+        assert 'saveConnectionAndModels' in js
+        assert 'invalidateConnectionTest' in js
+
+    def test_url_or_key_change_resets_test(self, js):
+        assert "['#conn-base-url', '#conn-api-key']" in js
+        start = js.index("['#conn-base-url', '#conn-api-key']")
+        block = js[start:start + 700]
+        assert 'invalidateConnectionTest' in block
+
+    def test_models_without_context_are_honest(self, js):
+        assert 'не сообщается провайдером' in js
+        assert 'modelContextText' in js
+        assert 'modelDeclaredPriceText' in js
+
+    def test_model_checkboxes_and_manual_id(self, js):
+        assert 'model-option-check' in js
+        assert 'connectionModelOption' in js
+        assert 'addManualModelFromInput' in js
+        assert 'applyConnectionModelFilter' in js
+
+    def test_edit_existing_connection_available(self, js):
+        assert 'Изменить подключение' in js
+        assert 'startEditConnection' in js
+
+
 class TestNarrowScreenCss:
     """Узкий экран: таблицы и сравнение не ломают вёрстку."""
 

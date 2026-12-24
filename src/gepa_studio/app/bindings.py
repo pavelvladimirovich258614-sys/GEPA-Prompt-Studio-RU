@@ -175,9 +175,11 @@ def _choice_from_model(cfg, entry) -> dict:
         "roles": sorted(entry.roles),
         "demo": False,
         "adapter_supported": _adapter_supported(cfg),
-        "price_state": _price_state_for(cfg, entry.model_id),
-        "price_input_per_1m": _price_input_for(cfg, entry.model_id),
-        "price_output_per_1m": _price_output_for(cfg, entry.model_id),
+        "price_state": _price_state_for(cfg, entry.model_id, entry),
+        "price_input_per_1m": _price_input_for(cfg, entry.model_id, entry),
+        "price_output_per_1m": _price_output_for(cfg, entry.model_id, entry),
+        "context_window": entry.context_window,
+        "context_source": entry.context_source,
     }
 
 
@@ -196,33 +198,34 @@ _ADAPTER_NOTE_RU = (
 )
 
 
-def _price_state_for(cfg, model_id: str) -> str:
-    return "declared" if _declared_price(cfg, model_id) is not None else "unknown"
+def _price_state_for(cfg, model_id: str, entry=None) -> str:
+    return "declared" if _declared_price(cfg, model_id, entry) is not None else "unknown"
 
 
-def _price_input_for(cfg, model_id: str) -> Optional[float]:
-    price = _declared_price(cfg, model_id)
+def _price_input_for(cfg, model_id: str, entry=None) -> Optional[float]:
+    price = _declared_price(cfg, model_id, entry)
     return price[0] if price else None
 
 
-def _price_output_for(cfg, model_id: str) -> Optional[float]:
-    price = _declared_price(cfg, model_id)
+def _price_output_for(cfg, model_id: str, entry=None) -> Optional[float]:
+    price = _declared_price(cfg, model_id, entry)
     return price[1] if price else None
 
 
-def _declared_price(cfg, model_id: str):
-    """Declared (input, output) tariff for ONE model, or None."""
-    if model_id == cfg.default_model:
-        # The connection's declared tariff belongs to its default model.
-        if cfg.price_input_per_1m is not None and cfg.price_output_per_1m is not None:
-            return (cfg.price_input_per_1m, cfg.price_output_per_1m)
-        return None
-    from gepa_studio.registry import price_for_model
+def _declared_price(cfg, model_id: str, entry=None):
+    """Declared (input, output) tariff for ONE model, or None.
 
-    catalog_price = price_for_model(cfg.provider, model_id)
-    if catalog_price is not None:
-        return (catalog_price.input_per_1m, catalog_price.output_per_1m)
-    return None
+    Uses the SAME resolution as the factory (resolve_model_tariff): the
+    model's own saved prices → the connection tariff only for its default
+    model → the declared per-model catalog. A connection default model's
+    tariff is never inherited by another model.
+    """
+    from gepa_studio.factory import resolve_model_tariff
+
+    p_in, p_out, _, _ = resolve_model_tariff(cfg, model_id, entry)
+    if p_in is None or p_out is None:
+        return None
+    return (p_in, p_out)
 
 
 # ---------------------------------------------------------------------------
@@ -307,9 +310,11 @@ def validate_selection(context: Any, selection: Any, *, check_gate: bool = True)
         "model_id": model_id,
         "demo": False,
         "adapter_supported": True,
-        "price_state": _price_state_for(cfg, model_id),
-        "price_input_per_1m": _price_input_for(cfg, model_id),
-        "price_output_per_1m": _price_output_for(cfg, model_id),
+        "price_state": _price_state_for(cfg, model_id, entry),
+        "price_input_per_1m": _price_input_for(cfg, model_id, entry),
+        "price_output_per_1m": _price_output_for(cfg, model_id, entry),
+        "context_window": entry.context_window if entry is not None else None,
+        "context_source": entry.context_source if entry is not None else None,
     }
 
 

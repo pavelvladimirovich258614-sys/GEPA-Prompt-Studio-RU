@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -73,9 +74,34 @@ class FailoverPolicy:
             )
 
 
+def _validate_context_window(value, *, field_name: str = "context_window") -> Optional[int]:
+    """Per-model context window: positive int or None (not reported)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer or None")
+    return value
+
+
+def _validate_optional_price(value, name: str) -> Optional[float]:
+    """Per-model declared price per 1M tokens: finite number >= 0 or None."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or math.isnan(value) or math.isinf(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0 or None")
+    return float(value)
+
+
 @dataclass
 class ModelEntry:
-    """One model attached to a connection."""
+    """One model attached to a connection.
+
+    Metadata fields (context_window, prices, capabilities, metadata) belong
+    to THIS concrete model only and are never inherited from another model
+    or from the connection-level default model. All new fields are optional
+    so older models.json files load unchanged.
+    """
 
     connection_id: str
     model_id: str
@@ -87,6 +113,15 @@ class ModelEntry:
     added_manually: bool = True
     max_cost_usd: Optional[float] = None  # per-model spend limit (enforced via factory)
     last_checked_at: Optional[str] = None
+    # --- per-model metadata (reported by the provider API or catalog) ---
+    context_window: Optional[int] = None
+    context_source: Optional[str] = None
+    price_input_per_1m: Optional[float] = None
+    price_output_per_1m: Optional[float] = None
+    price_source: Optional[str] = None
+    price_declared_at: Optional[str] = None
+    capabilities: list[str] = field(default_factory=list)
+    metadata: dict = field(default_factory=dict)
 
     def public_dict(self) -> dict:
         return {
@@ -100,6 +135,14 @@ class ModelEntry:
             "added_manually": self.added_manually,
             "max_cost_usd": self.max_cost_usd,
             "last_checked_at": self.last_checked_at,
+            "context_window": self.context_window,
+            "context_source": self.context_source,
+            "price_input_per_1m": self.price_input_per_1m,
+            "price_output_per_1m": self.price_output_per_1m,
+            "price_source": self.price_source,
+            "price_declared_at": self.price_declared_at,
+            "capabilities": list(self.capabilities),
+            "metadata": dict(self.metadata),
         }
 
     def to_dict(self) -> dict:
@@ -109,6 +152,14 @@ class ModelEntry:
 
     @classmethod
     def from_dict(cls, d: dict) -> "ModelEntry":
+        capabilities = d.get("capabilities") or []
+        if not isinstance(capabilities, list) or any(
+            not isinstance(item, str) for item in capabilities
+        ):
+            raise ValueError("capabilities must be a list of strings")
+        metadata = d.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            raise ValueError("metadata must be an object")
         return cls(
             connection_id=d["connection_id"],
             model_id=d["model_id"],
@@ -120,6 +171,18 @@ class ModelEntry:
             added_manually=bool(d.get("added_manually", True)),
             max_cost_usd=d.get("max_cost_usd"),
             last_checked_at=d.get("last_checked_at"),
+            context_window=_validate_context_window(d.get("context_window")),
+            context_source=d.get("context_source"),
+            price_input_per_1m=_validate_optional_price(
+                d.get("price_input_per_1m"), "price_input_per_1m"
+            ),
+            price_output_per_1m=_validate_optional_price(
+                d.get("price_output_per_1m"), "price_output_per_1m"
+            ),
+            price_source=d.get("price_source"),
+            price_declared_at=d.get("price_declared_at"),
+            capabilities=list(capabilities),
+            metadata=dict(metadata),
         )
 
 
@@ -222,6 +285,14 @@ class ModelRegistry:
         *,
         added_manually: bool = True,
         max_cost_usd: Optional[float] = None,
+        context_window: Optional[int] = None,
+        context_source: Optional[str] = None,
+        price_input_per_1m: Optional[float] = None,
+        price_output_per_1m: Optional[float] = None,
+        price_source: Optional[str] = None,
+        price_declared_at: Optional[str] = None,
+        capabilities: Optional[list[str]] = None,
+        metadata: Optional[dict] = None,
     ) -> ModelEntry:
         if not model_id.strip():
             raise ValueError("model_id is empty")
@@ -234,8 +305,69 @@ class ModelRegistry:
             connection_id=connection_id, model_id=model_id,
             added_manually=added_manually, max_cost_usd=max_cost_usd,
         )
+        self.set_model_metadata(
+            connection_id, model_id,
+            context_window=context_window,
+            context_source=context_source,
+            price_input_per_1m=price_input_per_1m,
+            price_output_per_1m=price_output_per_1m,
+            price_source=price_source,
+            price_declared_at=price_declared_at,
+            capabilities=capabilities,
+            metadata=metadata,
+            entry=entry,
+        )
         self._models[key] = entry
         return entry
+
+    def set_model_metadata(
+        self,
+        connection_id: str,
+        model_id: str,
+        *,
+        context_window: Optional[int] = None,
+        context_source: Optional[str] = None,
+        price_input_per_1m: Optional[float] = None,
+        price_output_per_1m: Optional[float] = None,
+        price_source: Optional[str] = None,
+        price_declared_at: Optional[str] = None,
+        capabilities: Optional[list[str]] = None,
+        metadata: Optional[dict] = None,
+        entry: Optional[ModelEntry] = None,
+    ) -> ModelEntry:
+        """Set per-model metadata on an existing entry (validated first).
+
+        Explicit None keeps the current value: callers pass only the fields
+        they actually provide, so re-saving does not erase provider metadata.
+        """
+        target = entry if entry is not None else self.get(connection_id, model_id)
+        if context_window is not None:
+            target.context_window = _validate_context_window(context_window)
+        if context_source is not None:
+            target.context_source = str(context_source)
+        if price_input_per_1m is not None:
+            target.price_input_per_1m = _validate_optional_price(
+                price_input_per_1m, "price_input_per_1m"
+            )
+        if price_output_per_1m is not None:
+            target.price_output_per_1m = _validate_optional_price(
+                price_output_per_1m, "price_output_per_1m"
+            )
+        if price_source is not None:
+            target.price_source = str(price_source)
+        if price_declared_at is not None:
+            target.price_declared_at = str(price_declared_at)
+        if capabilities is not None:
+            if not isinstance(capabilities, list) or any(
+                not isinstance(item, str) for item in capabilities
+            ):
+                raise ValueError("capabilities must be a list of strings")
+            target.capabilities = list(dict.fromkeys(capabilities))
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata must be an object")
+            target.metadata = dict(metadata)
+        return target
 
     def add_models_from_api(self, connection_id: str, model_ids: list[str]) -> list[ModelEntry]:
         """Register models fetched via GET /models.

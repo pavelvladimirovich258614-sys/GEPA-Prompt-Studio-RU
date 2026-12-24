@@ -80,6 +80,26 @@ class MockProvider(BaseProvider):
     async def alist_models(self) -> list[str]:
         return self.list_models()
 
+    def list_model_details(self) -> list[dict]:
+        """Mock model details: ids only, context not reported."""
+        return [
+            {
+                "model_id": model_id,
+                "context_window": None,
+                "context_source": None,
+                "price_input_per_1m": None,
+                "price_output_per_1m": None,
+                "price_source": None,
+                "price_declared_at": None,
+                "capabilities": [],
+                "metadata": {},
+            }
+            for model_id in self.list_models()
+        ]
+
+    async def alist_model_details(self) -> list[dict]:
+        return self.list_model_details()
+
     def _maybe_fail(self) -> None:
         if self.fail_with and self.fail_times > 0:
             self.fail_times -= 1
