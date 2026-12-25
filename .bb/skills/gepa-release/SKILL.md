@@ -75,6 +75,13 @@ curl -s -o /dev/null -w "state_no_auth=%{http_code}\n" https://gepa-studio.cc.cd
 (локальный HEAD == origin/main == серверный HEAD == `current_release`), `/login` 200,
 защищённый API без сессии 401/403 (не 500).
 
+## 5б. Проверки после деплоя для локальных JS/CSS
+- Вендоренные файлы (`src/gepa_studio/app/static/vendor/*`) не должны игнорироваться git:
+  `git check-ignore -v src/gepa_studio/app/static/vendor/floating-ui.min.js` (и LICENSE) — пусто.
+- На проде проверить реальные URL скриптов из `index.html` (с авторизацией → 200 `text/javascript`,
+  без cookie → 302/401): например `/vendor/floating-ui.min.js`, `/help-ui.js`, `/static/...`.
+  Отсутствие 404 обязательно — иначе тултипы/движок подсказок молча ломаются.
+
 ## 6. Hermes (жёсткий запрет)
 `psycholog-bot`, `support-bot`, `hermes-proxy` не останавливать, не перезапускать, не чинить,
 их юниты не менять. До начала работ зафиксировать их состояние (`systemctl is-active` и/или

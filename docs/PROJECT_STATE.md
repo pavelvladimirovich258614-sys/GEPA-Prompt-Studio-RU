@@ -1,87 +1,80 @@
 # PROJECT_STATE.md — контрольная точка
 
-**Закрытие сессии:** 2026-12-24 (UTC 16:20; локально вечер 2026-12-24). Документ закрытия — этот docs-коммит; он не меняет runtime-код, деплой и перезапуск службы не требовались.
+**Закрытие сессии:** 2026-12-25 (UTC ~14:30; локально 2026-12-25). Документ закрытия — этот docs-коммит; runtime-код на проде уже развёрнут, повторный деплой не требовался.
 **Ветка:** `main`
-**Кодовый релиз на проде:** `46e3a56af04b36ee9f9fe2a3a3ac82e174536ed1` (== серверный `git rev-parse HEAD` == `cat ~/gepa-studio/current_release`); функциональный коммит `27b9e418af64ac8b8c0cd6648acd75b881930324` (на сервере развёрнут именно `46e3a56...`, включающий docs-контрольную точку предыдущего шага).
-**Текущий HEAD репозитория:** проверять `git rev-parse HEAD` — после push это docs-коммит закрытия сессии (код не меняет; `git rev-parse HEAD == git rev-parse origin/main`).
-**Сервер:** пользовательский systemd `gepa-studio.service` (`systemctl --user`, НЕ системный `systemctl`), `systemctl --user is-active` = active, PID на 2026-12-24 16:20 UTC = `1695939` (проверять фактический через `systemctl --user show -p MainPID gepa-studio.service`), домен `https://gepa-studio.cc.cd`, вход `owner` (`/login`), каталог кода `~/gepa-studio/app` (симлинка `current` НЕТ), данные `/home/botdeploy/gepa-studio-data` (0700).
-**Живые запросы к моделям при проверке:** не выполнялись (0 платных запросов; использовался локальный mock OpenAI-совместимого провайдера). Облачный режим на сервере включён (`--enable-live`), но обращение к провайдеру — только по явному действию владельца.
-**Приёмка владельцем:** технические проверки и независимые ревью пройдены (см. ниже); **удобство нового интерфейса владелец Павел ещё не проверял** — решение за владельцем.
+**Кодовый релиз на проде:** `891964664137082766676635715a58ffeab90def` (== серверный `git rev-parse HEAD` == `cat ~/gepa-studio/current_release`); предыдущие этапы: `46e3a56af04b36ee9f9fe2a3a3ac82e174536ed1` (docs-точка прошлой сессии), `27b9e418af64ac8b8c0cd6648acd75b881930324` (функциональный код карточек/тем).
+**Текущий HEAD репозитория:** проверять `git rev-parse HEAD` — после push это docs-коммит закрытия поверх `8919646...` (`git rev-parse HEAD == git rev-parse origin/main`). Тег контрольной точки: `checkpoint-2026-12-25-ai-first-prompt-ux`.
+**Сервер:** пользовательский systemd `gepa-studio.service` (только `systemctl --user`, НЕ системный `systemctl`), `systemctl --user is-active` = active, PID на 2026-12-25 14:24 UTC = `1706480`, старт `Fri 2026-12-25 14:24:30 CET`. Домен `https://gepa-studio.cc.cd`, вход `owner` (`/login`), код `~/gepa-studio/app` (симлинка `current` НЕТ), данные `/home/botdeploy/gepa-studio-data` (0700).
+**Живые запросы к моделям при проверке:** не выполнялись (0 платных вызовов; E2E на локальном mock OpenAI-совместимого провайдера). Облачный режим на сервере включён (`--enable-live`), реальный платный вызов — только по явному действию владельца.
+**Приёмка владельцем:** технические проверки, E2E и независимые ревью пройдены; **удобство нового model-first интерфейса владелец Павел ещё не проверял** — решение за владельцем.
 
 ---
 
 ## Продолжение работы / приёмка владельца
 
-### Что реализовано на этом этапе (2026-12-24, факт)
+### Что сделано в этой сессии (2026-12-25, фактами)
 
-1. **Карточки подключений** (`src/gepa_studio/app/static/app.js`, `index.html`, `styles.css`; backend `src/gepa_studio/app/models_api.py`, `src/gepa_studio/app/main.py`):
-   - одна карточка = одно подключение из `ConnectionStore`; зелёный статус «Подключено» / класс `.is-connected` + бейдж `.status-pill.is-connected` прямо на месте;
-   - «Изменить» раскрывает `.card-inline-editor` ВНУТРИ этой же карточки, без прокрутки к верхней форме и без копии внизу; после сохранения карточка обновляется на месте;
-   - редактирование существующей карточки без повторного ввода ключа (пустое поле ключа использует сохранённый ключ в `SecretStore`);
-   - выбор моделей — явный JS `Set` выбранных `model_id`, счётчик «Выбрано: N» и удаляемые чипсы (включая скрытые фильтром); фильтр только скрывает строки и не сбрасывает выбор;
-   - primary задаётся только явным radio `name="primary-model-..."` (никакого автовыбора по первой строке/DOM-порядку); ручной Model ID + Enter добавляет модель сразу (trim, без дублей, primary — если ещё не выбран);
-   - per-model цена/контекст: `ModelPatchBody` расширен `price_input_per_1m`, `price_output_per_1m`, `context_window`, `context_source`; `exclude_unset=True`, validate-then-apply, 422 на невалидные значения; PATCH одной цены не затирает другие поля/модели; тариф подключения не перезаписывается; цены не наследуются от чужой модели (`resolve_model_tariff`);
-   - роли: 4 текстовые (`task_model`, `reflection_model`, `evaluator_model`, `prompt_generator_model`) — на выбранной основной модели; `vision_model`/`audio_model` — только при подтверждённых capabilities у конкретной модели; старое «6 ролей на одну модель» снято;
-   - каталог `/api/providers` отдаёт `connected`/`connection_id` по реальным подключениям `ConnectionStore`, а не по env-переменным; кнопка «Настроить» открывает инлайн-редактор существующей карточки без дубликата;
-   - удаление подключения чистит его модели из реестра (без сирот).
-2. **Темы «Как в системе / Дневная / Ночная»** (`static/styles.css`, `static/theme.js`, `index.html`, `main.py`):
-   - `styles.css` на CSS-токенах (тёмная база `:root` + `[data-theme="light"]`), `color-scheme` для нативных select/скроллбаров;
-   - `static/theme.js` (`window.GepaTheme`) хранит тему в cookie `gepa_theme` (SameSite=Lax, Secure на https) + серверные `GET/PUT /api/ui/preferences` (`data_dir/ui_preferences.json`, атомарная запись);
-   - inline anti-FOUC скрипт в `<head>` строго до CSS; НИКАКОГО `localStorage`/`sessionStorage`; живое следование `prefers-color-scheme` без перезагрузки.
-3. **Мастер «Новый промпт» на одном экране** (`index.html`, `app.js`, `task/service.py`):
-   - примеры текста задачи в `placeholder` (value поля пустое); «Вид анализа» и служебные параметры — в свёрнутом «Дополнительно»;
-   - ввод задачи → «Разобрать задачу» → уточняющие вопросы на этом же экране → «Ответить и продолжить» → готовый промпт сразу на этом же экране; ответы попадают в `user_facts`, не в `assumptions`; TaskSpec валиден/ready;
-   - карточка «Промпт готов»: «Скопировать» → «Скопировано»; «Улучшить» через основную модель создаёт новую версию (старые не затираются), при объявленной цене >0 — `.budget-confirm` с `confirm_hash`; «Сохранить» → версия/статус «Сохранено»; ID задачи — только в свёрнутом «Дополнительно»;
-   - бюджетные защиты сохранены: `unknown_cost_policy="block"`, `confirm_hash`; текст-тупик «следующий подэтап» убран полностью (включая историю, `src/gepa_studio/task/service.py`).
-4. **Проектные навыки BB и инструкции:** `.bb/AGENTS.md`, `.bb/skills/gepa-release/SKILL.md`, `.bb/skills/gepa-ui-check/SKILL.md`, `.bb/skills/gepa-connections-ux/SKILL.md`; `bb skill list --project "$BB_PROJECT_ID" --environment "$BB_ENVIRONMENT_ID" --json` находит все 3 навыка.
+Причина жалоб владельца (проверено в коде до правок): в `index.html` селект `analysis-kind` содержал только `rule` (офлайн-анализатор ставил `state.ready=False` и требовал 8 обязательных вопросов), `generator-kind` по умолчанию был `template` (офлайн-шаблон), блок выбора модели был скрыт `hidden`, а при переключении на модель неизвестная цена (`zai-glm-5-3-flash`) давала голый отказ.
 
-### Результаты проверок (прогон 2026-12-24)
+1. **Главный поток «сырьё → сразу ИИ-промпт без анкеты»** (`src/gepa_studio/app/main.py`, `src/gepa_studio/prompt_gen/generator.py`, `static/index.html`, `static/app.js`):
+   - `PromptBody.generator` по умолчанию `"provider"`; гейт `state.ready`/`allow_not_ready` применяется ТОЛЬКО к явному офлайн-шаблону `"template"`; модельная генерация работает даже при `state.ready == False` и не задаёт обязательных вопросов;
+   - мета-промпт модели переписан: из короткого/неполного сырья модель пишет цельный готовый промпт (роль/задача/аудитория/формат/шаги/ограничения/критерии), сама разумно додумывает недостающие параметры, не задаёт вопросы пользователю, факты не выдумывает как свершившиеся, допущения возвращает в `assumptions`;
+   - если `selection` не передан, сервер сам выбирает модель: роль `prompt_generator_model` → primary/default первого доступного подключения с ключом → иначе 400 `{"code":"NO_MODEL_SELECTED"}`; явный `selection` уважается буквально;
+   - ответ генерации аддитивно содержит `model_id`, `connection_id`, `source`/`version_source` (`model`/`template`); версия сохраняется `source="model"` с `note="Сгенерирован моделью <model_id>"`; при улучшении — `parent_version_id`, старая версия не затирается;
+   - экран «Новый промпт»: двухколоночный `.prompt-workspace` (≥1100px — сырьё слева, результат справа; ниже — стек), большое поле сырья с примером в `placeholder` (value пустое), видимые чипсы примеров под полем, видимый селектор «Модель, которая пишет промпт» (не `hidden`), одна главная кнопка «Создать промпт» (`data-testid="generate-ai-btn"`), старые обязательные вопросы в основном потоке не рендерятся, `generator-kind`/`analysis-kind`/`allow-not-ready` убраны в свёрнутое «Дополнительно»; офлайн-шаблон — только явная опция «Без ИИ: простой шаблон офлайн (бесплатно, без модели)» с янтарным бейджем «Без ИИ · шаблон»; тихого отката на шаблон при ошибке/пустом ответе модели нет (честная ошибка + «Повторить» / «Выбрать другую модель», кнопка всегда снова enabled, текст сохранён);
+   - «Улучшить» вызывает модель (`generator="provider"`, `improve=true`, `base_prompt_text`), создаёт новую версию, старые доступны; в результате — бейдж источника «Написано моделью `<model_id>`» (по факту ответа), сворачиваемый блок «Что модель предположила от себя» (assumptions), список версий «Версия №N · ИИ (`model_id`)» / «Без ИИ · шаблон», кнопка «Сравнить с предыдущей» и построчный diff на чистом JS (`textContent`, классы `.diff-line.diff-add/.diff-del`);
+   - видимость модели: в шапке на всех вкладках `.model-indicator` / `data-testid="active-model-badge"` («Модель: `<model_id>` · `<подключение>`» или «Модель не выбрана» + «Подключить»), обновляется при загрузке и смене селектора.
+2. **Неизвестная цена и бюджет без тупика** (`main.py`, `models_api.py`, `app.js`):
+   - `_refuse_unknown_price` для генерации/улучшения возвращает JSON 400 с совместимым `detail` («цена модели неизвестна…»), `code="UNKNOWN_MODEL_PRICE"`, `model_id`, `connection_id`;
+   - фронт показывает `.price-required-card` (`data-testid="price-required-card"`) с полями «Вход/Выход $ за 1M токенов» (`price-input-in/out`), ссылкой на прайс провайдера (если провайдер известен), честной оценкой стоимости запроса по формуле `(input*3000 + output*1000)/1e6` (`data-testid="price-estimate"`, помечена как оценка) и кнопкой «Сохранить цену и запустить» (`save-price-and-run`): per-model `PATCH` цены → повтор генерации; при 403 `planned` в рамках того же явного клика — подтверждение с `confirm_paid=true` и актуальным `confirm_hash`;
+   - при известной цене >0 основной клик «Создать промпт» показывает `.budget-confirm` с кнопкой `data-testid="confirm-paid-btn"` (модель, цена, предупреждение о лимитах) и повторяет запрос только после явного клика; `unknown_cost_policy="block"` и проверка `confirm_hash`/`confirm_paid` НЕ ослаблены; цены не выдумывались.
+3. **Дизайн, темы, подсказки «?» и инструкции** (`static/styles.css`, `static/help-ui.js`, `static/vendor/`, `static/index.html`, `static/app.js`):
+   - `styles.css` — полиш: `.prompt-workspace`, `.panel`/`.prompt-pane`/`.prompt-result`, `.model-indicator`, `.active-model-bar`, `.version-source-badge` (+ `.is-template`), `.assumptions-details`, `.price-required-card`/`.price-grid`/`.price-estimate-badge`, `.diff-line.diff-add/.diff-del`, `.help-tip`, `.tooltip-popover`, `.section-guide`; токены и обе темы сохранены, `--text-subtle` поднят до контраста ≥4.5:1;
+   - локальный Floating UI (официальные `@floating-ui/core` + `@floating-ui/dom` 1.8.1, MIT) лежит в `src/gepa_studio/app/static/vendor/floating-ui.min.js` + `vendor/FLOATING_UI_LICENSE.txt`; подключён без CDN; `main.py` отдаёт `/vendor/{filename}` и `/static/{file_path:path}` (только `vendor/` + простые имена, без traversal);
+   - `static/help-ui.js` (`window.GepaHelp`): один общий тултип-портал в `document.body` (`role="tooltip"`, `z-index:10000`, не обрезается overflow-карточками), позиционирование Floating UI (fallback без него), hover (80мс), focus, tap/click, закрытие по mouseleave/Escape/клику вне с возвратом фокуса, `aria-describedby`; `guideBlock` создаёт `<details class="section-guide"><summary>Как этим пользоваться — инструкция</summary>…` без `open`; `attachSection` идемпотентно добавляет `?` в заголовок и инструкцию;
+   - в `app.js` реестр `SECTION_HELP` и монтаж подсказок/инструкций во всех разделах (Новый промпт, Эксперименты, История, Модели и подключения, Цепочки) + динамические подсказки в карточке результата и карточке цены: фактически 21 видимая `.help-tip` (21 уникальный текст ≥35 символов) и 16 `.section-guide`;
+   - вендоренный Floating UI проверен: `git check-ignore -v` на файлы `vendor/` — не игнорируются; на проде `GET /vendor/floating-ui.min.js` → 200 `text/javascript; charset=utf-8` (22335 байт), `GET /help-ui.js` → 200 (20966 байт), также `/static/vendor/...` и `/static/help-ui.js` → 200; без cookie — 302 на `/login` (auth не ослаблен).
+4. **Навыки/правила BB:** создан четвёртый навык `.bb/skills/gepa-prompt-ai-flow/SKILL.md` (model-first, видимая модель, цена/бюджет, `?` и `section-guide`); обновлены `.bb/AGENTS.md` (запрет тихого отката в шаблон, правило подсказок/инструкций, запрет `rm -rf`/интерактивных approval для сабагентов) и `gepa-release` (проверка `git check-ignore` вендоренных файлов и HTTP 200 на новые локальные JS на проде).
 
-- `./.venv/Scripts/python.exe -m pytest -p no:cacheprovider -q`: **1155 passed, 3 skipped** (3 — платформенные POSIX/Windows).
+### Проверки (прогон 2026-12-25)
+
+- `./.venv/Scripts/python.exe -m pytest -p no:cacheprovider -q`: **1169 passed, 3 skipped** (3 — платформенные POSIX/Windows).
 - `./.venv/Scripts/python.exe scripts/e2e_check.py`: **51/51**.
-- `./.venv/Scripts/python.exe scripts/e2e/test_master_ux.py --strict-ui`: **PASS 19 / FAIL 0 / SKIP 0** (smoke 11 + S1–S8; реальный Chrome/Playwright, локальный mock OpenAI, без сети/платежей).
-- `node --check src/gepa_studio/app/static/app.js` и `theme.js`: OK; grep `localStorage|sessionStorage` по `src/gepa_studio/app/static/`: **0**; grep «следующий подэтап» по `src/`: **0**.
-- Независимые ревьюеры: RB (безопасность бэкенда) — 0 BLOCKER; R1 (карточки/безопасность) — 16/16 E2E + 20/20 edge-cases, найден и исправлен 1 BLOCKER (кнопка повторного сохранения оставалась disabled); R2 (дизайн/темы) — 30 проходов темы×ширины×вкладки, найдены и исправлены 1 BLOCKER (`null` в карточках вопросов) + контраст подписей цен; R3 (Новый промпт/деплой) — S1,S4,S7,S8 15/15, найден и исправлен 1 BLOCKER («следующий подэтап» в истории). Все три BLOCKER перепроверены после исправлений.
-- Скриншоты E2E: `docs/assets/screenshots/master-*.png` (19 файлов: карточки, темы dark/light 1280/380, мастер «Новый промпт» пустой/вопросы/готовый).
+- `./.venv/Scripts/python.exe scripts/e2e/test_master_ux.py --strict-ui --ui-timeout 520`: **PASS 19 / FAIL 0 / SKIP 0**.
+- `./.venv/Scripts/python.exe scripts/e2e/test_ai_ux.py --strict-ui`: **PASS 23 / FAIL 0 / SKIP 0** (SMOKE-1..12 + S1–S6: сырьё → модель без анкеты, цена-карточка, «Улучшить» v1→v2, видимость модели/смена селекта/чипсы, 21 help-tip + 16 section-guide + focus/Escape/tap 380px, 0 внешних запросов, storage=0, ключ не в DOM, pageerror=0).
+- `node --check` для `app.js`, `theme.js`, `help-ui.js`, `vendor/floating-ui.min.js`: OK; grep `localStorage|sessionStorage` по `src/gepa_studio/app/static/`: 0; grep `innerHTML` в `app.js`: 0; `follow_redirects=False` подтверждён.
+- Независимые ревьюеры: **RA** (`thr_dbk5agxvyw`) — 0 BLOCKER, 5 NON-BLOCKER (исправлены: «Повторить» улучшения без autoConfirm, лишний budget-preview у неготовой задачи); **RC** (`thr_d9ndjby9ja`) — 0 BLOCKER, независимый 17/17 PASS + три E2E 51/19/23; **RB** (`thr_2mxmbwtyym`) — тред завис на генерации после 19 скриншотов, остановлен; визуальный обзор выполнен координатором по его скриншотам `review-ai-rb-*` (перенесены в `.bb/tmp/`, в коммит не входят): замечаний-блокеров нет.
+- Скриншоты: `docs/assets/screenshots/ai-ux-state-{1280-dark,1280-light,1280-system-dark,380-dark,380-light}.png`, `ai-ux-result-1280-dark.png`, `ai-ux-price-1280-dark.png`, `ai-ux-versions-1280-dark.png`, `ai-ux-model-1280-dark.png`, `ai-ux-help-tooltip-{1280,380}-dark.png`, `ai-ux-help-guide-1280-dark.png`, `ai-ux-help-380-dark.png` (просмотрены глазами: две колонки, тёмная/дневная, карточка цены, тултип, инструкция, 380px).
 
-### Прод-данные после разовой зачистки (2026-12-24 16:15 UTC)
+### Прод-данные и сервер (проверено 2026-12-25 14:24 UTC)
 
-- Удалены ТОЛЬКО пустые дубли: `96c7c54be765` и `85e086d24039` (их секреты удалены вместе с ними, `ConnectionStore.delete` привязан к `connection_id`).
-- Осталось ровно одно подключение Mistral `7c8bba819a52` (ключ сохранён в SecretStore — `secrets.json` содержит только id `7c8bba819a52`).
-- `default_model` и primary этого подключения = `zai-glm-5-3-flash` (`context_window=1048576`); на нём 4 текстовые роли (`task_model`, `reflection_model`, `evaluator_model`, `prompt_generator_model`).
-- `codestral-2508` оставлен в списке моделей подключения, но НЕ primary и без ролей; `vision_model`/`audio_model` не назначены на текстовую модель.
-- Цена `zai-glm-5-3-flash` = `None` (провайдер Mistral не отдаёт цены через `/models`; не выдумывалась). До ввода цены владельцем в карточке платные вызовы по ней блокируются `unknown_cost_policy="block"` — это намеренная защита.
-- Восстановление данных при необходимости (НЕ выполнялось): `systemctl --user stop gepa-studio.service` → распаковать нужный архив из `/home/botdeploy/gepa-studio-backups/` в `/home/botdeploy/gepa-studio-data` с сохранением прав (`chmod 700` каталог, `secrets.key`/`secrets.json` 600) → `systemctl --user start gepa-studio.service` → проверить `GET /login` (200) и `/api/state` без входа (401) + валидную сессию. Бэкапы:
-  - `/home/botdeploy/gepa-studio-backups/gepa-data-20261224T161443Z-pre-cleanup.tar.gz` (до зачистки);
-  - `/home/botdeploy/gepa-studio-backups/gepa-data-20261224T161636Z-deploy-46e3a56a.tar.gz` (после финального деплоя).
-  Наличие проверено `ls -lh /home/botdeploy/gepa-studio-backups/` 2026-12-24 16:20 UTC; ничего не удалялось.
+- На проде развёрнут `891964664137082766676635715a58ffeab90def`; `HEAD == origin/main == current_release`; служба `gepa-studio.service` (user) active, PID `1706480`, старт `Fri 2026-12-25 14:24:30 CET`.
+- Подключение `7c8bba819a52` (Mistral, ключ в SecretStore — `secrets.json` содержит только id `7c8bba819a52`) на месте; `default_model`/primary = `zai-glm-5-3-flash` (ctx 1048576, 4 текстовые роли), `codestral-2508` без primary и ролей; цена `zai-glm-5-3-flash` на момент деплоя = None (не менялась; владелец вводит сам через карточку цены).
+- Бэкапы: `/home/botdeploy/gepa-studio-backups/gepa-data-20261225T132429Z-deploy-89196466.tar.gz` (перед этим деплоем), ранее `gepa-data-20261224T161443Z-pre-cleanup.tar.gz`. Ничего не удалялось.
+- Восстановление при необходимости (НЕ выполнялось): `systemctl --user stop gepa-studio.service` → распаковать архив в `/home/botdeploy/gepa-studio-data` с сохранением прав (`chmod 700` каталог, `secrets.key`/`secrets.json` 600) → `systemctl --user start gepa-studio.service` → проверить `/login` 200 и `/api/state` без входа 401.
+- HTTP: `https://gepa-studio.cc.cd/login` → 200, `/api/state` без входа → 401, `/api/models` без входа → 401; новые `/vendor/floating-ui.min.js` и `/help-ui.js` → 200 с авторизацией, без cookie → 302 на `/login`.
+- Hermes не изменён (проверено 2026-12-25 14:24 UTC): `psycholog-bot` system active, `support-bot` user active, `hermes-proxy` system failed (предсуществующее состояние).
 
-### Hermes (проверено 2026-12-24 16:20 UTC, до/после не менялся)
+### Открытые вопросы / Следующий шаг — приёмка владельца
 
-- `psycholog-bot` — system `active` (user `inactive`).
-- `support-bot` — user `active` (system `inactive`).
-- `hermes-proxy` — system `failed` (user `inactive`) — предсуществующее состояние, проектом не затрагивалось.
+1. Павел делает Ctrl+F5 на `https://gepa-studio.cc.cd`: «Новый промпт» → ввод сырья → «Создать промпт» → готовый промпт от модели без анкеты; при неизвестной цене — карточка «Укажите цену модели…» → ввод цены → «Сохранить цену и запустить»; наведение/тап на `?` и раскрытие «Как этим пользоваться — инструкция».
+2. Ввести цену `zai-glm-5-3-flash` за 1M токенов (вход/выход) в карточке цены или в карточке модели — только после этого станет доступна живая модельная генерация/«Улучшить» по ней и честный статус TESTED (живой платный вызов — только по явному действию владельца, с контролем бюджета).
+3. Открытые идеи из исследования (НЕ делать без поручения): режим самокритики PromptWizard (черновик → самопроверка модели → финал) как переключатель; Arena/сравнение нескольких моделей на одном сырье; переменные шаблона и тест-наборы (`promptfoo`, `DSPy` сигнатуры). Лицензионное ограничение: код `linshenkx/prompt-optimizer` (AGPL-3.0) НЕ копировался — взята только идея компоновки.
 
-### Открытые вопросы / Следующий шаг (приёмка владельца)
+### Архив прошлых этапов (не текущий путь)
 
-1. Приёмка UX владельцем Павлом на `https://gepa-studio.cc.cd` (Ctrl+F5): одна зелёная карточка Mistral с основной `zai-glm-5-3-flash` → «Изменить» внутри карточки → темы в шапке → «Новый промпт» на одном экране.
-2. Владелец вводит цену за 1M токенов (вход/выход) для `zai-glm-5-3-flash` через поля «Цена не указана» в карточке — только после этого можно проверять живую генерацию/«Улучшить» и получение честного статуса TESTED (живой вызов реальной модели — только по явному действию владельца или с его согласия, с контролем бюджета).
-3. Известные ограничения, не блокирующие UX: Mistral не отдаёт цены через `/models` (нужны ручные цены или пополнение `MODEL_PRICES` при наличии достоверного тарифа от владельца); сабагент W3 завис на approval `rm -rf` и был заменён работой координатора; BB Browser Automation на Windows x64 не работает (`DevBrowser has no runtime for win32-x64`) — использовать Playwright + Chrome по навыку `gepa-ui-check`.
+Предыдущие этапы: `46e3a56` (карточки подключений inline, темы, базовый мастер без вопросов-заглушек), `27b9e41` (PATCH цен/ролей, карточки), `d8e7385`/`4094485` (простое подключение по Base URL+ключу), `810558c` (облачный режим/HTTPS). Старые описания ниже — историческая летопись, текущий поток описан выше.
 
-### Архив предыдущего этапа (не текущий путь)
-
-Предыдущий этап «простое подключение: выбрать провайдера → автозаполнение → ключ → Проверить подключение / Получить модели → роли» заменён карточками с инлайн-редактором и явным primary radio; требования «Требования 1–2» прошлой сессии выполнены в объёме, указанном выше. Историю коммитов и старые описания не переписываем.
-
-### Стартовый промпт новой сессии (скопировать в новый тред BB)
+### Стартовый промпт для следующего треда BB (скопировать целиком)
 
 ```text
-Продолжи GEPA-Prompt-Studio-RU в D:\GEPA-Prompt-Studio-RU. Сначала прочитай AGENTS.md (обновлённый), .bb/AGENTS.md и docs/PROJECT_STATE.md; применяй проектные навыки gepa-release, gepa-ui-check, gepa-connections-ux (лежат в .bb/skills/ и доступны как slash-команды).
+Продолжи GEPA-Prompt-Studio-RU в D:\GEPA-Prompt-Studio-RU. Сначала прочитай обновлённые AGENTS.md, .bb/AGENTS.md и docs/PROJECT_STATE.md; применяй проектные навыки gepa-release, gepa-ui-check, gepa-connections-ux, gepa-prompt-ai-flow (лежат в .bb/skills/ и доступны как slash-команды).
 
-Актуальное состояние: прод https://gepa-studio.cc.cd развёрнут на code SHA 46e3a56af04b36ee9f9fe2a3a3ac82e174536ed1 (функциональный коммит 27b9e418af64ac8b8c0cd6648acd75b881930324), служба пользовательская systemctl --user gepa-studio.service (проверять только --user, не системный systemctl), маркер релиза ~/gepa-studio/current_release, данные /home/botdeploy/gepa-studio-data. Последний docs-тег контрольной точки: checkpoint-2026-12-25-connections-themes-prompt (проверить git ls-remote --tags origin). На проде ровно одна карточка Mistral 7c8bba819a52 с primary zai-glm-5-3-flash (context_window=1048576), 4 текстовые роли; codestral-2508 без primary и без ролей; цена zai-glm-5-3-flash = None (неизвестна). Ждём решения/приёмки владельца Павла. Не переделывать уже принятые решения и не создавать дубли подключений.
+Актуальное состояние: прод https://gepa-studio.cc.cd развёрнут на code SHA 891964664137082766676635715a58ffeab90def (предыдущий docs-коммит 2bb1c83; последний docs-тег контрольной точки: checkpoint-2026-12-25-ai-first-prompt-ux — проверить git ls-remote --tags origin). Служба пользовательская: только systemctl --user gepa-studio.service (не системный systemctl), каталог кода ~/gepa-studio/app (симлинка current НЕТ), маркер ~/gepa-studio/current_release, данные /home/botdeploy/gepa-studio-data. На проде одна карточка Mistral 7c8bba819a52 с primary zai-glm-5-3-flash (ctx 1048576, ключ в SecretStore), codestral-2508 без primary/ролей; цена zai-glm-5-3-flash = None (неизвестна) до ввода владельцем. УЖЕ РАБОТАЕТ model-first поток без анкеты: сырой текст → модель → готовый промпт одним кликом; гейт state.ready только для явного офлайн-шаблона; дефолт PromptBody.generator="provider"; не откатывать к старым дефолтам rule/template! Подсказки «?» и section-guide смонтированы во всех разделах, локальный Floating UI в static/vendor (MIT).
 
-Правила безопасности: Hermes (psycholog-bot, support-bot, hermes-proxy) НЕ трогать; ключи и пароли не печатать; никакого localStorage/sessionStorage и CDN; unknown_cost_policy="block" и confirm_hash не ослаблять; не выполнять `rm -rf`, `git reset --hard` и подобные разрушительные команды; коммиты/пуш/деплой/правку прод-данных делает только координатор и аккуратно, по поручению владельца.
+Ждём приёмки владельца Павла и его фидбека; не переделывать уже принятые решения и не создавать дубли подключений. Правила безопасности: Hermes (psycholog-bot, support-bot, hermes-proxy) НЕ трогать; ключи/пароли не печатать; никакого localStorage/sessionStorage, CDN и внешних загрузок; unknown_cost_policy="block" и confirm_hash не ослаблять; цены не выдумывать; не выполнять rm -rf, git reset --hard и деструктивные/интерактивные команды; коммиты/пуш/деплой/правку прод-данных делает только координатор.
 
-Первый шаг: дождаться приёмки владельца; после его ввода цены zai-glm-5-3-flash проверить живой сценарий (модельная генерация/«Улучшить», честный статус TESTED), а не переделывать уже сделанное.
+Первый шаг: дождаться приёмки владельца; после ввода им цены zai-glm-5-3-flash проверить живую модельную генерацию/«Улучшить» и честный статус TESTED, а не переписывать уже сделанное.
 ```
 
 ---
