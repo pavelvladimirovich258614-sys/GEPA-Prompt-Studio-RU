@@ -2569,15 +2569,15 @@ def _ru_provider_live_error(exc: Exception) -> str:
     """
     from gepa_studio import errors as perr
 
-    if isinstance(exc, BudgetExceededError):
-        return (
-            "Запрос заблокирован бюджетом подключения или модели: проверьте "
-            "лимиты вызовов и стоимости."
-        )
     if isinstance(exc, UnknownCostError):
         return (
             "Запрос заблокирован политикой неизвестной стоимости: укажите "
             "заявленную цену в подключении."
+        )
+    if isinstance(exc, BudgetExceededError):
+        return (
+            "Запрос заблокирован бюджетом подключения или модели: проверьте "
+            "лимиты вызовов и стоимости."
         )
     if isinstance(exc, perr.AuthenticationError):
         return (
@@ -2731,16 +2731,22 @@ def _start_experiment_run(
         version_number = version.get("version_number")
     else:
         seed = (seed_prompt_text or "").strip()
+        def _live_seed_text(seed_obj: Any) -> str:
+            if not isinstance(seed_obj, dict):
+                return ""
+            seed_version_id = str(seed_obj.get("version_id") or "").strip()
+            if seed_version_id:
+                existing = ctx.history.get_prompt_version(seed_version_id)
+                if existing is None or existing.get("task_id") != task_id:
+                    return ""
+            return str(seed_obj.get("prompt_text", "") or "").strip()
+
         if not seed:
-            seed = str((ctx.seed_prompts.get(task_id) or {}).get(
-                "prompt_text", ""
-            ) or "").strip()
+            seed = _live_seed_text(ctx.seed_prompts.get(task_id))
         if not seed:
             row = ctx.history.get_task(task_id)
             stored_state = (row or {}).get("state") or {}
-            seed = str((stored_state.get("seed_prompt") or {}).get(
-                "prompt_text", ""
-            ) or "").strip()
+            seed = _live_seed_text(stored_state.get("seed_prompt"))
         if not seed:
             raise HTTPException(status_code=400, detail=(
                 "Сначала сгенерируйте промпт для задачи (раздел "

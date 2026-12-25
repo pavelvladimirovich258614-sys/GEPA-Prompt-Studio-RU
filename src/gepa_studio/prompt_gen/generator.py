@@ -315,8 +315,11 @@ class PromptGenerator:
         messages = [{"role": "user", "content": message}]
         try:
             # Pass 1; budgets/limits belong to the provider (preflight).
-            # Kept as before: pass-1 failure is reported as GenerationError.
+            # Budget errors (including UnknownCostError, a subclass) must
+            # reach the API as HTTP 400, never be wrapped into a 502.
             answer = self._provider.chat(messages)
+        except BudgetExceededError:
+            raise
         except Exception as exc:
             raise GenerationError(
                 f"Модельная генерация промпта не удалась: {exc}"
@@ -506,8 +509,9 @@ class PromptGenerator:
             )
             lines.extend([
                 "• Сохраняй работающие части и конкретные детали — названия инструментов, "
-                "ID и поля, правила пагинации и дедупликации, порядок шагов, числовые "
-                "параметры и лимиты — дословно или с минимальной правкой.",
+                "идентификаторы и поля, правила обработки данных и ограничения, "
+                "порядок шагов, числовые параметры и лимиты — дословно или с "
+                "минимальной правкой.",
                 "• Вноси только целевые точечные усиления: выполни пожелание "
                 "пользователя, устрани конкретные пробелы и добавь недостающие "
                 "проверки; не превращай промпт в короткую общую болванку.",
@@ -580,6 +584,8 @@ class PromptGenerator:
             "внутри prompt_text слабые места, критику и рассуждения — только сам "
             "промпт. Короткий итог разбора можно вернуть отдельным полем "
             "'critique_summary'.",
+            "• В parts — по одному элементу на каждый запрошенный вид артефакта; "
+            "prompt_text — склейка всех частей без потери содержимого.",
             "• Язык промпта — язык задачи (по умолчанию русский).",
             "",
         ]

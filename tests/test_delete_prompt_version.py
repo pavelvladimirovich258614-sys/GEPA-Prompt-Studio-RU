@@ -43,8 +43,6 @@ def make_app(tmp_path, data_dir=None):
         port=PORT,
         secret_store=FileSecretStore(data_dir / "secrets.json"),
     )
-    from gepa_studio.app.sessions_api import register
-    register(app)
     client = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
     return client, app, data_dir
 
@@ -189,6 +187,37 @@ class TestDeletePromptVersion:
         chains = client.get("/api/chains")
         assert chains.status_code == 200, chains.text
         assert any(item["chain_id"] == chain_id for item in chains.json()["chains"])
+
+    def test_delete_last_version_clears_seed_and_blocks_run_without_version(self, tmp_path):
+        client, app, _ = make_app(tmp_path)
+        task_id = make_ready_task(client)
+        v1 = add_version(client, task_id, "Удаляемый сид")
+        ctx = app.state.context
+        # Имитируем seed из удалённой версии в памяти и в снапшоте задачи.
+        ctx.seed_prompts[task_id] = {
+            "version_id": v1["version_id"],
+            "prompt_text": "Удаляемый сид",
+        }
+        row = ctx.history.get_task(task_id)
+        state = dict(row["state"])
+        state["seed_prompt"] = {
+            "version_id": v1["version_id"],
+            "prompt_text": "Удаляемый сид",
+        }
+        ctx.history.save_task_snapshot(state)
+
+        r = client.delete(f"/api/versions/{v1['version_id']}", headers=sec())
+        assert r.status_code == 200, r.text
+        assert list_versions(client, task_id) == []
+        # Ни в памяти, ни в сохранённом снапшоте не осталось удалённого seed.
+        assert task_id not in ctx.seed_prompts
+        stored_row = ctx.history.get_task(task_id)
+        assert (stored_row["state"].get("seed_prompt") is None)
+        # Запуск без версии не должен воскрешать удалённый промпт: 400, не 202.
+        run = client.post("/api/runs", json={
+            "task_id": task_id, "mode": "QUICK", "budget": {},
+        }, headers=sec())
+        assert run.status_code == 400, run.text
 
     def test_delete_refused_while_run_is_active(self, tmp_path):
         client, app, _ = make_app(tmp_path)

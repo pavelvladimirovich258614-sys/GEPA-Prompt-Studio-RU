@@ -4292,3 +4292,62 @@ select.quality-switch {
   font-size: 13px;
   max-width: 100%;
 }
+
+
+/* --- Полировка: ? в одной строке с кнопками/заголовком, мобильный возврат цепочек --- */
+.task-input-clear-wrap,
+.prompt-delete-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.task-input-clear-wrap .help-tip,
+.prompt-delete-wrap .help-tip {
+  flex: none;
+  margin: 0;
+}
+
+@media (max-width: 380px) {
+  .task-input-actions .task-input-clear-wrap,
+  .prompt-result-actions .prompt-delete-wrap {
+    display: inline-flex;
+    width: auto;
+  }
+  .task-input-actions .task-input-clear-wrap .btn,
+  .prompt-result-actions .prompt-delete-wrap .btn {
+    width: auto;
+  }
+}
+
+.price-required-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.price-required-title .label-with-help {
+  margin: 0;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.price-required-title .label-with-help .help-tip {
+  margin: 0;
+  flex: none;
+}
+
+.btn-danger:disabled {
+  border-color: var(--btn-danger-border);
+}
+
+@media (max-width: 1049px) {
+  .chains-workspace:not(.is-chain-open) .chain-main {
+    display: none;
+  }
+}

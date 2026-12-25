@@ -1190,11 +1190,15 @@
     slot.append(box);
   }
 
-  function buildPriceEstimateText(priceIn, priceOut) {
+  function buildPriceEstimateText(priceIn, priceOut, passes) {
     const estInput = 3000;
     const estOutput = 1000;
-    const cost = (priceIn * estInput + priceOut * estOutput) / 1000000;
-    return 'Один запрос промпта (примерно до 4 000 токенов) будет стоить ориентировочно до $'
+    const calls = passes === 2 ? 2 : 1;
+    const cost = ((priceIn * estInput + priceOut * estOutput) / 1000000) * calls;
+    const label = calls === 2
+      ? 'Два запроса промпта (черновик + самокритика, примерно до 4 000 токенов каждый)'
+      : 'Один запрос промпта (примерно до 4 000 токенов)';
+    return label + ' будет стоить ориентировочно до $'
       + cost.toFixed(4) + ' (оценка, не точный чек)';
   }
 
@@ -1218,8 +1222,9 @@
       class: 'price-required-card panel',
       'data-testid': 'price-required-card',
     });
-    const title = el('h4', { class: 'section-title', 'data-help-title': 'price-required-title' },
-      'Укажите цену модели ', el('code', { class: 'mono', text: modelId || '—' }),
+    const title = el('h4', { class: 'section-title price-required-title', 'data-help-title': 'price-required-title' },
+      el('span', { class: 'label-with-help', id: 'price-title-label' },
+        'Укажите цену модели ', el('code', { class: 'mono', text: modelId || '—' })),
       ' — и ИИ сразу начнёт работу');
     card.append(title);
     card.append(el('p', { class: 'muted', text: 'Провайдер не сообщил цену автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели. Это защита бюджета: без цены платный вызов не выполняется.' }));
@@ -1244,11 +1249,18 @@
       el('div', { class: 'field' }, el('label', { for: inId }, 'Вход ($ за 1M токенов)'), inInput),
       el('div', { class: 'field' }, el('label', { for: outId }, 'Выход ($ за 1M токенов)'), outInput));
     card.append(grid);
+    const pricePasses = (pending && pending.kind === 'improve') ? 1 : (selectedPromptQuality() === 'pro' ? 2 : 1);
     const estimate = el('div', {
       class: 'price-estimate-badge', 'data-testid': 'price-estimate',
       text: 'Введите обе цены, чтобы увидеть оценку стоимости запроса.',
     });
     card.append(estimate);
+    card.append(el('p', {
+      class: 'field-hint', 'data-testid': 'price-passes-note',
+      text: pricePasses === 2
+        ? 'Режим «Профессионально»: 2 вызова модели (черновик + самокритика).'
+        : 'Будет 1 вызов модели.',
+    }));
     const updateEstimate = () => {
       const pin = parseNumericField(inInput.value);
       const pout = parseNumericField(outInput.value);
@@ -1256,7 +1268,7 @@
         estimate.textContent = 'Введите обе цены, чтобы увидеть оценку стоимости запроса.';
         return;
       }
-      estimate.textContent = buildPriceEstimateText(Math.max(0, pin.value), Math.max(0, pout.value));
+      estimate.textContent = buildPriceEstimateText(Math.max(0, pin.value), Math.max(0, pout.value), pricePasses);
     };
     inInput.addEventListener('input', updateEstimate);
     outInput.addEventListener('input', updateEstimate);
@@ -1315,6 +1327,7 @@
     appState.newPrompt = prompt;
     appState.newCurrentText = prompt.prompt_text || '';
     appState.newCurrentVersionId = prompt.version_id || null;
+    appState.promptVersionId = prompt.version_id || null;
     appState.newSelectedVersion = null;
     appState.newShowDiff = false;
     if (appState.newTask && appState.newTask.task_id) {
@@ -1495,7 +1508,7 @@
   }
 
   function extractModelFromNote(note) {
-    const m = /моделью\s+([^\s(;]+)/i.exec(String(note || ''));
+    const m = /моделью\s+([^\s,;(]+)/i.exec(String(note || ''));
     return m ? m[1] : '';
   }
 
@@ -1518,6 +1531,7 @@
     appState.newPrompt = prompt;
     appState.newCurrentText = prompt.prompt_text || '';
     appState.newCurrentVersionId = prompt.version_id || null;
+    appState.promptVersionId = prompt.version_id || null;
     appState.newSelectedVersion = null;
     appState.newShowDiff = true;
     if (appState.newTask && appState.newTask.task_id) {
@@ -1613,59 +1627,12 @@
     }
   }
 
-  async function selectNewVersion(versionId, taskId) {
-    try {
-      const version = await api('api/versions/' + encodeURIComponent(versionId));
-      appState.newCurrentText = version.text || '';
-      appState.newCurrentVersionId = versionId;
-      appState.newSelectedVersion = version;
-      const out = document.querySelector('[data-testid="prompt-output"]');
-      if (out) out.textContent = appState.newCurrentText;
-      renderNewVersionsList();
-      updateResultSourceBadge();
-      if (appState.newShowDiff) renderNewVersionDiff();
-    } catch (err) {
-      showToast('Не удалось открыть версию: ' + err.message, 'error');
-    }
-  }
-
-  function renderNewVersionsList() {
-    const list = $('#new-versions-list');
-    if (!list) return;
-    clear(list);
-    const versions = appState.newVersions || [];
-    if (!versions.length) {
-      list.append(el('p', { class: 'muted small', text: 'Версий пока нет.' }));
-      return;
-    }
-    versions.forEach((version) => {
-      const selected = version.version_id === appState.newCurrentVersionId;
-      const info = versionSourceInfo(version);
-      const btn = el('button', {
-        type: 'button',
-        class: 'item-card version-card' + (selected ? ' selected' : ''),
-        'data-testid': 'prompt-version',
-        'data-version-id': version.version_id,
-      });
-      btn.append(el('span', { text: 'Версия №' + version.version_number + ' · ' }));
-      btn.append(el('span', {
-        class: 'version-source-badge' + (info.isTemplate ? ' is-template' : (info.isModel ? ' is-model' : ' is-muted')),
-        text: info.text,
-      }));
-      btn.addEventListener('click', () => {
-        selectNewVersion(version.version_id, appState.newTask && appState.newTask.task_id);
-      });
-      list.append(btn);
-    });
-  }
-
   async function loadNewVersions(taskId) {
     try {
       const data = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions');
       appState.newVersions = (data && data.versions) || [];
       appState.versions = appState.newVersions;
       appState.versionsTaskId = taskId;
-      renderNewVersionsList();
       renderVersionsList();
       renderVersionCompareControls();
       renderVersionExport();
@@ -1677,7 +1644,6 @@
       if (appState.newShowDiff) renderNewVersionDiff();
     } catch (err) {
       appState.newVersions = [];
-      renderNewVersionsList();
       renderVersionsList();
       const status = $('#versions-status');
       if (status) status.textContent = 'Версии недоступны: ' + err.message;
@@ -1877,7 +1843,8 @@
       if (!taskId) return;
       askDeleteVersion(versionId, versionNumber, taskId, card);
     });
-    card.append(el('div', { class: 'row-gap prompt-actions prompt-result-actions' }, copyBtn, improveBtn, saveBtn, deleteBtn, feedback));
+    const deleteWrap = el('span', { class: 'label-with-help prompt-delete-wrap' }, deleteBtn);
+    card.append(el('div', { class: 'row-gap prompt-actions prompt-result-actions' }, copyBtn, improveBtn, saveBtn, deleteWrap, feedback));
 
     const improveRow = el('div', { class: 'improve-row' });
     const improveLabelWrap = el('div', { class: 'label-with-help' },
@@ -1919,7 +1886,6 @@
       el('p', { class: 'muted small', text: 'Способ: ' + generationMethodLabel(prompt.generation_method) }));
     card.append(details);
     slot.append(card);
-    renderNewVersionsList();
     if (appState.newShowDiff) renderNewVersionDiff();
     mountElementHelp(card, 'new-result-card');
     mountTipNextTo(improveLabelWrap.firstChild, 'Опишите, что хочется поправить в текущем промпте: модель улучшит его точечно, сохранив сильные детали и конкретику — за 1 запрос к модели.', 'improve-note');
@@ -4400,12 +4366,13 @@
     return 'Выполни инструкцию шага как задачу пользователя.';
   }
 
-  function makeLiteralStep(promptText, title) {
+  function makeLiteralStep(promptText, title, versionId) {
     return {
       step_id: newClientStepId(),
       title: String(title || '').trim() || 'Выполнить промпт',
       goal: '',
       prompt_text: String(promptText || ''),
+      prompt_version_id: versionId || null,
       input_mode: 'literal',
       input_value: literalDefaultInput(),
       from_step: null,
@@ -4414,12 +4381,13 @@
     };
   }
 
-  function makeNextStep(previous) {
+  function makeNextStep(previous, versionId) {
     const step = {
       step_id: newClientStepId(),
       title: '',
       goal: '',
       prompt_text: '',
+      prompt_version_id: versionId || null,
       input_mode: 'literal',
       input_value: literalDefaultInput(),
       from_step: null,
@@ -5173,19 +5141,22 @@
       cancelBtn.disabled = true;
       status.textContent = 'Сохраняем цепочку…';
       try {
+        const promptVersionId = appState.newCurrentVersionId || appState.promptVersionId
+          || (appState.newPrompt && appState.newPrompt.version_id)
+          || (appState.newSelectedVersion && appState.newSelectedVersion.version_id) || null;
         const createSteps = (chain, prompt) => {
           if (!chain.steps || !chain.steps.length) {
-            return [makeLiteralStep(prompt, 'Выполнить промпт')];
+            return [makeLiteralStep(prompt, 'Выполнить промпт', promptVersionId)];
           }
           const last = chain.steps[chain.steps.length - 1];
-          const next = makeNextStep(last);
+          const next = makeNextStep(last, promptVersionId);
           next.title = 'Выполнить промпт';
           next.prompt_text = prompt;
           return chain.steps.concat([next]);
         };
         let chainId = '';
         if (isNew) {
-          const step = makeLiteralStep(promptText, 'Выполнить промпт');
+          const step = makeLiteralStep(promptText, 'Выполнить промпт', promptVersionId);
           const created = await api('api/chains', {
             method: 'POST',
             body: { title: newTitle, steps: [step] },
@@ -5281,6 +5252,13 @@
       + ' (источник: ' + versionSourceLabel(version.source) + '). ' + base;
   }
 
+  function activePromptVersionId() {
+    if (appState.newTask && appState.versionsTaskId === appState.newTask.task_id && appState.newCurrentVersionId) {
+      return appState.newCurrentVersionId;
+    }
+    return appState.promptVersionId || appState.newCurrentVersionId || null;
+  }
+
   function renderVersionsList() {
     const container = $('#versions-list');
     if (!container) return;
@@ -5290,10 +5268,10 @@
       container.append(el('p', { class: 'muted small', text: 'Версий пока нет: сгенерируйте промпт или сохраните первую версию вручную.' }));
       return;
     }
+    const currentId = activePromptVersionId();
     const list = el('ul', { class: 'version-compact-list', 'data-testid': 'versions-compact-list' });
     versions.forEach((version) => {
-      const selected = version.version_id === appState.promptVersionId
-        || version.version_id === appState.newCurrentVersionId;
+      const selected = version.version_id === currentId;
       const info = versionSourceInfo(version);
       const radioId = safeDomId('version-pick', version.version_id);
       const radio = el('input', {
@@ -5301,6 +5279,7 @@
         name: 'prompt-version',
         id: radioId,
         checked: selected,
+        'data-version-id': version.version_id,
         'aria-label': 'Выбрать версию №' + version.version_number,
       });
       radio.addEventListener('change', () => selectVersion(version.version_id));
@@ -5340,6 +5319,11 @@
       list.append(item);
     });
     container.replaceChildren(list);
+    // После вставки в DOM явно выставляем состояние radio-группы: отмечена
+    // ровно одна строка — активная версия.
+    container.querySelectorAll('input[name="prompt-version"]').forEach((input) => {
+      input.checked = input.getAttribute('data-version-id') === currentId;
+    });
   }
 
   function clearVersionDeleteConfirms() {
@@ -5410,6 +5394,8 @@
   }
 
   function resetNewPromptToEmptyState() {
+    const previousTaskId = appState.currentTaskId || (appState.newTask && appState.newTask.task_id);
+    if (previousTaskId && appState.generated) delete appState.generated[previousTaskId];
     appState.newPrompt = null;
     appState.newCurrentText = '';
     appState.newCurrentVersionId = null;
@@ -5447,7 +5433,6 @@
     if (compareResult) clear(compareResult);
     const adv = $('#versions-advanced');
     if (adv) adv.open = false;
-    renderNewVersionsList();
     renderVersionsList();
     renderVersionCompareControls();
     renderVersionExport();
@@ -5494,9 +5479,14 @@
       note: chosen.note,
       version_note: chosen.note || null,
       model_id: (chosen.source === 'model' && appState.newPrompt && appState.newPrompt.model_id) || null,
-      quality: (appState.newPrompt && appState.newPrompt.quality) || 'pro',
-      passes_executed: chosen.source === 'model' ? ((appState.newPrompt && appState.newPrompt.passes_executed) || 1) : 0,
+      quality: chosen.source === 'model'
+        ? (/черновик \+ самокритика/.test(String(chosen.note || '')) ? 'pro' : 'fast')
+        : ((appState.newPrompt && appState.newPrompt.quality) || 'pro'),
+      passes_executed: chosen.source === 'model'
+        ? (/черновик \+ самокритика/.test(String(chosen.note || '')) ? 2 : 1)
+        : 0,
     });
+    if (appState.generated) appState.generated[taskId] = appState.newPrompt;
     renderNewPromptResult();
     renderVersionsList();
     renderVersionCompareControls();
@@ -5508,7 +5498,11 @@
   }
 
   async function selectVersion(versionId, focusEditor) {
+    const isNewScreenTask = Boolean(
+      appState.newTask && appState.versionsTaskId === appState.newTask.task_id
+    );
     appState.promptVersionId = versionId;
+    if (isNewScreenTask) appState.newCurrentVersionId = versionId;
     renderVersionsList();
     renderVersionExport();
     renderVersionCompareControls();
@@ -5526,7 +5520,9 @@
           && appState.newTask.task_id === appState.currentTaskId) {
         appState.newCurrentText = data.text || '';
         appState.newCurrentVersionId = versionId;
+        appState.promptVersionId = versionId;
         appState.newSelectedVersion = data;
+        const isPass2 = data.source === 'model' && /черновик \+ самокритика/.test(String(data.note || ''));
         appState.newPrompt = Object.assign({}, appState.newPrompt || {}, {
           prompt_text: data.text || '',
           version_id: versionId,
@@ -5534,11 +5530,12 @@
           source: data.source,
           note: data.note,
           version_note: data.note || null,
+          quality: data.source === 'model' ? (isPass2 ? 'pro' : 'fast') : (appState.newPrompt && appState.newPrompt.quality) || 'pro',
+          passes_executed: data.source === 'model' ? (isPass2 ? 2 : 1) : 0,
         });
-        const out = document.querySelector('[data-testid="prompt-output"]');
-        if (out) out.textContent = appState.newCurrentText;
-        renderNewVersionsList();
-        updateResultSourceBadge();
+        if (appState.generated) appState.generated[appState.newTask.task_id] = appState.newPrompt;
+        renderNewPromptResult();
+        renderVersionsList();
       }
       updateVersionEditorNote(data);
       if (status) status.textContent = 'Выбрана версия №' + (data.version_number || '—') + ': она будет исходником запуска.';
@@ -6118,7 +6115,8 @@
     if (!container || !window.GepaHelp) return;
     if (key === 'new-price') {
       const heading = container.querySelector('h4, h3, .section-title');
-      mountTipAfter(heading, 'Цена модели нужна для защиты бюджета: провайдер не сообщил её автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели.', 'price-required');
+      const titleLabel = container.querySelector('#price-title-label') || heading;
+      mountTipNextTo(titleLabel, 'Цена модели нужна для защиты бюджета: провайдер не сообщил её автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели.', 'price-required');
       const guide = GepaHelp.guideBlock([
         'Введите цену входа и выхода за 1 миллион токенов из прайса провайдера.',
         'Посмотрите ориентировочную оценку стоимости одного запроса.',

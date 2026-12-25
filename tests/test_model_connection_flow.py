@@ -141,6 +141,7 @@ def make_ready_task(client) -> str:
 def create_openai_connection(client, *, price_in=None, price_out=None,
                              provider="openai", default_model="gpt-4o-mini",
                              api_key=FAKE_KEY, max_calls=None,
+                             max_retries=None,
                              base_url="https://api.example.invalid/v1"):
     body = {
         "name": "Тестовое подключение",
@@ -155,6 +156,8 @@ def create_openai_connection(client, *, price_in=None, price_out=None,
         body["price_output_per_1m"] = price_out
     if max_calls is not None:
         body["max_calls"] = max_calls
+    if max_retries is not None:
+        body["max_retries"] = max_retries
     response = post(client, "/api/connections", body)
     assert response.status_code == 201, response.text
     return response.json()["id"]
@@ -374,7 +377,11 @@ class TestProviderPromptGeneration:
 
     def test_provider_error_returns_502_without_secret(self, tmp_path):
         client = make_app(tmp_path, handler=make_handler(chat_status=500))
-        conn_id = create_openai_connection(client, price_in=0.15, price_out=0.60)
+        # max_retries=0: проверяем именно ошибку провайдера 5xx (502), не
+        # подменяя её отказом политики UNKNOWN при повторе после sent-провала.
+        conn_id = create_openai_connection(
+            client, price_in=0.15, price_out=0.60, max_retries=0,
+        )
         post(client, f"/api/connections/{conn_id}/models", {"model_id": "gpt-4o-mini"})
         task_id = make_ready_task(client)
         body = {

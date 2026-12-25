@@ -18,7 +18,10 @@ A2 (prompt versions):
 - POST /api/versions/{version_id}/restore — copy an old version forward as
   a NEW one (source=restore, parent=version_id); history is append-only;
 - GET  /api/versions/{version_id}/export?format=txt|md|json — export
-  without secrets (txt = text only; md/json add version metadata).
+  without secrets (txt = text only; md/json add version metadata);
+- DELETE /api/versions/{version_id} — удалить версию (hard delete, без
+  перенумерации; 404 на повтор, 409 при активном запуске). Прогоны и
+  цепочки хранят только JSON-ссылки prompt_version_id и остаются читаемыми.
 
 Honesty rules implemented here:
 - needs_review is computed AT READ TIME: a version whose task_signature
@@ -318,11 +321,8 @@ def api_delete_version(version_id: str, request: Request):
     still be about to read the selected version.
     """
     ctx = _context(request)
-    active_run = None
-    try:
-        active_run = ctx.runs.active_run()
-    except Exception:
-        active_run = None
+    runs = getattr(ctx, "runs", None)
+    active_run = runs.active_run() if runs is not None else None
     if active_run:
         raise HTTPException(status_code=409, detail=(
             "Нельзя удалить версию, пока выполняется запуск. "
@@ -342,6 +342,24 @@ def api_delete_version(version_id: str, request: Request):
         seed = seeds.get(task_id)
         if isinstance(seed, dict) and seed.get("version_id") == version_id:
             seeds.pop(task_id, None)
+    # The task snapshot in SQLite stores seed_prompt separately from the
+    # versions table: clear it too, otherwise a deleted prompt can come back
+    # as a silent seed for QUICK/PRO/DEEP after a restart.
+    try:
+        row = ctx.history.get_task(task_id)
+    except HistoryCorruptedError:
+        row = None
+    if row is not None:
+        stored_state = row.get("state")
+        if isinstance(stored_state, dict):
+            state_copy = dict(stored_state)
+            seed_prompt = state_copy.get("seed_prompt")
+            if (
+                isinstance(seed_prompt, dict)
+                and seed_prompt.get("version_id") == version_id
+            ):
+                state_copy["seed_prompt"] = None
+                ctx.history.save_task_snapshot(state_copy)
     remaining = len(ctx.history.list_prompt_versions(task_id))
     return {
         "deleted": True,

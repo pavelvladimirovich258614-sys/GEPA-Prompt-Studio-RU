@@ -77,7 +77,9 @@
               placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и короткими абзацами. Опишите задачу своими словами или вставьте любой черновик — остальное модель додумает сама."></textarea>
             <p class="field-hint">Пишите обычными словами. Ctrl+Enter — создать промпт.</p>
             <div class="row-gap task-input-actions">
-              <button id="btn-clear-task-input" data-testid="clear-task-input" class="btn btn-secondary btn-small" type="button">Очистить поле</button>
+              <span class="label-with-help task-input-clear-wrap">
+                <button id="btn-clear-task-input" data-testid="clear-task-input" class="btn btn-secondary btn-small" type="button">Очистить поле</button>
+              </span>
             </div>
           </div>
 
@@ -456,13 +458,13 @@
 
         <div class="chain-main panel" id="chain-main">
           <div id="chain-empty-state" class="chain-empty-state">
-            <h3>Выберите цепочку слева</h3>
+            <h3>Выберите цепочку из списка</h3>
             <p class="muted">Откройте сохранённую цепочку или нажмите «+ Новая цепочка», чтобы собрать многошаговую задачу.</p>
           </div>
 
           <div id="chain-editor-card" hidden>
             <div class="chain-toolbar">
-              <button id="chain-back-btn" class="btn btn-ghost btn-small" type="button">← К списку</button>
+              <button id="chain-back-btn" class="btn btn-ghost btn-small chain-back-btn" type="button">← К списку</button>
               <div class="field chain-title-field">
                 <label for="chain-title-input">Название цепочки</label>
                 <input id="chain-title-input" class="input" type="text" autocomplete="off">

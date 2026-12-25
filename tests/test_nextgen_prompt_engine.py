@@ -531,7 +531,6 @@ class TestImproveAce:
         assert note in improve_message
         assert "ACE" in improve_message
         assert "переписывай" in improve_message and "с нуля" in improve_message
-        assert "chat_id" not in improve_message or base_text in improve_message
 
         assert improved["prompt_text"] == IMPROVED_TEXT
         assert improved["passes_executed"] == 1

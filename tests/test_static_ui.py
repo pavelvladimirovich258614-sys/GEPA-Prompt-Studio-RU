@@ -736,4 +736,3 @@ class TestBrowserFoundRegressions:
         assert "serializeStepsForApi" in js
         assert "prompt_version_id: step.prompt_version_id || null" in js
         assert "inputMode = step.input_mode || 'literal'" in js
-        assert "state" not in "prompt_version_id"
