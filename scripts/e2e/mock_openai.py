@@ -24,17 +24,31 @@
 
 ``POST <любой путь, оканчивающийся на /chat/completions>``:
     Детерминированный ответ под реальные парсеры приложения:
+      * генератор исходных промптов (``PromptGenerator`` method="provider") —
+        СТРОГИЙ JSON ``{"prompt_text", "parts", "warnings", "assumptions"}``:
+          - для обычной генерации — содержательный промпт с уникальной фразой
+            из запроса пользователя, блоками Цель/Роль/Шаги/Формат и маркером
+            ``MOCK_LLM_TAILORED_PROMPT``;
+          - для УЛУЧШЕНИЯ (в messages уже есть текст предыдущего промпта с
+            маркером ``MOCK_LLM_TAILORED_PROMPT``/``MOCK_LLM_IMPROVED_V2`` либо
+            запрос явно просит улучшить) — другой, улучшенный вариант с
+            маркером ``MOCK_LLM_IMPROVED_V2`` (E2E отличает v2 от v1);
       * анализатор задачи (``ProviderTaskAnalyzer``) — строгий JSON по схеме;
-      * генератор seed-промптов (``PromptGenerator`` method="provider") —
-        строгий JSON ``{"prompt_text", "parts", "warnings"}``;
       * рефлексия GEPA (``InstructionProposalSignature``) — улучшенная
         инструкция в обрамлении ```...```;
       * всё остальное — короткий детерминированный текст.
-    Задержка по умолчанию 150 мс (``--delay-ms``), чтобы в UI было видно
-    состояние загрузки.
+    Задержка ответа по умолчанию 150 мс (``--delay-ms``, для UI 150–250 мс),
+    чтобы в интерфейсе было видно состояние загрузки.
 
 ``GET /health``:
-    ``{"ok": true, ...счётчики}`` — для ожидания готовности в тестах.
+    ``{"ok": true, "service": "mock-openai", "stats": {...}}`` — для ожидания
+    готовности в тестах.
+
+``GET /__mock/stats``:
+    ``{"chat_calls": N, "last_user_messages": [...]}`` — счётчик ВСЕХ вызовов
+    /chat/completions и последние user messages (доказательство для E2E, что
+    промпт реально генерировала «модель», а не офлайн-шаблон). Отладочный
+    локальный endpoint, без авторизации и без секретов.
 
 Авторизация (mock):
     Ожидается ``Authorization: Bearer <key>`` (или ``x-api-key``).
@@ -70,17 +84,51 @@ DEFAULT_DELAY_MS = 150
 #: без утечки значения ключа в текст ошибки.
 REJECTED_KEYS = frozenset({"wrong-key"})
 
+#: Маркеры модельного промпта: E2E отличает v1 от улучшенного v2.
+MOCK_TAILORED_MARKER = "MOCK_LLM_TAILORED_PROMPT"
+MOCK_IMPROVED_MARKER = "MOCK_LLM_IMPROVED_V2"
+
+#: Сколько последних user messages храним для /__mock/stats и их лимит длины.
+_MAX_LAST_USER_MESSAGES = 12
+_MAX_USER_MESSAGE_CHARS = 4000
+
 #: Задержка ответа на /chat/completions (мс), задаётся из main().
 _CHAT_DELAY_SECONDS = DEFAULT_DELAY_MS / 1000.0
 
-#: Простые счётчики для /health (диагностика smoke-проверок).
+#: Простые счётчики для /health и /__mock/stats (диагностика E2E-проверок).
 _STATS_LOCK = threading.Lock()
-_STATS = {"models_requests": 0, "chat_requests": 0, "rejected_auth": 0}
+_STATS: dict[str, Any] = {
+    "models_requests": 0,
+    "chat_requests": 0,
+    "chat_calls": 0,
+    "rejected_auth": 0,
+    # Последние user messages (строки) — список заменяется целиком под локом.
+    "last_user_messages": [],
+}
 
 
 def _bump(counter: str) -> None:
     with _STATS_LOCK:
         _STATS[counter] = int(_STATS.get(counter, 0)) + 1
+
+
+def _health_stats() -> dict[str, int]:
+    with _STATS_LOCK:
+        return {
+            "models_requests": int(_STATS.get("models_requests", 0)),
+            "chat_requests": int(_STATS.get("chat_requests", 0)),
+            "chat_calls": int(_STATS.get("chat_calls", 0)),
+            "rejected_auth": int(_STATS.get("rejected_auth", 0)),
+        }
+
+
+def _mock_stats() -> dict[str, Any]:
+    """Отладочный снимок для GET /__mock/stats (без секретов)."""
+    with _STATS_LOCK:
+        return {
+            "chat_calls": int(_STATS.get("chat_calls", 0)),
+            "last_user_messages": list(_STATS.get("last_user_messages") or []),
+        }
 
 
 def _models_payload() -> dict[str, Any]:
@@ -172,6 +220,39 @@ def _joined_prompt(body: dict[str, Any]) -> str:
     return "\n".join(part for part in parts if part)
 
 
+def _user_messages(body: dict[str, Any]) -> list[str]:
+    """Только user-сообщения запроса (в порядке следования)."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return []
+    result: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("role") or "").strip().lower() != "user":
+            continue
+        text = _message_text(message.get("content")).strip()
+        if text:
+            result.append(text[:_MAX_USER_MESSAGE_CHARS])
+    return result
+
+
+def _record_chat_call(body: dict[str, Any]) -> None:
+    """Учесть вызов /chat/completions: счётчик + последние user messages."""
+    messages = _user_messages(body)
+    with _STATS_LOCK:
+        _STATS["chat_requests"] = int(_STATS.get("chat_requests", 0)) + 1
+        _STATS["chat_calls"] = int(_STATS.get("chat_calls", 0)) + 1
+        if messages:
+            bucket = list(_STATS.get("last_user_messages") or [])
+            bucket.extend(messages)
+            _STATS["last_user_messages"] = bucket[-_MAX_LAST_USER_MESSAGES:]
+
+
+# ---------------------------------------------------------------------------
+# Ответы под реальные парсеры приложения
+# ---------------------------------------------------------------------------
+
 def _analyzer_answer(prompt: str) -> str:
     """Ответ под ProviderTaskAnalyzer (строгий JSON по его схеме)."""
     marker = "Запрос пользователя:"
@@ -194,47 +275,192 @@ def _analyzer_answer(prompt: str) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _seed_prompt_answer(prompt: str) -> str:
-    """Ответ под PromptGenerator(method="provider") — строгий JSON."""
+# Метки, после которых в мета-промпте генерации идёт сырьё пользователя.
+_GOAL_LABELS = (
+    "Исходный запрос пользователя",
+    "Исходный запрос",
+    "Запрос пользователя",
+    "Сырой запрос",
+    "Текст задачи",
+    "Запрос",
+)
+
+# Метки, которые останавливают блок сырья (продолжение мета-промпта/схемы).
+_GOAL_STOP_LABELS_RE = (
+    r"(?:Запрошенные виды артефактов|Цель|Аудитория|Исходные данные|"
+    r"Ограничения|Формат результата|Язык результата|Целевая модель|"
+    r"Отклонено пользователем|ВНИМАНИЕ|Требования|Верни|Схема|"
+    r"Предыдущий промпт|Текущий промпт|Базовый промпт|Улучши|Улучшение)"
+)
+
+
+def _extract_labeled_block(prompt: str, labels: tuple[str, ...]) -> str:
+    """Достать значение после метки «Label: ...» до следующей известной метки."""
+    for label in labels:
+        pattern = re.compile(
+            rf"^\s*{re.escape(label)}\s*:\s*(.*?)"
+            rf"(?=^\s*{_GOAL_STOP_LABELS_RE}\s*:|\Z)",
+            re.IGNORECASE | re.MULTILINE | re.DOTALL,
+        )
+        match = pattern.search(prompt)
+        if not match:
+            continue
+        value = " ".join(match.group(1).split()).strip()
+        if value and value.lower() not in ("не указано", "не указана", "не задано"):
+            return value
+    return ""
+
+
+def _clean_goal(value: str) -> str:
+    """Нормализовать цель: без кавычек по краям, одна строка, разумная длина."""
+    text = " ".join(str(value or "").split()).strip()
+    text = text.strip("«»\"'` ")
+    text = re.sub(r"^[-–—•]\s*", "", text)
+    if len(text) > 400:
+        text = text[:397].rstrip() + "…"
+    return text or "задача пользователя"
+
+
+def _extract_goal(prompt: str) -> str:
+    """Цель/сырьё из мета-промпта генерации или из текста предыдущего промпта."""
+    # 1) Сырьё пользователя в мета-промпте генерации (самый надёжный источник).
+    goal = _extract_labeled_block(prompt, _GOAL_LABELS)
+    if goal:
+        return _clean_goal(goal)
+    # 2) Предыдущий промпт (v1) передан как основа для улучшения: строка «Цель: ...».
+    match = re.search(
+        r"^\s*Цель(?:\s*\([^)]*\))?\s*:\s*(.+)$",
+        prompt,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if match:
+        candidate = match.group(1).strip()
+        if candidate and candidate.lower() not in ("не указано", "не указана", "не задано"):
+            return _clean_goal(candidate)
+    # 3) Запасной вариант — первая осмысленная строка запроса.
+    for line in prompt.splitlines():
+        text = line.strip()
+        if text and not text.startswith(("Ты ", "Ты—", "Верни", "{", "}")):
+            return _clean_goal(text)
+    return _clean_goal(prompt)
+
+
+def _is_improve_request(prompt: str) -> bool:
+    """Запрос на УЛУЧШЕНИЕ промпта (v2) vs первичная генерация (v1).
+
+    Признаки: в messages уже есть текст предыдущего промпта (маркеры v1/v2)
+    или в начале запроса явно просят улучшить/доработать промпт.
+    """
+    if MOCK_IMPROVED_MARKER in prompt or MOCK_TAILORED_MARKER in prompt:
+        return True
+    lower = prompt.lower()
+    # Явные маркеры секции улучшения из мета-промпта (не путать с фразой
+    # «без доработки» в обычном запросе генерации).
+    if any(marker in lower for marker in (
+        "улучши текущий промпт",
+        "текущий промпт:",
+        "предыдущий промпт:",
+        "базовый промпт:",
+        "improve the following prompt",
+        "current prompt:",
+    )):
+        return True
+    head = prompt[:220].lower().lstrip()
+    if head.startswith(("улучш", "доработай", "improve", "enhance", "make it better")):
+        return "prompt_text" in lower or "промпт" in head
+    return False
+
+
+def _is_seed_prompt_request(prompt: str) -> bool:
+    """Похож ли запрос на генерацию/улучшение исходного промпта (JSON-схема)."""
+    if MOCK_TAILORED_MARKER in prompt or MOCK_IMPROVED_MARKER in prompt:
+        return True
+    lower = prompt.lower()
+    if "prompt_text" in lower:
+        return True
+    return (
+        "генератор исходных" in lower
+        or "seed-промпт" in lower
+        or "seed промпт" in lower
+    )
+
+
+def _kind_pairs(prompt: str) -> list[tuple[str, str]]:
+    """Запрошенные виды артефактов: [(artifact_kind, title), ...]."""
     kinds_line = ""
     match = re.search(r"Запрошенные виды артефактов:\s*(.+)", prompt)
     if match:
         kinds_line = match.group(1)
     pairs = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)", kinds_line)
-    goal = ""
-    goal_match = re.search(r"Цель:\s*(.+)", prompt)
-    if goal_match:
-        goal = goal_match.group(1).strip()
-    if not goal or goal.lower().startswith("не указано"):
-        req_match = re.search(r"Исходный запрос пользователя:\s*(.+)", prompt)
-        goal = req_match.group(1).strip() if req_match else "по запросу пользователя"
-    goal = goal[:300]
+    result = [(kind.strip(), title.strip()) for kind, title in pairs]
+    if not result:
+        result = [("text_prompt", "Текстовый промпт")]
+    return result
 
+
+def _seed_v1_text(goal: str, kind: str, title: str) -> str:
+    """Содержательный модельный промпт v1 (не шаблонная болванка)."""
+    return (
+        f"{MOCK_TAILORED_MARKER} · v1 (mock-модель, {kind})\n"
+        f"Цель: {goal}\n"
+        "Роль: Ты — опытный специалист по теме запроса; отвечай на русском языке, "
+        "конкретно и по делу.\n"
+        "Шаги:\n"
+        f"1. Выдели суть запроса и ключевые факты (в запросе прямо сказано: {goal}).\n"
+        "2. Не выдумывай отсутствующие сведения: недостающее явно помечай как предположение.\n"
+        "3. Реши задачу по шагам, опираясь только на данные пользователя.\n"
+        "4. Проверь результат на соответствие цели, тону и ограничениям запроса.\n"
+        "Формат: структурированный текст с заголовками и короткими абзацами.\n"
+        f"Артефакт: {title}."
+    )
+
+
+def _seed_v2_text(goal: str, kind: str, title: str) -> str:
+    """Улучшенный модельный промпт v2: заметно отличается от v1 (для diff)."""
+    return (
+        f"{MOCK_IMPROVED_MARKER} · v2 (улучшенная mock-моделью версия, {kind})\n"
+        f"{MOCK_TAILORED_MARKER} · v1 → доработано\n"
+        f"Цель (уточнённая): {goal}\n"
+        "Роль: Ты — опытный специалист и критичный редактор; отвечай на русском языке, "
+        "точно и по делу.\n"
+        "Шаги:\n"
+        f"1. Сформулируй ключевой запрос одной фразой: {goal}.\n"
+        "2. Собери только подтверждённые факты из запроса; допущения вынеси отдельным списком.\n"
+        "3. Составь черновик ответа по структуре и проверь его на полноту.\n"
+        "4. Отредактируй тон и убери воду; проверь, что каждое утверждение опирается на данные.\n"
+        "Формат: заголовок, короткие абзацы, при необходимости маркированный список.\n"
+        "Критерии проверки: соответствие цели, отсутствие выдуманных фактов, ясный следующий шаг.\n"
+        f"Артефакт: {title}."
+    )
+
+
+def _seed_prompt_answer(prompt: str) -> str:
+    """Ответ под PromptGenerator(method="provider") — строгий JSON."""
+    goal = _extract_goal(prompt)
+    improve = _is_improve_request(prompt)
+    pairs = _kind_pairs(prompt)
     parts: list[dict[str, str]] = []
     for kind, title in pairs:
         text = (
-            "Ты — ассистент, который выполняет задачу пользователя.\n"
-            f"Задача: {goal}.\n"
-            "Действуй по шагам, опирайся только на данные пользователя и не "
-            "выдумывай отсутствующие сведения."
+            _seed_v2_text(goal, kind, title)
+            if improve
+            else _seed_v1_text(goal, kind, title)
         )
         parts.append({
-            "artifact_kind": kind.strip(),
-            "title": title.strip(),
+            "artifact_kind": kind,
+            "title": title,
             "text": text,
         })
-    if not parts:
-        parts = [{
-            "artifact_kind": "text_prompt",
-            "title": "Текстовый промпт",
-            "text": (
-                "Ты — ассистент. Выполни задачу пользователя аккуратно и по шагам.\n"
-                f"Задача: {goal}."
-            ),
-        }]
     prompt_text = "\n\n".join(item["text"] for item in parts)
     return json.dumps(
-        {"prompt_text": prompt_text, "parts": parts, "warnings": []},
+        {
+            "prompt_text": prompt_text,
+            "parts": parts,
+            # warnings/assumptions — аддитивные поля схемы: парсер их читает
+            # мягко, а новые версии генератора получают пустые списки.
+            "warnings": [],
+            "assumptions": [],
+        },
         ensure_ascii=False,
     )
 
@@ -257,7 +483,7 @@ def _chat_answer_content(prompt: str) -> str:
     lower = prompt.lower()
     if "анализатор задач для студии промпт-инжиниринга" in lower:
         return _analyzer_answer(prompt)
-    if "генератор исходных (seed) промптов" in lower:
+    if _is_seed_prompt_request(prompt):
         return _seed_prompt_answer(prompt)
     if (
         "write a new instruction for the assistant" in lower
@@ -304,7 +530,7 @@ def _extract_auth_token(headers) -> str:
 
 class MockOpenAIHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "MockOpenAI/1.0"
+    server_version = "MockOpenAI/1.1"
 
     # -- plumbing -----------------------------------------------------------
 
@@ -351,14 +577,17 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = self._path()
+        if path == "/__mock/stats":
+            # Локальный отладочный снимок для E2E: сколько было chat-вызовов
+            # и что именно спрашивали у «модели» (последние user messages).
+            self._send_json(200, _mock_stats())
+            return
         if path == "/health" or path == "/":
-            with _STATS_LOCK:
-                stats = dict(_STATS)
             self._send_json(200, {
                 "ok": True,
                 "service": "mock-openai",
                 "host": DEFAULT_HOST,
-                "stats": stats,
+                "stats": _health_stats(),
             })
             return
         if path.endswith("/models"):
@@ -393,6 +622,8 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         if not self._auth():
             return
 
+        _record_chat_call(body)
+
         delay = max(0.0, min(2.0, _CHAT_DELAY_SECONDS))
         if delay:
             time.sleep(delay)
@@ -401,7 +632,6 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
         content = _chat_answer_content(prompt)
         model = str(body.get("model") or "")
         payload = _chat_payload(model, content, len(prompt))
-        _bump("chat_requests")
         self._send_json(200, payload)
 
     def do_OPTIONS(self) -> None:  # noqa: N802
@@ -425,7 +655,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"порт (по умолчанию {DEFAULT_PORT}; 0 — свободный)")
     parser.add_argument("--delay-ms", type=int, default=DEFAULT_DELAY_MS,
-                        help="задержка ответа /chat/completions в мс (100–200 для UI)")
+                        help="задержка ответа /chat/completions в мс (для UI 150–250)")
     parser.add_argument("--quiet", action="store_true",
                         help="не печатать строку о запросах в stderr")
     args = parser.parse_args(argv)

@@ -174,6 +174,11 @@
     newCurrentText: '',
     newCurrentVersionId: null,
     newPendingImprove: null,
+    promptChoices: [],
+    promptConnections: [],
+    promptBusy: false,
+    newSelectedVersion: null,
+    newShowDiff: false,
   };
 
   // Модели нужны только тем режимам, которые реально вызывают провайдеров.
@@ -593,6 +598,8 @@
   function onSectionShown(name) {
     if (name === 'new') {
       if (!appState.examplesLoaded) loadExamples();
+      loadPromptModelChoices();
+      mountStaticHelp();
     } else if (name === 'prompt') {
       loadTasks();
       loadLaunchChoices();
@@ -625,6 +632,7 @@
       examples.forEach((example) => {
         box.append(el('button', {
           class: 'chip chip-btn',
+          'data-testid': 'example-chip',
           type: 'button',
           text: example.title || example.id,
           title: 'Подставить пример в поле запроса',
@@ -923,20 +931,190 @@
 
 
   // ============================================================
-  // 7б. Мастер «Новый промпт» — один экран: задача → вопросы → промпт
+  // 7б. «Новый промпт»: сырьё → ИИ-модель → готовый промпт (model-first)
   // ============================================================
+
+  function promptChoiceValue(choice) {
+    return String(choice.connection_id || '') + '|' + String(choice.model_id || '');
+  }
+
+  function parsePromptChoiceValue(value) {
+    const text = String(value || '');
+    const idx = text.indexOf('|');
+    if (idx <= 0) return null;
+    return { connection_id: text.slice(0, idx), model_id: text.slice(idx + 1) };
+  }
+
+  function promptChoiceByValue(value) {
+    const target = String(value || '');
+    return (appState.promptChoices || []).find((choice) => promptChoiceValue(choice) === target) || null;
+  }
+
+  function selectedPromptChoice() {
+    const select = $('#prompt-gen-model');
+    return select ? promptChoiceByValue(select.value) : null;
+  }
+
+  function promptChoiceText(choice) {
+    const parts = [choice.model_id || '?', choice.connection_name || choice.connection_id || ''];
+    if (choice.context_window !== null && choice.context_window !== undefined) {
+      parts.push('контекст ' + formatTokenCount(choice.context_window) + ' токенов');
+    } else {
+      parts.push('контекст не сообщается');
+    }
+    if (choice.price_state === 'declared') {
+      parts.push('цена: вход ' + fmtUsd(choice.price_input_per_1m) + ' / выход ' + fmtUsd(choice.price_output_per_1m) + ' за 1 млн');
+    } else {
+      parts.push('цена не указана');
+    }
+    return parts.join(' · ');
+  }
+
+  function updatePromptModelMeta() {
+    const meta = $('#prompt-model-meta');
+    if (!meta) return;
+    const choice = selectedPromptChoice();
+    if (!choice) {
+      meta.textContent = 'Нет подключённых моделей — откройте «Модели и подключения» и добавьте модель.';
+      return;
+    }
+    const ctx = (choice.context_window !== null && choice.context_window !== undefined)
+      ? 'Контекст: ' + formatTokenCount(choice.context_window) + ' токенов'
+      : 'Контекст: не сообщается провайдером';
+    const price = choice.price_state === 'declared'
+      ? 'цена за 1 млн: вход ' + fmtUsd(choice.price_input_per_1m) + ', выход ' + fmtUsd(choice.price_output_per_1m)
+      : 'Цена не указана — при первом запуске попросим указать её один раз';
+    meta.textContent = ctx + ' · ' + price;
+  }
+
+  function updateActiveModelBadge() {
+    const badge = $('#active-model-badge');
+    if (!badge) return;
+    clear(badge);
+    const choice = selectedPromptChoice();
+    if (!choice) {
+      badge.classList.add('is-empty');
+      badge.append(el('span', { class: 'model-indicator-label', text: 'Модель не выбрана' }));
+      const link = el('button', {
+        class: 'btn btn-ghost btn-small', type: 'button', text: 'Подключить',
+        onclick: () => { window.location.hash = '#providers'; },
+      });
+      badge.append(link);
+      return;
+    }
+    badge.classList.remove('is-empty');
+    const text = 'Модель: ' + (choice.model_id || '—')
+      + (choice.connection_name ? ' · ' + choice.connection_name : '');
+    badge.append(el('span', { class: 'model-indicator-label', text: text }));
+  }
+
+  function populatePromptModelSelect(choices, preferredValue) {
+    const select = $('#prompt-gen-model');
+    if (!select) return;
+    const usable = (choices || []).filter((choice) => !choice.demo && !choiceDisabledReason(choice));
+    const previous = preferredValue || select.value;
+    clear(select);
+    if (!usable.length) {
+      select.append(el('option', { value: '', text: 'Нет доступных моделей — подключите модель' }));
+      select.disabled = true;
+      updatePromptModelMeta();
+      updateActiveModelBadge();
+      return;
+    }
+    select.disabled = false;
+    usable.forEach((choice) => {
+      select.append(el('option', { value: promptChoiceValue(choice), text: promptChoiceText(choice) }));
+    });
+    let chosenValue = '';
+    if (previous && usable.some((choice) => promptChoiceValue(choice) === previous)) {
+      chosenValue = previous;
+    } else {
+      const roleChoice = usable.find((choice) => Array.isArray(choice.roles) && choice.roles.indexOf('prompt_generator_model') !== -1);
+      const primary = usable.find((choice) => choice.is_primary === true);
+      const fallback = roleChoice || primary || usable[0];
+      chosenValue = fallback ? promptChoiceValue(fallback) : '';
+    }
+    select.value = chosenValue;
+    updatePromptModelMeta();
+    updateActiveModelBadge();
+  }
+
+  async function loadPromptModelChoices(preferredValue) {
+    const select = $('#prompt-gen-model');
+    if (select && !(appState.promptChoices || []).length) {
+      clear(select);
+      select.append(el('option', { value: '', text: 'Загружаем модели подключений…' }));
+    }
+    try {
+      const data = await api('api/launch/choices');
+      appState.promptChoices = (data && data.choices) || [];
+      populatePromptModelSelect(appState.promptChoices, preferredValue);
+    } catch (err) {
+      if (select) {
+        clear(select);
+        select.append(el('option', { value: '', text: 'Не удалось загрузить модели: ' + err.message }));
+        select.disabled = true;
+      }
+      updateActiveModelBadge();
+    }
+  }
+
+  function setGenerateBusy(busy) {
+    const btn = $('#btn-submit-task');
+    if (!btn) return;
+    btn.disabled = Boolean(busy);
+    btn.textContent = busy ? 'Создаём промпт…' : 'Создать промпт';
+    const note = $('#generate-ai-note');
+    if (note) {
+      note.textContent = busy
+        ? 'Модель пишет промпт — это может занять несколько секунд…'
+        : 'Один клик — и модель напишет готовый промпт.';
+    }
+  }
+
+  function updateNewTaskHash(taskId) {
+    const node = $('#new-task-hash');
+    if (!node) return;
+    if (!taskId) {
+      node.hidden = true;
+      node.textContent = '';
+      return;
+    }
+    node.hidden = false;
+    node.textContent = 'ID задачи: ' + taskId;
+  }
+
+  function ensureBudgetSlot() {
+    let slot = $('#new-budget-slot');
+    if (slot) return slot;
+    const results = $('#prompt-result-slot');
+    if (!results) return null;
+    slot = el('div', { id: 'new-budget-slot' });
+    results.append(slot);
+    return slot;
+  }
 
   function clearBudgetConfirm() {
     const slot = $('#new-budget-slot');
     if (slot) clear(slot);
   }
 
+  function priceSourceUrl(connectionId) {
+    const conn = (appState.promptConnections || []).find((item) => item.id === connectionId);
+    const provider = String((conn && conn.provider) || '').toLowerCase();
+    if (provider === 'mistral') return 'https' + '://docs.mistral.ai/inference/pricing';
+    if (provider === 'openrouter') return 'https' + '://openrouter.ai/models';
+    if (provider === 'openai') return 'https' + '://openai.com/api/pricing';
+    if (provider === 'deepseek') return 'https' + '://api-docs.deepseek.com/quick_start/pricing';
+    return '';
+  }
+
   function renderNewBudgetConfirm(planned, pending) {
-    const slot = $('#new-budget-slot');
+    const slot = ensureBudgetSlot();
     if (!slot) return;
     clear(slot);
     const box = el('div', { class: 'budget-confirm', 'data-testid': 'budget-confirm' });
-    box.append(el('div', { class: 'budget-title', text: 'Подтвердите запрос к модели' }));
+    box.append(el('div', { class: 'budget-title', text: 'Подтвердите платный запрос к модели' }));
     const roles = Array.isArray(planned && planned.roles) ? planned.roles : [];
     const role = roles[0] || {};
     const details = [];
@@ -945,15 +1123,13 @@
       details.push('Заявленная цена за 1 млн: вход '
         + (role.price_input === null || role.price_input === undefined ? 'неизвестна' : fmtUsd(role.price_input))
         + ', выход ' + (role.price_output === null || role.price_output === undefined ? 'неизвестна' : fmtUsd(role.price_output)));
-    } else {
-      details.push('Цена модели не указана');
     }
     details.push('Стоимость зависит от длины ответа; гарантированного жёсткого лимита нет.');
     box.append(el('div', { class: 'budget-details', text: details.join(' · ') }));
     const actions = el('div', { class: 'budget-actions' });
     const confirmBtn = el('button', {
       class: 'btn btn-primary', type: 'button',
-      'data-testid': 'budget-confirm-btn', text: 'Подтвердить и продолжить',
+      'data-testid': 'confirm-paid-btn', text: pending.kind === 'improve' ? 'Подтвердить и улучшить' : 'Подтвердить и создать',
     });
     confirmBtn.addEventListener('click', async () => {
       confirmBtn.disabled = true;
@@ -963,13 +1139,14 @@
           method: 'POST',
           body: Object.assign({}, pending.body, { confirm_paid: true, confirm_hash: pending.hash }),
         });
-        appState.newPendingImprove = null;
         clearBudgetConfirm();
-        applyImprovedPrompt(prompt);
+        if (pending.kind === 'improve') applyImprovedPrompt(prompt);
+        else handlePromptSuccess(prompt, { selection: pending.selection });
       } catch (err) {
         clearBudgetConfirm();
-        const slotAfter = $('#new-budget-slot');
-        if (slotAfter) slotAfter.append(errorBox('Не удалось получить улучшенный промпт: ' + err.message));
+        handlePromptError(err, pending);
+      } finally {
+        confirmBtn.disabled = false;
       }
     });
     actions.append(confirmBtn,
@@ -981,10 +1158,335 @@
     slot.append(box);
   }
 
+  function buildPriceEstimateText(priceIn, priceOut) {
+    const estInput = 3000;
+    const estOutput = 1000;
+    const cost = (priceIn * estInput + priceOut * estOutput) / 1000000;
+    return 'Один запрос промпта (примерно до 4 000 токенов) будет стоить ориентировочно до $'
+      + cost.toFixed(4) + ' (оценка, не точный чек)';
+  }
+
+  function renderPriceRequiredCard(errorData, pending) {
+    const modelId = String((errorData && errorData.model_id) || '');
+    const connectionId = String((errorData && errorData.connection_id) || '');
+    let host = null;
+    let keepExistingResult = false;
+    if (pending && pending.kind === 'improve' && $('#prompt-result-slot .prompt-result')) {
+      host = ensureBudgetSlot();
+      keepExistingResult = true;
+    }
+    if (!host) {
+      host = $('#prompt-result-slot');
+      if (!host) return;
+      clear(host);
+    } else if (!keepExistingResult) {
+      clear(host);
+    }
+    const card = el('div', {
+      class: 'price-required-card panel',
+      'data-testid': 'price-required-card',
+    });
+    const title = el('h4', { class: 'section-title', 'data-help-title': 'price-required-title' },
+      'Укажите цену модели ', el('code', { class: 'mono', text: modelId || '—' }),
+      ' — и ИИ сразу начнёт работу');
+    card.append(title);
+    card.append(el('p', { class: 'muted', text: 'Провайдер не сообщил цену автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели. Это защита бюджета: без цены платный вызов не выполняется.' }));
+    const priceUrl = priceSourceUrl(connectionId);
+    if (priceUrl) {
+      const link = el('p', { class: 'small' },
+        el('a', { href: priceUrl, target: '_blank', rel: 'noopener', text: 'Посмотреть прайс провайдера' }));
+      card.append(link);
+    }
+    const grid = el('div', { class: 'price-grid' });
+    const inId = 'price-in-' + uidPart(modelId);
+    const outId = 'price-out-' + uidPart(modelId);
+    const inInput = el('input', {
+      class: 'input', type: 'number', min: '0', step: '0.0001', inputmode: 'decimal',
+      id: inId, 'data-testid': 'price-input-in', placeholder: 'Например, 0.5',
+    });
+    const outInput = el('input', {
+      class: 'input', type: 'number', min: '0', step: '0.0001', inputmode: 'decimal',
+      id: outId, 'data-testid': 'price-input-out', placeholder: 'Например, 1.5',
+    });
+    grid.append(
+      el('div', { class: 'field' }, el('label', { for: inId }, 'Вход ($ за 1M токенов)'), inInput),
+      el('div', { class: 'field' }, el('label', { for: outId }, 'Выход ($ за 1M токенов)'), outInput));
+    card.append(grid);
+    const estimate = el('div', {
+      class: 'price-estimate-badge', 'data-testid': 'price-estimate',
+      text: 'Введите обе цены, чтобы увидеть оценку стоимости запроса.',
+    });
+    card.append(estimate);
+    const updateEstimate = () => {
+      const pin = parseNumericField(inInput.value);
+      const pout = parseNumericField(outInput.value);
+      if (pin.error || pout.error || pin.value === null || pout.value === null) {
+        estimate.textContent = 'Введите обе цены, чтобы увидеть оценку стоимости запроса.';
+        return;
+      }
+      estimate.textContent = buildPriceEstimateText(Math.max(0, pin.value), Math.max(0, pout.value));
+    };
+    inInput.addEventListener('input', updateEstimate);
+    outInput.addEventListener('input', updateEstimate);
+    const actions = el('div', { class: 'price-actions' });
+    const saveBtn = el('button', {
+      class: 'btn btn-primary', type: 'button',
+      'data-testid': 'save-price-and-run', text: 'Сохранить цену и запустить',
+    });
+    const cardStatus = el('p', { class: 'muted small', role: 'status', 'aria-live': 'polite' });
+    saveBtn.addEventListener('click', async () => {
+      clearBudgetConfirm();
+      const pin = parseNumericField(inInput.value);
+      const pout = parseNumericField(outInput.value);
+      if (pin.error || pout.error || pin.value === null || pout.value === null) {
+        cardStatus.textContent = pin.error || pout.error || 'Укажите обе цены (вход и выход) за 1M токенов.';
+        return;
+      }
+      if (pin.value < 0 || pout.value < 0) {
+        cardStatus.textContent = 'Цены не могут быть отрицательными.';
+        return;
+      }
+      saveBtn.disabled = true;
+      cardStatus.textContent = 'Сохраняем цену…';
+      try {
+        await api('api/connections/' + encodeURIComponent(connectionId)
+          + '/models/' + encodeURIComponent(modelId), {
+          method: 'PATCH',
+          body: { price_input_per_1m: pin.value, price_output_per_1m: pout.value },
+        });
+        cardStatus.textContent = 'Цена сохранена. Запрашиваем модель…';
+        const select = $('#prompt-gen-model');
+        await loadPromptModelChoices(select ? select.value : '');
+        await retryPromptAfterPrice(pending || { kind: 'generate', userText: '' }, modelId);
+      } catch (err) {
+        cardStatus.textContent = 'Не удалось сохранить цену: ' + err.message;
+        saveBtn.disabled = false;
+      }
+    });
+    actions.append(saveBtn);
+    card.append(actions, cardStatus);
+    host.append(card);
+    updateEstimate();
+    mountElementHelp(card, 'new-price');
+  }
+
+  async function retryPromptAfterPrice(pending, modelId) {
+    if (pending && pending.kind === 'improve') {
+      await improveNewPrompt(null, null, { autoConfirm: true });
+      return;
+    }
+    const raw = (pending && pending.userText) || ($('#request-text') ? $('#request-text').value.trim() : '');
+    await runModelPromptFromRaw(raw, { autoConfirm: true });
+  }
+
+  function handlePromptSuccess(prompt, meta) {
+    appState.newPrompt = prompt;
+    appState.newCurrentText = prompt.prompt_text || '';
+    appState.newCurrentVersionId = prompt.version_id || null;
+    appState.newSelectedVersion = null;
+    appState.newShowDiff = false;
+    if (appState.newTask && appState.newTask.task_id) {
+      appState.generated[appState.newTask.task_id] = prompt;
+    }
+    clearBudgetConfirm();
+    renderNewPromptResult();
+    if (appState.newTask && appState.newTask.task_id) loadNewVersions(appState.newTask.task_id);
+    updateNewTaskHash(appState.newTask ? appState.newTask.task_id : '');
+  }
+
+  async function postPromptWithConfirm(body, taskId, opts) {
+    const options = opts || {};
+    try {
+      const prompt = await api('api/tasks/' + encodeURIComponent(taskId) + '/prompt', {
+        method: 'POST', body,
+      });
+      return prompt;
+    } catch (err) {
+      if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
+        const planned = err.data.planned;
+        if (options.autoConfirm) {
+          return await api('api/tasks/' + encodeURIComponent(taskId) + '/prompt', {
+            method: 'POST',
+            body: Object.assign({}, body, { confirm_paid: true, confirm_hash: planned.hash }),
+          });
+        }
+        const pending = {
+          kind: options.kind || 'generate',
+          hash: planned.hash,
+          body,
+          taskId,
+          selection: options.selection || null,
+          userText: options.userText || '',
+        };
+        if (pending.kind === 'improve') appState.newPendingImprove = pending;
+        renderNewBudgetConfirm(planned, pending);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  function handlePromptError(err, pending) {
+    const data = err && err.data ? err.data : {};
+    if (data.code === 'UNKNOWN_MODEL_PRICE') {
+      renderPriceRequiredCard(data, pending || { kind: 'generate', userText: '' });
+      return;
+    }
+    if (data.code === 'NO_MODEL_SELECTED') {
+      showPromptError('Выберите подключённую модель для генерации промпта.', pending);
+      return;
+    }
+    if ((err && (err.status === 403 || err.status === 409)) && data.planned) {
+      const planned = data.planned;
+      const p = {
+        kind: (pending && pending.kind) || 'generate',
+        hash: planned.hash,
+        body: (pending && pending.body) || {},
+        taskId: (pending && pending.taskId) || (appState.newTask && appState.newTask.task_id),
+        selection: pending && pending.selection,
+        userText: pending && pending.userText,
+      };
+      renderNewBudgetConfirm(planned, p);
+      return;
+    }
+    const detail = (err && err.message) || 'Не удалось получить ответ модели.';
+    showPromptError(detail, pending);
+  }
+
+  function showPromptError(message, pending) {
+    const slot = $('#prompt-result-slot');
+    if (!slot) return;
+    if (pending && pending.kind === 'improve' && slot.querySelector('.prompt-result')) {
+      clearBudgetConfirm();
+      const host = ensureBudgetSlot();
+      if (host) {
+        host.append(errorBox('Не удалось улучшить промпт: ' + message));
+        host.append(el('div', { class: 'row-gap' },
+          el('button', {
+            class: 'btn btn-primary btn-small', type: 'button', text: 'Повторить',
+            onclick: () => improveNewPrompt(null, null, { autoConfirm: true }),
+          }),
+          el('button', {
+            class: 'btn btn-ghost btn-small', type: 'button', text: 'Выбрать другую модель',
+            onclick: () => { const sel = $('#prompt-gen-model'); if (sel) sel.focus(); },
+          })));
+      }
+      return;
+    }
+    clear(slot);
+    const card = el('div', { class: 'card panel', 'data-testid': 'prompt-error-card' },
+      el('h3', { class: 'section-title', text: 'Не удалось получить промпт от модели' }),
+      errorBox(message),
+      el('div', { class: 'row-gap' },
+        el('button', {
+          class: 'btn btn-primary btn-small', type: 'button', text: 'Повторить',
+          onclick: () => {
+            if (pending && pending.kind === 'improve') improveNewPrompt(null, null, { autoConfirm: true });
+            else runModelPromptFromRaw((pending && pending.userText) || ($('#request-text') ? $('#request-text').value.trim() : ''), {});
+          },
+        }),
+        el('button', {
+          class: 'btn btn-ghost btn-small', type: 'button', text: 'Выбрать другую модель',
+          onclick: () => { const sel = $('#prompt-gen-model'); if (sel) sel.focus(); },
+        })));
+    slot.append(card);
+    mountElementHelp(card, 'new-error-card');
+  }
+
+  async function runModelPromptFromRaw(userText, options) {
+    const opts = options || {};
+    const raw = String(userText || '').trim();
+    const errSlot = $('#new-error');
+    if (!raw) {
+      setInlineError(errSlot, 'Введите хотя бы пару слов о задаче.');
+      if ($('#request-text')) $('#request-text').focus();
+      return;
+    }
+    if (appState.promptBusy) return;
+    setInlineError(errSlot, null);
+    const mode = $('#generator-kind') ? $('#generator-kind').value : 'provider';
+    const select = $('#prompt-gen-model');
+    let choice = selectedPromptChoice();
+    if (!choice && select && select.value) {
+      const parsed = parsePromptChoiceValue(select.value);
+      if (parsed) choice = { connection_id: parsed.connection_id, model_id: parsed.model_id };
+    }
+    if (mode === 'provider' && !choice) {
+      setInlineError(errSlot, 'Выберите подключённую модель или добавьте её в разделе «Модели и подключения».');
+      return;
+    }
+    appState.promptBusy = true;
+    setGenerateBusy(true);
+    clearBudgetConfirm();
+    try {
+      const state = await api('api/tasks', {
+        method: 'POST',
+        body: {
+          raw_request: raw,
+          analysis_kind: ($('#analysis-kind') && $('#analysis-kind').value) || 'rule',
+        },
+      });
+      appState.newTask = state;
+      appState.currentTaskId = state.task_id;
+      clear($('#task-state'));
+      const taskState = $('#task-state');
+      if (taskState) taskState.hidden = true;
+      updateNewTaskHash(state.task_id);
+      if (mode === 'template') {
+        const prompt = await api('api/tasks/' + encodeURIComponent(state.task_id) + '/prompt', {
+          method: 'POST',
+          body: { generator: 'template', allow_not_ready: true },
+        });
+        handlePromptSuccess(prompt, { selection: null });
+        return;
+      }
+      const body = { generator: 'provider' };
+      const selection = { connection_id: choice.connection_id, model_id: choice.model_id };
+      body.selection = selection;
+      const pending = { kind: 'generate', userText: raw, selection: selection };
+      const prompt = await postPromptWithConfirm(body, state.task_id, {
+        autoConfirm: Boolean(opts.autoConfirm),
+        selection: selection,
+        userText: raw,
+        kind: 'generate',
+      });
+      if (prompt) handlePromptSuccess(prompt, { selection: selection });
+    } catch (err) {
+      appState.promptBusy = false;
+      const parsed = choice ? { connection_id: choice.connection_id, model_id: choice.model_id } : null;
+      handlePromptError(err, { kind: 'generate', userText: raw, selection: parsed });
+    } finally {
+      appState.promptBusy = false;
+      setGenerateBusy(false);
+    }
+  }
+
+  function extractModelFromNote(note) {
+    const m = /моделью\s+([^\s(;]+)/i.exec(String(note || ''));
+    return m ? m[1] : '';
+  }
+
+  function versionSourceInfo(version) {
+    const source = version && version.source ? String(version.source) : '';
+    if (source === 'model') {
+      let modelId = extractModelFromNote(version.note || '');
+      if (!modelId && appState.newPrompt && appState.newPrompt.version_id === version.version_id) {
+        modelId = appState.newPrompt.model_id || '';
+      }
+      return { isModel: true, isTemplate: false, modelId: modelId, text: 'ИИ' + (modelId ? ' (' + modelId + ')' : '') };
+    }
+    if (source === 'template') {
+      return { isModel: false, isTemplate: true, modelId: '', text: 'Без ИИ · шаблон' };
+    }
+    return { isModel: false, isTemplate: false, modelId: '', text: 'вручную' };
+  }
+
   function applyImprovedPrompt(prompt) {
     appState.newPrompt = prompt;
     appState.newCurrentText = prompt.prompt_text || '';
     appState.newCurrentVersionId = prompt.version_id || null;
+    appState.newSelectedVersion = null;
+    appState.newShowDiff = true;
     if (appState.newTask && appState.newTask.task_id) {
       appState.generated[appState.newTask.task_id] = prompt;
     }
@@ -992,46 +1494,52 @@
     if (appState.newTask && appState.newTask.task_id) loadNewVersions(appState.newTask.task_id);
   }
 
-  async function improveNewPrompt(btn, feedback) {
-    const task = appState.newTask;
-    const taskId = task && task.task_id;
-    if (!taskId) return;
+  async function improveNewPrompt(btn, feedback, options) {
+    const opts = options || {};
+    const taskId = appState.newTask && appState.newTask.task_id;
+    if (!taskId) {
+      setInlineError($('#new-error'), 'Сначала создайте промпт из сырья.');
+      return;
+    }
+    if (appState.promptBusy) return;
     clearBudgetConfirm();
-    feedback.textContent = 'Подбираем улучшение по основной модели…';
-    btn.disabled = true;
-    let choices = [];
-    try {
-      const data = await api('api/launch/choices');
-      choices = (data && data.choices) || [];
-    } catch (err) {
-      feedback.textContent = 'Не удалось получить список моделей: ' + err.message;
-      btn.disabled = false;
+    const choice = selectedPromptChoice();
+    if (!choice) {
+      setInlineError($('#new-error'), 'Выберите модель для улучшения промпта.');
       return;
     }
-    const usable = choices.filter((choice) => !choice.demo && !choiceDisabledReason(choice));
-    const primary = usable.find((choice) => choice.primary === true || choice.is_primary === true);
-    if (!primary) {
-      feedback.textContent = 'Основная модель не выбрана. Откройте «Модели и подключения», выберите основную модель и укажите ей цену.';
-      btn.disabled = false;
-      return;
-    }
-    const selection = { connection_id: primary.connection_id, model_id: primary.model_id };
-    const body = { generator: 'provider', selection };
+    const selection = { connection_id: choice.connection_id, model_id: choice.model_id };
+    const body = {
+      generator: 'provider',
+      selection: selection,
+      improve: true,
+      base_prompt_text: appState.newCurrentText || '',
+    };
+    appState.promptBusy = true;
+    setGenerateBusy(true);
+    if (feedback) feedback.textContent = 'Модель улучшает промпт…';
+    if (btn) btn.disabled = true;
     try {
-      const prompt = await api('api/tasks/' + encodeURIComponent(taskId) + '/prompt', { method: 'POST', body });
-      feedback.textContent = 'Улучшено: сохранена новая версия.';
-      applyImprovedPrompt(prompt);
-    } catch (err) {
-      if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
-        const planned = err.data.planned;
-        appState.newPendingImprove = { hash: planned.hash, body, taskId };
-        renderNewBudgetConfirm(planned, appState.newPendingImprove);
-        feedback.textContent = 'Нужно подтвердить платный запрос к модели.';
-        btn.disabled = false;
-      } else {
-        feedback.textContent = 'Не удалось улучшить: ' + err.message;
-        btn.disabled = false;
+      const pending = { kind: 'improve', userText: ($('#request-text') ? $('#request-text').value.trim() : ''), selection: selection, body: body, taskId: taskId };
+      const prompt = await postPromptWithConfirm(body, taskId, {
+        autoConfirm: Boolean(opts.autoConfirm),
+        kind: 'improve',
+        selection: selection,
+        userText: pending.userText,
+      });
+      if (prompt) {
+        applyImprovedPrompt(prompt);
+        const fb = document.querySelector('[data-testid="copy-feedback"]');
+        if (fb) fb.textContent = 'Улучшено: сохранена новая версия.';
       }
+    } catch (err) {
+      appState.promptBusy = false;
+      const pending = { kind: 'improve', userText: ($('#request-text') ? $('#request-text').value.trim() : ''), selection: selection, body: body, taskId: taskId };
+      handlePromptError(err, pending);
+    } finally {
+      appState.promptBusy = false;
+      setGenerateBusy(false);
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1048,10 +1556,10 @@
       });
       await loadNewVersions(taskId);
       btn.textContent = 'Сохранено';
-      feedback.textContent = 'Сохранено: версия №' + (version && version.version_number ? version.version_number : '');
+      if (feedback) feedback.textContent = 'Сохранено: версия №' + (version && version.version_number ? version.version_number : '');
       showToast('Промпт сохранён.', 'success');
     } catch (err) {
-      feedback.textContent = 'Не удалось сохранить: ' + err.message;
+      if (feedback) feedback.textContent = 'Не удалось сохранить: ' + err.message;
       btn.disabled = false;
     }
   }
@@ -1061,9 +1569,9 @@
     const ok = await copyText(text);
     if (ok) {
       btn.textContent = 'Скопировано';
-      feedback.textContent = 'Скопировано';
+      if (feedback) feedback.textContent = 'Скопировано';
       window.setTimeout(() => { btn.textContent = 'Скопировать'; }, 2000);
-    } else {
+    } else if (feedback) {
       feedback.textContent = 'Не удалось скопировать — выделите текст вручную.';
     }
   }
@@ -1073,9 +1581,12 @@
       const version = await api('api/versions/' + encodeURIComponent(versionId));
       appState.newCurrentText = version.text || '';
       appState.newCurrentVersionId = versionId;
+      appState.newSelectedVersion = version;
       const out = document.querySelector('[data-testid="prompt-output"]');
       if (out) out.textContent = appState.newCurrentText;
       renderNewVersionsList();
+      updateResultSourceBadge();
+      if (appState.newShowDiff) renderNewVersionDiff();
     } catch (err) {
       showToast('Не удалось открыть версию: ' + err.message, 'error');
     }
@@ -1092,15 +1603,18 @@
     }
     versions.forEach((version) => {
       const selected = version.version_id === appState.newCurrentVersionId;
+      const info = versionSourceInfo(version);
       const btn = el('button', {
         type: 'button',
         class: 'item-card version-card' + (selected ? ' selected' : ''),
         'data-testid': 'prompt-version',
         'data-version-id': version.version_id,
-        text: 'Версия №' + version.version_number + ' · '
-          + (VERSION_SOURCE_LABELS[version.source] || version.source || '')
-          + (version.note ? ' · ' + truncate(version.note, 60) : ''),
       });
+      btn.append(el('span', { text: 'Версия №' + version.version_number + ' · ' }));
+      btn.append(el('span', {
+        class: 'version-source-badge' + (info.isTemplate ? ' is-template' : (info.isModel ? ' is-model' : ' is-muted')),
+        text: info.text,
+      }));
       btn.addEventListener('click', () => {
         selectNewVersion(version.version_id, appState.newTask && appState.newTask.task_id);
       });
@@ -1113,9 +1627,122 @@
       const data = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions');
       appState.newVersions = (data && data.versions) || [];
       renderNewVersionsList();
+      if (appState.newShowDiff) renderNewVersionDiff();
     } catch (err) {
       appState.newVersions = [];
       renderNewVersionsList();
+    }
+  }
+
+  function currentVersionSourceBadgeInfo() {
+    if (appState.newSelectedVersion) {
+      const info = versionSourceInfo(appState.newSelectedVersion);
+      if (info.isModel || info.isTemplate || appState.newSelectedVersion.source) return info;
+    }
+    const prompt = appState.newPrompt || {};
+    const isModel = prompt.source === 'model' || prompt.version_source === 'model'
+      || prompt.model_id || String(prompt.generation_method || '').indexOf('provider:') === 0;
+    if (isModel) {
+      const modelId = prompt.model_id || (extractModelFromNote(prompt.note || '')) || '';
+      return { isModel: true, isTemplate: false, modelId: modelId, text: 'Написано моделью' + (modelId ? ' ' + modelId : ' (ИИ)') };
+    }
+    return { isTemplate: true, isModel: false, modelId: '', text: 'Без ИИ · шаблон' };
+  }
+
+  function updateResultSourceBadge() {
+    const badge = document.querySelector('[data-testid="prompt-result"] .version-source-badge');
+    if (!badge) return;
+    const info = currentVersionSourceBadgeInfo();
+    badge.className = 'version-source-badge ' + (info.isTemplate ? 'is-template' : (info.isModel ? 'is-model' : 'is-muted'));
+    badge.textContent = info.text;
+  }
+
+  function assumptionsFromPrompt(prompt) {
+    const result = [];
+    if (Array.isArray(prompt && prompt.assumptions)) {
+      prompt.assumptions.forEach((item) => {
+        if (item !== null && item !== undefined && String(item).trim()) result.push(String(item).trim());
+      });
+    }
+    const warnings = Array.isArray(prompt && prompt.warnings) ? prompt.warnings : [];
+    warnings.forEach((warning) => {
+      const text = String(warning || '').trim();
+      if (/^Допущение модели:/i.test(text)) result.push(text.replace(/^Допущение модели:\s*/i, ''));
+    });
+    return result;
+  }
+
+  function otherWarnings(prompt) {
+    const warnings = Array.isArray(prompt && prompt.warnings) ? prompt.warnings : [];
+    return warnings.filter((warning) => !/^Допущение модели:/i.test(String(warning || '').trim())).filter((w) => String(w || '').trim());
+  }
+
+  function diffLines(prevText, currText) {
+    const a = String(prevText || '').replace(/\r\n/g, '\n').split('\n');
+    const b = String(currText || '').replace(/\r\n/g, '\n').split('\n');
+    if (a.length > 220 || b.length > 220) {
+      const maxLen = Math.max(a.length, b.length);
+      const out = [];
+      for (let i = 0; i < maxLen; i += 1) {
+        if (a[i] === b[i]) out.push({ type: 'same', text: b[i] === undefined ? '' : b[i] });
+        else {
+          if (a[i] !== undefined) out.push({ type: 'del', text: a[i] });
+          if (b[i] !== undefined) out.push({ type: 'add', text: b[i] });
+        }
+      }
+      return out;
+    }
+    const n = a.length, m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { out.push({ type: 'same', text: a[i] }); i += 1; j += 1; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({ type: 'del', text: a[i] }); i += 1; }
+      else { out.push({ type: 'add', text: b[j] }); j += 1; }
+    }
+    while (i < n) { out.push({ type: 'del', text: a[i] }); i += 1; }
+    while (j < m) { out.push({ type: 'add', text: b[j] }); j += 1; }
+    return out;
+  }
+
+  async function renderNewVersionDiff() {
+    const slot = $('#new-diff-slot');
+    if (!slot) return;
+    clear(slot);
+    const versions = (appState.newVersions || []).slice().sort((x, y) => (x.version_number || 0) - (y.version_number || 0));
+    if (versions.length < 2) {
+      slot.append(el('p', { class: 'muted small', text: 'Пока нет предыдущей версии для сравнения.' }));
+      slot.hidden = false;
+      return;
+    }
+    const currentId = appState.newCurrentVersionId;
+    let current = versions.find((v) => v.version_id === currentId) || versions[versions.length - 1];
+    const idx = versions.findIndex((v) => v.version_id === current.version_id);
+    const prev = idx > 0 ? versions[idx - 1] : versions[versions.length - 2];
+    try {
+      const prevData = await api('api/versions/' + encodeURIComponent(prev.version_id));
+      const currText = appState.newCurrentText || '';
+      const prevText = prevData.text || '';
+      const lines = diffLines(prevText, currText);
+      const wrap = el('div', { class: 'diff-view' });
+      wrap.append(el('p', { class: 'muted small', text: 'Сравнение: версия №' + prev.version_number + ' → версия №' + current.version_number + ' (зелёным — добавлено, красным — удалено)' }));
+      lines.forEach((item) => {
+        const cls = item.type === 'add' ? 'diff-line diff-add' : (item.type === 'del' ? 'diff-line diff-del' : 'diff-line diff-same');
+        const lineEl = el('div', { class: cls });
+        lineEl.textContent = item.text;
+        wrap.append(lineEl);
+      });
+      slot.append(wrap);
+      slot.hidden = false;
+    } catch (err) {
+      slot.append(el('p', { class: 'muted small', text: 'Сравнение недоступно: ' + err.message }));
+      slot.hidden = false;
     }
   }
 
@@ -1126,12 +1753,32 @@
     const prompt = appState.newPrompt;
     if (!prompt) return;
     appState.newCurrentText = prompt.prompt_text || appState.newCurrentText || '';
-    const card = el('div', { class: 'prompt-result card', 'data-testid': 'prompt-result' });
-    card.append(el('h3', { text: 'Промпт готов' }));
-    card.append(el('p', { class: 'muted small', text: 'Готовый промпт можно скопировать, улучшить по основной модели или сохранить как версию.' }));
+    const card = el('div', { class: 'prompt-result panel', 'data-testid': 'prompt-result' });
+    const head = el('div', { class: 'task-head' });
+    head.append(el('h3', { class: 'section-title', text: 'Промпт готов' }));
+    const info = currentVersionSourceBadgeInfo();
+    head.append(el('span', {
+      class: 'version-source-badge ' + (info.isTemplate ? 'is-template' : (info.isModel ? 'is-model' : 'is-muted')),
+      text: info.text,
+    }));
+    card.append(head);
+    card.append(el('p', { class: 'muted small', text: 'Готовый промпт можно скопировать, улучшить моделью или сохранить как версию.' }));
     const out = el('pre', { class: 'prompt-output', 'data-testid': 'prompt-output' });
     out.textContent = appState.newCurrentText;
     card.append(out);
+    const assumptions = assumptionsFromPrompt(prompt);
+    if (assumptions.length) {
+      const det = el('details', { class: 'assumptions-details', 'data-testid': 'assumptions-details' },
+        el('summary', { text: 'Что модель предположила от себя' }),
+        el('ul', { class: 'plain-list' }, assumptions.map((item) => el('li', { text: item }))));
+      card.append(det);
+    }
+    const warnings = otherWarnings(prompt);
+    if (warnings.length) {
+      card.append(el('details', { class: 'advanced-block' },
+        el('summary', { text: 'Предупреждения' }),
+        el('ul', { class: 'plain-list' }, warnings.map((item) => el('li', { text: item })))));
+    }
     const feedback = el('span', {
       class: 'inline-status copy-feedback', 'data-testid': 'copy-feedback',
       role: 'status', 'aria-live': 'polite',
@@ -1148,182 +1795,39 @@
     copyBtn.addEventListener('click', () => copyNewPrompt(copyBtn, feedback));
     improveBtn.addEventListener('click', () => improveNewPrompt(improveBtn, feedback));
     saveBtn.addEventListener('click', () => saveNewPrompt(saveBtn, feedback));
+    const diffBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button',
+      'data-testid': 'prompt-diff-btn', text: 'Сравнить с предыдущей',
+    });
+    diffBtn.addEventListener('click', () => {
+      appState.newShowDiff = !appState.newShowDiff;
+      renderNewVersionDiff();
+    });
     card.append(el('div', { class: 'row-gap' }, copyBtn, improveBtn, saveBtn, feedback));
     card.append(el('div', { id: 'new-budget-slot' }));
     card.append(el('h4', { text: 'Версии промпта' }));
     card.append(el('div', { id: 'new-versions-list', class: 'version-list', 'data-testid': 'prompt-versions' }));
-    card.append(el('details', { class: 'advanced-block' },
+    card.append(el('div', { class: 'row-gap' }, diffBtn));
+    const diffSlot = el('div', { id: 'new-diff-slot', class: 'version-diff', 'data-testid': 'prompt-diff' });
+    diffSlot.hidden = !appState.newShowDiff;
+    card.append(diffSlot);
+    const details = el('details', { class: 'advanced-block' },
       el('summary', { text: 'Дополнительно' }),
       el('p', { class: 'mono small muted', 'data-testid': 'task-hash', text: 'ID задачи: ' + ((appState.newTask && appState.newTask.task_id) || '—') }),
-      el('p', { class: 'muted small', text: 'Способ: ' + generationMethodLabel(prompt.generation_method) })));
+      el('p', { class: 'muted small', text: 'Способ: ' + generationMethodLabel(prompt.generation_method) }));
+    card.append(details);
     slot.append(card);
     renderNewVersionsList();
+    if (appState.newShowDiff) renderNewVersionDiff();
+    mountElementHelp(card, 'new-result-card');
   }
 
   async function generateNewPrompt(taskId) {
-    const slot = $('#prompt-result-slot');
-    if (!slot) return;
-    renderLoading(slot, 'Собираем промпт…');
-    try {
-      const prompt = await api('api/tasks/' + encodeURIComponent(taskId) + '/prompt', {
-        method: 'POST', body: { generator: 'template' },
-      });
-      appState.newPrompt = prompt;
-      appState.newCurrentText = prompt.prompt_text || '';
-      appState.newCurrentVersionId = prompt.version_id || null;
-      appState.generated[taskId] = prompt;
-      renderNewPromptResult();
-      await loadNewVersions(taskId);
-    } catch (err) {
-      clear(slot);
-      slot.append(errorBox('Не удалось собрать промпт: ' + err.message));
-    }
-  }
-
-  function renderNewQuestions(root, state) {
-    clear(root);
-    const box = el('div', { class: 'card subcard', 'data-testid': 'questions-block' },
-      el('h3', { text: 'Уточняющие вопросы' }),
-      el('p', { class: 'muted small', text: 'Ответьте на вопросы обычными словами — ответы попадут в факты задачи, а не в предположения.' }));
-    const pending = new Map();
-    const list = el('div', { class: 'questions' });
-    const questions = state.questions || [];
-    questions.forEach((question, index) => {
-      const fieldId = 'new-question-input-' + index;
-      const hasOptions = Array.isArray(question.options) && question.options.length > 0;
-      const control = hasOptions
-        ? el('select', { id: fieldId, 'data-testid': 'question-input', class: 'input' },
-            el('option', { value: '', text: '— выберите вариант —' }),
-            question.options.map((option, optionIndex) => el('option', {
-              value: option,
-              text: (question.option_titles && question.option_titles[optionIndex]) || option,
-            })))
-        : el('input', { id: fieldId, 'data-testid': 'question-input', class: 'input', type: 'text', autocomplete: 'off' });
-      const noneNote = el('p', {
-        class: 'muted small', text: 'Отмечено: «Не знаю» — это поле будет пропущено.', hidden: true,
-      });
-      const card = el('div', { class: 'question-card', 'data-testid': 'question-card', 'data-question-id': question.question_id });
-      const onInput = () => {
-        if (control.value.trim() !== '') pending.set(question.question_id, { kind: 'value', value: control.value });
-        else pending.delete(question.question_id);
-        card.classList.remove('answered-none');
-        noneNote.hidden = true;
-      };
-      control.addEventListener('input', onInput);
-      control.addEventListener('change', onInput);
-      const noneBtn = el('button', { class: 'btn btn-ghost btn-small', type: 'button', text: 'Не знаю' });
-      noneBtn.addEventListener('click', () => {
-        pending.set(question.question_id, { kind: 'none' });
-        control.value = '';
-        card.classList.add('answered-none');
-        noneNote.hidden = false;
-      });
-      appendChildren(card, [
-        el('label', { for: fieldId }, el('strong', { text: 'Вопрос ' + (index + 1) + ' из ' + questions.length + '. ' }), question.text || ''),
-        el('div', { class: 'row-gap' }, question.required ? badge('Обязательный', 'warn') : badge('Необязательный', 'muted')),
-        control,
-        question.hint ? el('p', { class: 'field-hint', text: question.hint }) : null,
-        el('div', { class: 'question-actions' }, noneBtn),
-        noneNote,
-      ]);
-      list.append(card);
-    });
-    const errorSlot = el('div', { class: 'error-box', role: 'alert', hidden: true });
-    const submitBtn = el('button', {
-      class: 'btn btn-primary', type: 'button', 'data-testid': 'answers-continue-btn', text: 'Ответить и продолжить',
-    });
-    submitBtn.addEventListener('click', async () => {
-      const missing = questions.filter((question) => !pending.has(question.question_id));
-      if (missing.length) {
-        errorSlot.hidden = false;
-        errorSlot.textContent = 'Ответьте на все вопросы (осталось: ' + missing.length + ') или отметьте «Не знаю».';
-        return;
-      }
-      const answers = {};
-      pending.forEach((value, questionId) => {
-        answers[questionId] = value.kind === 'none' ? null : value.value;
-      });
-      submitBtn.disabled = true;
-      errorSlot.hidden = true;
-      try {
-        const updated = await api('api/tasks/' + encodeURIComponent(state.task_id) + '/answers', {
-          method: 'POST', body: { answers },
-        });
-        appState.newTask = updated;
-        if (updated.status === 'ready') {
-          clear(root);
-          generateNewPrompt(updated.task_id);
-        } else {
-          handleNewTaskState(updated);
-        }
-      } catch (err) {
-        submitBtn.disabled = false;
-        errorSlot.hidden = false;
-        errorSlot.textContent = err.message;
-      }
-    });
-    box.append(list, errorSlot, submitBtn);
-    root.append(box);
-  }
-
-  function handleNewTaskState(state) {
-    const root = $('#task-state');
-    if (!root) return;
-    clear(root);
-    appState.newTask = state;
-    if (!state) return;
-    if (state.status === 'analysis_failed') {
-      root.append(errorBox('Не удалось разобрать задачу: ' + (state.analysis_error || state.status_note || 'попробуйте переформулировать запрос.')));
-      return;
-    }
-    if (state.questions && state.questions.length && state.status === 'needs_clarification') {
-      renderNewQuestions(root, state);
-      return;
-    }
-    if (state.status === 'ready') {
-      generateNewPrompt(state.task_id);
-      return;
-    }
-    const info = el('div', { class: 'card subcard' },
-      el('h3', { text: 'Нужно уточнить запрос' }),
-      state.status_note ? el('p', { text: state.status_note }) : null);
-    const blockers = state.blockers || [];
-    if (blockers.length) {
-      info.append(el('ul', { class: 'plain-list' }, blockers.map((blocker) => el('li', {
-        text: fieldLabel(blocker.field) + ': ' + (blocker.description || ''),
-      }))));
-    }
-    root.append(info);
-    if (state.questions && state.questions.length) renderNewQuestions(root, state);
+    await runModelPromptFromRaw($('#request-text') ? $('#request-text').value : '', {});
   }
 
   async function submitNewTask() {
-    const raw = $('#request-text') ? $('#request-text').value.trim() : '';
-    if (!raw) {
-      setInlineError($('#new-error'), 'Опишите задачу: расскажите, какой промпт нужен, обычными словами.');
-      return;
-    }
-    setInlineError($('#new-error'), null);
-    clear($('#task-state'));
-    clear($('#prompt-result-slot'));
-    appState.newTask = null;
-    appState.newPrompt = null;
-    appState.newVersions = [];
-    appState.newCurrentText = '';
-    appState.newCurrentVersionId = null;
-    appState.newPendingImprove = null;
-    renderLoading($('#task-state'), 'Разбираем задачу…');
-    try {
-      const kind = $('#analysis-kind') ? $('#analysis-kind').value : 'rule';
-      const state = await api('api/tasks', {
-        method: 'POST', body: { raw_request: raw, analysis_kind: kind || 'rule' },
-      });
-      appState.currentTaskId = state.task_id;
-      handleNewTaskState(state);
-    } catch (err) {
-      clear($('#task-state'));
-      setInlineError($('#new-error'), err.message);
-    }
+    await runModelPromptFromRaw($('#request-text') ? $('#request-text').value : '', {});
   }
 
   // ============================================================
@@ -1461,9 +1965,10 @@
   }
 
   async function updatePromptGeneratorUi() {
-    const kind = $('#generator-kind') ? $('#generator-kind').value : 'template';
+    const kind = $('#generator-kind') ? $('#generator-kind').value : 'provider';
     const field = $('#prompt-gen-model-field');
-    if (field) field.hidden = kind !== 'provider';
+    if (field) field.hidden = false;
+    updateActiveModelBadge();
     appState.promptPendingConfirm = null;
     const plan = $('#prompt-plan-preview');
     if (plan) clear(plan);
@@ -1473,48 +1978,13 @@
     if (check) check.checked = false;
     const btn = $('#btn-generate');
     if (btn) btn.textContent = 'Сгенерировать промпт';
-    if (kind === 'provider') await renderPromptGenModels();
+    await loadPromptModelChoices();
   }
 
   async function renderPromptGenModels() {
     const select = $('#prompt-gen-model');
-    if (!select) return;
-    const previous = select.value;
-    clear(select);
-    select.append(el('option', { value: '', text: 'Загружаем модели подключений…' }));
-    const hint = $('#prompt-gen-model-hint');
-    if (!appState.liveCallsEnabled) {
-      if (hint) hint.textContent = 'Живые вызовы отключены: модельная генерация недоступна, пока облачный режим выключен (запуск без --enable-live). Шаблонная генерация работает без сети.';
-    } else if (hint) {
-      hint.textContent = 'Модельная генерация — один платный запрос к выбранному провайдеру: при объявленной цене выше нуля потребуется подтвердить план запроса, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.';
-    }
-    let choices = [];
-    try {
-      const data = await api('api/launch/choices');
-      choices = (data && data.choices) || [];
-    } catch (err) {
-      clear(select);
-      select.append(el('option', { value: '', text: 'Не удалось загрузить модели: ' + err.message }));
-      return;
-    }
-    clear(select);
-    select.append(el('option', { value: '', text: '— выберите подключение и модель —' }));
-    const realChoices = choices.filter((choice) => !choice.demo);
-    realChoices.forEach((choice) => {
-      const reason = choiceDisabledReason(choice);
-      const option = el('option', { value: choiceValue(choice), text: choiceLabel(choice) });
-      if (reason) option.disabled = true;
-      select.append(option);
-    });
-    if (previous) {
-      select.value = previous;
-    } else {
-      // Основная модель, сохранённая через «Сохранить и использовать»,
-      // подставляется автоматически — ручное назначение ролей не нужно.
-      // Другая модель, тем более платная, автоматически не выбирается.
-      const primary = realChoices.find((choice) => choice.is_primary && !choiceDisabledReason(choice));
-      if (primary) select.value = choiceValue(primary);
-    }
+    const previous = select ? select.value : '';
+    await loadPromptModelChoices(previous);
   }
 
   async function generatePrompt() {
@@ -2791,6 +3261,7 @@
     try {
       const providersData = await api('api/providers');
       const connectionsData = await api('api/connections');
+      appState.promptConnections = connectionsData.connections || [];
       const providers = providersData.providers || [];
       appState.providers = {};
       providers.forEach((provider) => { appState.providers[provider.name] = provider; });
@@ -2806,6 +3277,7 @@
         }
       }));
       renderConnections($('#connections-list'), connections);
+      await loadPromptModelChoices();
     } catch (err) {
       clear($('#providers-catalog'));
       $('#providers-catalog').append(errorBox(err.message));
@@ -4683,6 +5155,278 @@
     hint.hidden = !choice;
   }
 
+
+  // ============================================================
+  // 12б. Подсказки «?» и скрытые инструкции во всех разделах
+  // ============================================================
+
+  const SECTION_HELP = {
+    sectionNew: {
+      tip: 'Экран «Новый промпт»: вставьте сырой текст задачи, выберите модель и нажмите одну кнопку — модель сама напишет готовый промпт без обязательных вопросов.',
+      steps: [
+        'Вставьте сырой текст задачи или черновик в большое поле слева.',
+        'Проверьте модель, которая пишет промпт: по умолчанию выбрана ваша основная модель.',
+        'Нажмите «Создать промпт» — результат появится справа на этом же экране.',
+        'При желании нажмите «Улучшить» для новой версии или «Сохранить».',
+      ],
+    },
+    newInput: {
+      tip: 'Поле сырья: пишите обычными словами или вставляйте любой черновик. Модель сама додумает аудиторию, тон, формат и длину промпта.',
+      steps: [
+        'Опишите задачу или вставьте черновик — это может быть пара предложений.',
+        'Можно нажать пример ниже поля и отредактировать текст под себя.',
+        'Обязательных вопросов и анкеты не будет.',
+      ],
+    },
+    newEmpty: {
+      tip: 'Здесь справа появится готовый промпт от выбранной модели: его можно скопировать, улучшить и сохранить как версию.',
+      steps: [
+        'Заполните поле слева и выберите модель.',
+        'Нажмите «Создать промпт» — результат займёт это место.',
+        'Если у модели не указана цена, приложение попросит ввести её один раз.',
+      ],
+    },
+    modelLabel: {
+      tip: 'Модель, которая пишет промпт: эта нейросеть напишет и улучшит ваш промпт. Запрос уходит провайдеру, поэтому с вашего ключа списывается оплата за токены.',
+      steps: [
+        'В списке показаны только реальные модели ваших подключений.',
+        'По умолчанию выбирается основная модель или модель с ролью генерации промптов.',
+        'Выбранная модель видна в шапке приложения на всех вкладках.',
+      ],
+    },
+    requestLabel: {
+      tip: 'Подсказка к полю задачи: опишите цель и суть своими словами, а детали оформления модель определит разумно сама.',
+      steps: [
+        'Пишите так, как объяснили бы задачу коллеге.',
+        'Чем больше конкретики про продукт, тем точнее будет готовый промпт.',
+      ],
+    },
+    sectionPrompt: {
+      tip: 'Раздел «Эксперименты» нужен для запуска QUICK, PRO и DEEP по сохранённым версиям промпта и просмотра плана бюджета.',
+      steps: [
+        'Здесь выбирается задача из истории и способ генерации для повторного прогона.',
+        'Режимы PRO и DEEP используют модели рефлексии и оценки с подтверждением плана.',
+        'Основной сценарий создания промпта находится на вкладке «Новый промпт».',
+      ],
+    },
+    promptTaskCard: {
+      tip: 'Карточка выбора задачи из истории: нужна для повторной генерации или экспериментальной оптимизации уже подготовленной задачи.',
+      steps: [
+        'Выберите задачу в списке или обновите список задач.',
+        'Новая задача создаётся на вкладке «Новый промпт».',
+      ],
+    },
+    promptSeedCard: {
+      tip: 'Карточка исходного seed-промпта: здесь можно повторно сгенерировать промпт для выбранной задачи через модель или офлайн-шаблон.',
+      steps: [
+        'Выберите задачу и нажмите «Сгенерировать промпт».',
+        'Каждая генерация сохраняется как отдельная версия в истории.',
+      ],
+    },
+    promptExperimentCard: {
+      tip: 'Карточка эксперимента: предварительная оценка бюджета, выбор моделей по ролям, запуск и остановка длительного прогона GEPA.',
+      steps: [
+        'Покажите оценку бюджета перед запуском.',
+        'Выберите модель для каждой роли режима и подтвердите план.',
+        'Реальный расход зависит от провайдера; гарантированного жёсткого лимита нет.',
+      ],
+    },
+    promptVersionsCard: {
+      tip: 'Версии промпта: каждое сохранение и улучшение создаёт новую версию, старые не затираются и доступны для сравнения и восстановления.',
+      steps: [
+        'Выберите версию в списке, чтобы открыть её текст в редакторе.',
+        'Сравните две версии или восстановите старую как новую.',
+        'Экспортируйте выбранную версию в txt, md или json.',
+      ],
+    },
+    historySection: {
+      tip: 'История хранит задачи, запуски экспериментов и версии промптов на сервере студии; данные доступны после перезапуска приложения.',
+      steps: [
+        'Фильтруйте запуски по задаче.',
+        'Откройте задачу, чтобы посмотреть её факты и предположения.',
+        'Повторите запуск из истории при необходимости.',
+      ],
+    },
+    historyTasksCol: {
+      tip: 'Колонка задач в истории: здесь хранятся исходные запросы, статусы подготовки и снимки TaskSpec с фактами и предположениями.',
+      steps: [
+        'Нажмите на задачу, чтобы открыть подробности.',
+        'Незавершённые сессии можно продолжить после перезапуска.',
+      ],
+    },
+    historyRunsCol: {
+      tip: 'Колонка запусков экспериментов: статусы QUICK, PRO, DEEP, оценки, экспорт результатов и повторные запуски по версиям промпта.',
+      steps: [
+        'Выберите запуск, чтобы увидеть его шаги и результат.',
+        'Экспорт доступен в форматах md, json и txt.',
+      ],
+    },
+    providersSection: {
+      tip: 'Раздел «Модели и подключения»: одно подключение — одна карточка. Ключи хранятся в защищённом хранилище и не показываются в интерфейсе.',
+      steps: [
+        'Вставьте Base URL и API-ключ в форму нового подключения.',
+        'Нажмите проверку — список моделей подгрузится автоматически.',
+        'Отметьте нужные модели и выберите одну основную через radio.',
+        'Нажмите «Сохранить» — карточка загорится зелёным на этом же месте.',
+      ],
+    },
+    providersFormLabel: {
+      tip: 'Поле Base URL нового подключения: укажите адрес API провайдера, например официальный адрес Mistral или вашего шлюза.',
+      steps: [
+        'Для известного провайдера адрес можно подставить из каталога.',
+        'Ключ уходит только на введённый Base URL.',
+      ],
+    },
+    providersKeyLabel: {
+      tip: 'Поле API-ключа нового подключения: ключ передаётся на сервер один раз и сохраняется только в защищённом хранилище приложения.',
+      steps: [
+        'В интерфейсе после сохранения показывается только маска ключа.',
+        'При редактировании карточки пустое поле ключа означает «не менять ключ».',
+      ],
+    },
+    providersProviderLabel: {
+      tip: 'Поле выбора провайдера из каталога: помогает автоматически подставить известные Base URL, тип авторизации и заголовки.',
+      steps: [
+        'Можно ничего не выбирать и ввести только Base URL и ключ вручную.',
+        'Для своего шлюза выберите вариант custom.',
+      ],
+    },
+    catalogTitle: {
+      tip: 'Каталог провайдеров: зелёный статус «Подключено» означает, что у вас уже есть сохранённое подключение этого провайдера.',
+      steps: [
+        'У подключённого провайдера кнопка «Настроить» открывает редактор существующей карточки.',
+        'У неподключённого кнопка «Подключить» заполняет форму нового подключения.',
+      ],
+    },
+    connectionsTitle: {
+      tip: 'Ваши подключения: каждая карточка показывает подключённую модель, контекст, цену, роли и позволяет редактировать настройки прямо на месте.',
+      steps: [
+        'Нажмите «Изменить» внутри карточки, чтобы поменять модель или цену.',
+        'Ключ можно не вводить заново — он уже сохранён на сервере.',
+      ],
+    },
+    sectionChains: {
+      tip: 'Раздел «Цепочки»: последовательность шагов, где результат предыдущего шага передаётся следующему как данные.',
+      steps: [
+        'Создайте цепочку по задаче или пустую.',
+        'Проверьте ссылки и циклы перед запуском.',
+        'Запускайте шаги явно и при необходимости продолжайте с выполненных.',
+      ],
+    },
+    chainsCreateCard: {
+      tip: 'Карточка создания цепочки: шаблонная декомпозиция по категории задачи или пустой список шагов, который вы заполните сами.',
+      steps: [
+        'Выберите задачу и нажмите «Создать по задаче» или «Пустая цепочка».',
+        'Создание цепочки не запускает модели.',
+      ],
+    },
+    chainsListCard: {
+      tip: 'Карточка моих цепочек: список сохранённых цепочек с возможностью открыть, отредактировать, проверить и удалить.',
+      steps: [
+        'Нажмите на цепочку, чтобы открыть редактор шагов.',
+        'Шаги можно сохранять и проверять без вызова моделей.',
+      ],
+    },
+    chainsRunCard: {
+      tip: 'Карточка запуска цепочки: выбор модели для шагов, бюджет, подтверждение плана и прогресс выполнения по шагам.',
+      steps: [
+        'Выберите модель шага и лимиты вызовов и стоимости.',
+        'Подтвердите план запуска при платных моделях.',
+        'Следите за прогрессом и при необходимости остановите цепочку.',
+      ],
+    },
+  };
+
+  function mountTipAfter(element, tipText, key) {
+    if (!element || !tipText || !window.GepaHelp) return;
+    const marker = 'tip:' + key;
+    if (element.getAttribute('data-tip-mounted') === marker) return;
+    element.setAttribute('data-tip-mounted', marker);
+    const tag = element.tagName ? element.tagName.toLowerCase() : '';
+    const btn = GepaHelp.tipButton(tipText, 'Подсказка: ' + key);
+    if (tag === 'label') {
+      if (element.parentNode) element.parentNode.insertBefore(btn, element.nextSibling);
+      else element.append(btn);
+    } else {
+      element.append(btn);
+    }
+  }
+
+  function mountElementHelp(container, key) {
+    if (!container || !window.GepaHelp) return;
+    if (key === 'new-price') {
+      const heading = container.querySelector('h4, h3, .section-title');
+      mountTipAfter(heading, 'Цена модели нужна для защиты бюджета: провайдер не сообщил её автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели.', 'price-required');
+      const guide = GepaHelp.guideBlock([
+        'Введите цену входа и выхода за 1 миллион токенов из прайса провайдера.',
+        'Посмотрите ориентировочную оценку стоимости одного запроса.',
+        'Нажмите «Сохранить цену и запустить» — цена сохранится, и модель сразу напишет промпт.',
+      ]);
+      if (!container.querySelector('details.section-guide') && heading && heading.parentNode) {
+        heading.parentNode.insertBefore(guide, heading.nextSibling);
+      }
+      return;
+    }
+    if (key === 'new-result-card') {
+      GepaHelp.attachSection(container, {
+        id: 'new-result-card',
+        tip: 'Готовый промпт от модели: скопируйте его, попросите модель улучшить или сохраните как версию; старые версии не затираются.',
+        steps: [
+          'Проверьте текст промпта и при необходимости нажмите «Улучшить».',
+          'Сравните версии построчно и выберите подходящую.',
+          'Скопируйте результат или сохраните его как новую версию.',
+        ],
+      });
+      return;
+    }
+    if (key === 'new-error-card') {
+      mountTipAfter(container.querySelector('.section-title'), 'Сообщение об ошибке: текст задачи сохранён в поле слева. Нажмите «Повторить» или выберите другую модель — тихого перехода на шаблон не происходит.', 'error-card');
+    }
+  }
+
+  function mountStaticHelp() {
+    if (!window.GepaHelp) return;
+    const targets = [
+      ['#section-new', SECTION_HELP.sectionNew],
+      ['#new-prompt-card', SECTION_HELP.newInput],
+      ['#prompt-empty-state', SECTION_HELP.newEmpty],
+      ['#section-prompt', SECTION_HELP.sectionPrompt],
+      ['#versions-card', SECTION_HELP.promptVersionsCard],
+      ['#section-history', SECTION_HELP.historySection],
+      ['#section-providers', SECTION_HELP.providersSection],
+      ['#section-chains', SECTION_HELP.sectionChains],
+    ];
+    targets.forEach((pair) => {
+      const el = document.querySelector(pair[0]);
+      if (!el) return;
+      if (el.getAttribute('data-static-help-mounted') === '1') return;
+      el.setAttribute('data-static-help-mounted', '1');
+      GepaHelp.attachSection(el, pair[1]);
+    });
+    // Карточки внутри «Эксперименты», «История», «Цепочки» — по порядку.
+    const promptCards = document.querySelectorAll('#section-prompt > .card');
+    if (promptCards[0]) GepaHelp.attachSection(promptCards[0], Object.assign({ id: 'prompt-task' }, SECTION_HELP.promptTaskCard));
+    if (promptCards[1]) GepaHelp.attachSection(promptCards[1], Object.assign({ id: 'prompt-seed' }, SECTION_HELP.promptSeedCard));
+    if (promptCards[2]) GepaHelp.attachSection(promptCards[2], Object.assign({ id: 'prompt-exp' }, SECTION_HELP.promptExperimentCard));
+    const histCols = document.querySelectorAll('#section-history .history-columns > div');
+    if (histCols[0]) GepaHelp.attachSection(histCols[0], Object.assign({ id: 'history-tasks' }, SECTION_HELP.historyTasksCol));
+    if (histCols[1]) GepaHelp.attachSection(histCols[1], Object.assign({ id: 'history-runs' }, SECTION_HELP.historyRunsCol));
+    const chainCards = document.querySelectorAll('#section-chains > .card');
+    if (chainCards[0]) GepaHelp.attachSection(chainCards[0], Object.assign({ id: 'chains-create' }, SECTION_HELP.chainsCreateCard));
+    if (chainCards[1]) GepaHelp.attachSection(chainCards[1], Object.assign({ id: 'chains-list' }, SECTION_HELP.chainsListCard));
+    if (chainCards[2]) GepaHelp.attachSection(chainCards[2], Object.assign({ id: 'chains-run' }, SECTION_HELP.chainsRunCard));
+
+    // Кнопки «?» у ключевых подписей и заголовков (уникальные тексты).
+    mountTipAfter($('#request-text-label'), SECTION_HELP.requestLabel.tip, 'request-label');
+    mountTipAfter(document.querySelector('label[for="prompt-gen-model"]'), SECTION_HELP.modelLabel.tip, 'model-label');
+    mountTipAfter(document.querySelector('label[for="conn-base-url"]'), SECTION_HELP.providersFormLabel.tip, 'base-url-label');
+    mountTipAfter(document.querySelector('label[for="conn-api-key"]'), SECTION_HELP.providersKeyLabel.tip, 'api-key-label');
+    mountTipAfter(document.querySelector('label[for="conn-provider"]'), SECTION_HELP.providersProviderLabel.tip, 'provider-label');
+    const providerTitles = document.querySelectorAll('#section-providers .block-title');
+    if (providerTitles[0]) mountTipAfter(providerTitles[0], SECTION_HELP.catalogTitle.tip, 'catalog-title');
+    if (providerTitles[1]) mountTipAfter(providerTitles[1], SECTION_HELP.connectionsTitle.tip, 'connections-title');
+  }
+
   // ============================================================
   // 13. Auth gate, global state, demo/live banners, init
   // ============================================================
@@ -4735,6 +5479,8 @@
     renderActiveRunNote();
     updateLaunchState();
     updateProvidersLiveNote();
+    updatePromptModelMeta();
+    updateActiveModelBadge();
   }
 
   function renderActiveRunNote() {
@@ -4824,6 +5570,8 @@
     const promptModelSelect = $('#prompt-gen-model');
     if (promptModelSelect) {
       promptModelSelect.addEventListener('change', () => {
+        updatePromptModelMeta();
+        updateActiveModelBadge();
         const check = $('#prompt-confirm-paid');
         if (check) check.checked = false;
         appState.promptPendingConfirm = null;
@@ -4881,6 +5629,8 @@
       window.addEventListener('hashchange', () => showSection(currentSectionName()));
       showSection(currentSectionName());
       loadLaunchChoices();
+      mountStaticHelp();
+      loadPromptModelChoices();
       api('api/state').then((state) => {
         applyAppState(state);
       }).catch((err) => {

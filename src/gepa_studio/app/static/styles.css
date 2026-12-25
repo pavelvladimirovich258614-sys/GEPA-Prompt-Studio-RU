@@ -26,7 +26,7 @@
   --border-strong: #3d4759;
   --text: #e7eaf2;
   --text-muted: #a6b0c4;
-  --text-subtle: #7f899e;
+  --text-subtle: #8b95aa;
 
   /* Акцент (фирменный фиолетовый GEPA: #8b5cf6 / #7c3aed / #5b21b6) */
   --accent: #7c3aed;
@@ -84,8 +84,15 @@
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
+  --radius-panel: 12px;
+  --radius-tooltip: 8px;
+  --panel-pad: 22px;
   --radius-pill: 999px;
   --radius: var(--radius-md);
+
+  /* Слои */
+  --z-tooltip: 10000;
+  --z-header: 30;
 
   /* Тени */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
@@ -134,7 +141,7 @@
   --border-strong: #c7cce0;
   --text: #1c2130;
   --text-muted: #57607a;
-  --text-subtle: #7a8398;
+  --text-subtle: #656e83;
 
   --accent: #7c3aed;
   --accent-hover: #6d28d9;
@@ -288,7 +295,7 @@ input[type="radio"] {
    ============================================================ */
 
 .container {
-  max-width: 1080px;
+  max-width: 1120px;
   margin: 0 auto;
   padding: 0 var(--sp-4);
 }
@@ -568,8 +575,8 @@ main.container {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: var(--sp-4);
+  border-radius: var(--radius-panel);
+  padding: 18px 20px;
   margin: 0 0 var(--sp-4);
   box-shadow: var(--shadow-md);
 }
@@ -654,7 +661,8 @@ main.container {
   width: 100%;
   max-width: 100%;
   min-width: 0;
-  padding: 9px 11px;
+  min-height: 40px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   font: inherit;
@@ -695,9 +703,24 @@ main.container {
 }
 
 textarea.input {
-  min-height: 110px;
+  min-height: 96px;
   resize: vertical;
-  line-height: 1.5;
+  line-height: 1.55;
+}
+
+/* Основные текстовые поля (сырьё задачи, редактор версии) — просторнее. */
+textarea.input[rows="5"],
+textarea.input[rows="6"],
+textarea.input[rows="8"],
+#request-text,
+#version-editor {
+  min-height: 160px;
+}
+
+/* Короткие служебные поля (заголовки/доп. параметры) не раздуваем. */
+textarea.input[rows="2"],
+textarea.input[rows="3"] {
+  min-height: 64px;
 }
 
 select.input {
@@ -829,7 +852,8 @@ select.input {
   align-items: center;
   justify-content: center;
   gap: var(--sp-2);
-  padding: 9px 16px;
+  min-height: 38px;
+  padding: 8px 16px;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   font: inherit;
@@ -870,6 +894,7 @@ select.input {
 .btn-primary:focus-visible {
   outline: 2px solid var(--accent-text);
   outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-glow);
 }
 
 .btn-ghost {
@@ -896,7 +921,8 @@ select.input {
 }
 
 .btn-small {
-  padding: 5px 11px;
+  min-height: 36px;
+  padding: 5px 12px;
   font-size: var(--text-sm);
   border-radius: var(--radius-sm);
 }
@@ -1967,6 +1993,7 @@ select.input {
 
 .model-row-prices .input {
   width: 92px;
+  min-height: 0;
   padding: 5px 8px;
   font-size: var(--text-sm);
   border-radius: var(--radius-sm);
@@ -2418,5 +2445,591 @@ select.input {
   .wizard-steps {
     grid-template-columns: 1fr;
     gap: 6px;
+  }
+}
+
+/* ============================================================
+   20. Полиш: рабочая область промпта, модель, подсказки
+   ============================================================ */
+
+/* --- Рабочая область «промпт + результат» --- */
+.prompt-workspace {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  align-items: start;
+  margin: var(--sp-3) 0 var(--sp-4);
+  min-width: 0;
+}
+
+.prompt-workspace > * {
+  min-width: 0;
+}
+
+.prompt-workspace > .panel,
+.prompt-workspace > .prompt-pane,
+.prompt-workspace > .prompt-result {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+@media (min-width: 1100px) {
+  .prompt-workspace {
+    grid-template-columns: minmax(340px, 5fr) minmax(0, 7fr);
+    gap: 24px;
+  }
+}
+
+/* Единая геометрия панелей/карточек рабочей области: 1px, 12px, 20–24px. */
+.panel,
+.prompt-pane,
+.prompt-result,
+.card-inline-editor {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--panel-pad);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+
+/* Вложенные блоки чуть отличаются тоном поверхности, но той же геометрией. */
+.prompt-result,
+.card-inline-editor {
+  background: var(--surface-2);
+}
+
+.panel > :first-child,
+.prompt-pane > :first-child,
+.prompt-result > :first-child,
+.card-inline-editor > :first-child {
+  margin-top: 0;
+}
+
+.panel > :last-child,
+.prompt-pane > :last-child,
+.prompt-result > :last-child,
+.card-inline-editor > :last-child {
+  margin-bottom: 0;
+}
+
+/* Заголовок раздела с кнопкой «?» (если разметка оборачивает в .section-head). */
+.section-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.section-head h2,
+.section-head h3,
+.section-title {
+  margin: 0;
+}
+
+.app-section h2 .help-tip,
+.app-section h3 .help-tip,
+.section-title .help-tip,
+[data-help-title] .help-tip {
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+/* --- Кнопка «?» --- */
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin: 0 0 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  vertical-align: middle;
+  transition: background var(--transition), border-color var(--transition), color var(--transition), box-shadow var(--transition);
+}
+
+/* Расширенная зона нажатия вокруг кружка (визуально остаётся 24px). */
+.help-tip::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+}
+
+.help-tip:hover,
+.help-tip:focus-visible,
+.help-tip[data-help-open="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.help-tip:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+/* --- Общий попап подсказки (портал в body, не обрезается карточками) --- */
+.tooltip-popover {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--z-tooltip);
+  width: max-content;
+  max-width: 300px;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-tooltip);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  box-shadow: var(--shadow-lg);
+  pointer-events: auto;
+}
+
+/* --- Свёрнутая инструкция раздела --- */
+.section-guide {
+  margin: 10px 0 14px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  overflow: hidden;
+}
+
+.section-guide > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  list-style-position: inside;
+  transition: color var(--transition), background var(--transition);
+}
+
+.section-guide > summary:hover {
+  color: var(--accent-text);
+  background: var(--surface-hover);
+}
+
+.section-guide > summary:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+  border-radius: 10px;
+}
+
+.section-guide[open] > summary {
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.section-guide > ol {
+  margin: 0;
+  padding: 10px 14px 12px 32px;
+  display: grid;
+  gap: 6px;
+  color: var(--text);
+}
+
+.section-guide > ol > li {
+  padding-left: 2px;
+  overflow-wrap: anywhere;
+}
+
+.section-guide > ol > li::marker {
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+/* --- Пилюля активной модели в шапке --- */
+.model-indicator {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+
+.model-indicator::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 3px var(--success-glow);
+}
+
+.model-indicator.is-empty,
+.model-indicator.is-missing,
+.model-indicator.is-none,
+.model-indicator.is-disconnected,
+.model-indicator[data-state="empty"],
+.model-indicator[data-state="missing"] {
+  color: var(--text-muted);
+  border-style: dashed;
+}
+
+.model-indicator.is-empty::before,
+.model-indicator.is-missing::before,
+.model-indicator.is-none::before,
+.model-indicator.is-disconnected::before,
+.model-indicator[data-state="empty"]::before,
+.model-indicator[data-state="missing"]::before {
+  background: var(--text-subtle);
+  box-shadow: none;
+}
+
+.model-indicator .model-id,
+.model-indicator .model-name,
+.model-indicator code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.model-indicator .btn,
+.model-indicator .btn-small {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 12px;
+}
+
+/* --- Полоса активной модели в карточке промпта --- */
+.active-model-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 var(--sp-3);
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13.5px;
+  min-width: 0;
+}
+
+.active-model-bar .model-indicator {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.active-model-bar.is-missing,
+.active-model-bar.is-empty {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.active-model-bar .btn,
+.active-model-bar .btn-small {
+  min-height: 30px;
+}
+
+.active-model-bar .muted {
+  color: var(--text-muted);
+}
+
+/* --- Источник версии промпта: модель / шаблон --- */
+.version-source-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 10px;
+  border: 1px solid var(--success-border);
+  border-radius: var(--radius-pill);
+  background: var(--success-bg);
+  color: var(--success);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+
+.version-source-badge.is-model {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.version-source-badge.is-template,
+.version-source-badge[data-source="template"],
+.version-source-badge[data-kind="template"] {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.version-source-badge.is-unknown,
+.version-source-badge.is-muted {
+  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+/* --- Допущения модели (свёрнуто) --- */
+.assumptions-details {
+  margin: var(--sp-3) 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--text-sm);
+  overflow: hidden;
+}
+
+.assumptions-details > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  list-style-position: inside;
+  transition: color var(--transition), background var(--transition);
+}
+
+.assumptions-details > summary:hover {
+  color: var(--accent-text);
+  background: var(--surface-hover);
+}
+
+.assumptions-details > summary:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+  border-radius: 10px;
+}
+
+.assumptions-details[open] > summary {
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.assumptions-details > ul,
+.assumptions-details > ol {
+  margin: 0;
+  padding: 10px 14px 12px 30px;
+  display: grid;
+  gap: 6px;
+}
+
+.assumptions-details > ul > li,
+.assumptions-details > ol > li,
+.assumptions-details > p {
+  overflow-wrap: anywhere;
+}
+
+.assumptions-details > p {
+  margin: 10px 12px;
+}
+
+/* --- Карточка обязательного ввода цены --- */
+.price-required-card {
+  display: grid;
+  gap: 12px;
+  margin: var(--sp-3) 0;
+  padding: 16px 18px;
+  border: 1px solid var(--warning-border);
+  border-left: 4px solid var(--warning-solid);
+  border-radius: var(--radius-panel);
+  background: var(--warning-bg);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+
+.price-required-card h3,
+.price-required-card h4 {
+  margin: 0;
+  font-size: var(--text-lg);
+  color: var(--text);
+}
+
+.price-required-card p {
+  margin: 0;
+  color: var(--text);
+}
+
+.price-required-card .muted,
+.price-required-card .price-reason {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.price-required-card .field {
+  margin: 0;
+}
+
+.price-required-card .price-grid,
+.price-required-card .price-fields,
+.price-required-card .form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.price-required-card .price-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.price-required-card .price-estimate,
+.price-required-card .price-estimate-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.price-required-card .price-estimate.is-danger,
+.price-required-card .price-estimate-badge.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.price-required-card .price-estimate strong,
+.price-required-card .price-estimate-badge strong {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Построчный diff: мягкие зелёный/красный и знаки +/− --- */
+.diff-block {
+  line-height: 1.55;
+}
+
+.diff-line {
+  display: block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border-left: 2px solid transparent;
+}
+
+.diff-line::before {
+  content: " ";
+  display: inline-block;
+  width: 1.4ch;
+  margin-right: 4px;
+  text-align: center;
+  font-weight: 700;
+  color: var(--text-subtle);
+  user-select: none;
+}
+
+.diff-line.diff-add,
+.diff-line.diff-added {
+  background: var(--success-bg);
+  color: var(--success);
+  border-left-color: var(--success-solid);
+}
+
+.diff-line.diff-add::before,
+.diff-line.diff-added::before {
+  content: "+";
+  color: var(--success);
+}
+
+.diff-line.diff-del,
+.diff-line.diff-removed {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-left-color: var(--danger-solid);
+}
+
+.diff-line.diff-del::before,
+.diff-line.diff-removed::before {
+  content: "−";
+  color: var(--danger);
+}
+
+/* --- Адаптив нового блока --- */
+@media (max-width: 720px) {
+  .price-required-card .form-grid {
+    gap: 10px;
+  }
+}
+
+@media (max-width: 520px) {
+  .panel,
+  .prompt-pane,
+  .prompt-result,
+  .card-inline-editor {
+    padding: 14px;
+  }
+
+  .price-required-card {
+    padding: 14px;
+  }
+
+  .section-guide > ol {
+    padding-left: 24px;
+  }
+}
+
+@media (max-width: 420px) {
+  .price-required-card .price-grid,
+  .price-required-card .price-fields,
+  .price-required-card .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .active-model-bar {
+    padding: 10px 12px;
   }
 }

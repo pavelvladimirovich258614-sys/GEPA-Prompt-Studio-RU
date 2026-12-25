@@ -1195,7 +1195,7 @@ async function answerQuestions(page, answerText) {
 }
 
 async function scenario7(browser) {
-  const id = 'S7', name = 'Экран «Новый промпт»: анализ → вопросы → промпт → копия/улучшение/сохранение';
+  const id = 'S7', name = 'Экран «Новый промпт»: сырьё → модель → готовый промпт без анкеты';
   try {
     const passes = [
       { theme: 'light', width: 1280, primary: true },
@@ -1231,16 +1231,22 @@ async function scenario7(browser) {
           assert(formState.value === '', 'поле запроса должно быть пустым, value=' + JSON.stringify(formState.value));
           assert(formState.placeholder.trim().length > 20, 'в placeholder нет примера запроса');
           if (adv.ok === false) {
-            if (!adv.inDetails) { skipOrFail(id, name, 'поле «Вид анализа» не в свёрнутом «Дополнительно» (новый экран не интегрирован)'); return; }
+            if (!adv.inDetails) { skipOrFail(id, name, 'поле «Вид анализа» не в свёрнутом «Дополнительно»'); return; }
             throw new Error('«Вид анализа» виден на экране, должен быть скрыт в свёрнутом «Дополнительно»');
           }
-          if (adv.ok === null) { skipOrFail(id, name, 'нет свёрнутого блока «Дополнительно» с полем «Вид анализа» (data-testid=advanced-details/analysis-kind)'); return; }
+          if (adv.ok === null) { skipOrFail(id, name, 'нет свёрнутого блока «Дополнительно» с полем «Вид анализа»'); return; }
+          const modelSel = page.locator('[data-testid="prompt-model-select"], #prompt-gen-model').first();
+          assert(await modelSel.count() && await modelSel.isVisible(), 'селектор модели не виден на экране «Новый промпт»');
+          const genBtn = page.locator('[data-testid="generate-ai-btn"], #btn-submit-task').first();
+          assert(await genBtn.count() && await genBtn.isVisible(), 'главная кнопка «Создать промпт» не видна');
+          const chip = page.locator('[data-testid="example-chip"], #examples-list button').first();
+          assert(await chip.count() && await chip.isVisible(), 'чипсы примеров не видны под полем');
         }
         await shot(page, 'master-prompt-empty-' + pass.theme + '-' + pass.width + '.png');
 
         await req.fill(REQUEST_TEXT);
         const analyze = page.locator(sel.analyzeBtn).first();
-        if (!(await analyze.count())) { skipOrFail(id, name, 'нет кнопки анализа (data-testid=analyze-btn / «Разобрать задачу»/«Отправить на анализ»)'); return; }
+        if (!(await analyze.count())) { skipOrFail(id, name, 'нет кнопки создания промпта'); return; }
         const taskP = page.waitForResponse(r => {
           try { return new URL(r.url()).pathname === '/api/tasks' && r.request().method() === 'POST'; } catch (e) { return false; }
         }, { timeout: 20000 }).catch(() => null);
@@ -1249,37 +1255,25 @@ async function scenario7(browser) {
         let taskId = null;
         if (taskResp) { try { taskId = (await taskResp.json()).task_id || null; } catch (e) { taskId = null; } }
 
-        let stage = await waitStage(page, ['questions', 'result'], 25000);
-        if (stage.questions) {
-          await page.waitForTimeout(400);
-          await shot(page, 'master-prompt-questions-' + pass.theme + '-' + pass.width + '.png');
-        }
-        let answered = false;
-        for (let round = 0; round < 5 && !stage.result; round++) {
-          if (stage.error) throw new Error('ошибка на экране анализа: ' + stage.error);
-          if (!stage.questions) {
-            await page.waitForTimeout(400);
-            stage = await detectStage(page);
-            continue;
+        let stage = { questions: false, result: false, error: '' };
+        const stageDeadline = Date.now() + 45000;
+        while (Date.now() < stageDeadline) {
+          const bc = page.locator(sel.budgetConfirm).first();
+          if (await bc.count() && await bc.isVisible().catch(() => false)) {
+            await bc.click().catch(() => {});
+            await page.waitForTimeout(250);
           }
-          const filled = await answerQuestions(page, ANSWER_TEXT);
-          if (filled === 0) throw new Error('вопросы показаны, но полей ответа не найдено');
-          let cont = page.locator(sel.answersContinue).first();
-          if (!(await cont.count())) {
-            const byText = page.locator('button', { hasText: 'Ответить и продолжить' }).first();
-            if (await byText.count()) cont = byText;
-          }
-          if (!(await cont.count())) throw new Error('нет кнопки «Ответить и продолжить» (data-testid=answers-continue-btn)');
-          await cont.click();
-          answered = true;
-          await page.waitForTimeout(800);
-          stage = await waitStage(page, ['questions', 'result'], 25000);
-          if (stage.error && !stage.questions && !stage.result) throw new Error('ошибка после ответов: ' + stage.error);
+          stage = await detectStage(page);
+          if (stage.result) break;
+          if (stage.error && !stage.questions && !stage.result) throw new Error('ошибка на экране: ' + stage.error);
+          await page.waitForTimeout(250);
         }
         if (!stage.result) throw new Error('готовый промпт не появился на этом же экране: ' + JSON.stringify(stage));
+        assert(!stage.questions, 'показана анкета/вопросы — модель должна работать без обязательных вопросов');
 
         const bodyText = await page.locator('body').innerText();
         assert(!/следующий\s+подэтап/i.test(bodyText), 'на странице есть текст «следующий подэтап»');
+        assert(!/Вопрос\s+1\s+из/i.test(bodyText), 'на странице показана анкета «Вопрос 1 из …»');
         const resCard = page.locator(sel.promptResult).first();
         const resText = await resCard.innerText();
         assert(resText.includes('Промпт готов'), 'в карточке результата нет заголовка «Промпт готов»: ' + resText.replace(/\s+/g, ' ').slice(0, 140));
@@ -1287,6 +1281,14 @@ async function scenario7(browser) {
         assert(await outEl.count() > 0, 'нет текста промпта (data-testid=prompt-output)');
         const promptText = (await outEl.innerText()).trim();
         assert(promptText.length >= 40, 'текст промпта слишком короткий (' + promptText.length + ' симв.)');
+        assert(!resText.includes('Сгенерирован шаблонным генератором'), 'показан шаблонный генератор вместо ИИ');
+        if (pass.primary) {
+          const t = resText.toLowerCase();
+          assert(t.includes('модель') || t.includes('ии') || t.includes('priced-model-1') || t.includes('zai-glm'),
+            'в карточке результата не видно источника «модель/ИИ»');
+          const versionsCount = await page.locator('[data-testid="prompt-version"]').count();
+          assert(versionsCount >= 1, 'список версий промпта пуст');
+        }
 
         const hashBox = await page.evaluate(() => {
           const els = Array.from(document.querySelectorAll('[class*="success"], .notice, .info-box, [role="status"]'));
@@ -1318,20 +1320,7 @@ async function scenario7(browser) {
         assert(!hashProminent.prominent, 'ID/хэш задачи показан на главном месте (' + hashProminent.where + ')');
 
         await shot(page, 'master-prompt-ready-' + pass.theme + '-' + pass.width + '.png');
-
-        if (answered) {
-          assert(taskId, 'не удалось получить task_id из ответа POST /api/tasks');
-          const tr = await api(page, 'GET', '/api/tasks/' + encodeURIComponent(taskId));
-          assert(tr.status === 200, 'GET /api/tasks/{id} → ' + tr.status);
-          const spec = (tr.json && tr.json.spec) || {};
-          const factsText = JSON.stringify(spec.user_facts || []);
-          const assumptionsText = JSON.stringify(spec.assumptions || []);
-          assert(factsText.includes('предприниматели'), 'ответ пользователя не попал в user_facts: ' + factsText.slice(0, 260));
-          assert(!assumptionsText.includes('предприниматели'), 'ответ пользователя попал в assumptions');
-          assert(tr.json.status === 'ready', 'TaskSpec не ready после ответов: status=' + tr.json.status + ' (' + (tr.json.status_note || '') + ')');
-        } else if (pass.primary) {
-          notes.push('вопросов не было — сразу готовый промпт');
-        }
+        notes.push(pass.theme + '/' + pass.width + ': модель, без анкеты');
 
         if (pass.primary) {
           const copyBtn = page.locator(sel.promptCopy).first();
@@ -1351,7 +1340,6 @@ async function scenario7(browser) {
           const copiedFlag = /Скопировано/i.test(copyState.btn) || /Скопировано/i.test(copyState.note);
           assert(copiedFlag || (clip && clip.trim().length > 0), 'после «Скопировать» нет состояния «Скопировано» и буфер пуст');
           if (clip && clip.trim()) {
-            // Windows clipboard нормализует LF → CRLF: сравниваем с нормализацией.
             const clipNorm = String(clip).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
             const promptNorm = String(promptText).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
             const head = promptNorm.trim().slice(0, 30);
@@ -1396,7 +1384,7 @@ async function scenario7(browser) {
       }
     }
     if (!sawAny) { return; }
-    emit(id, name, 'PASS', 'пустая форма с placeholder; «Дополнительно» свёрнуто; вопросы → ответ → user_facts (не assumptions), TaskSpec ready; промпт на этом же экране; копия/улучшение/сохранение; 12 скриншотов' + (notes.length ? ' (' + notes.join('; ') + ')' : ''));
+    emit(id, name, 'PASS', 'пустая форма с placeholder; «Дополнительно» свёрнуто; модель выбрана видимо; один клик → готовый промпт на этом же экране без анкеты; копия/улучшение/сохранение; 12 скриншотов');
   } catch (e) {
     emit(id, name, 'FAIL', String(e && e.message || e));
   }

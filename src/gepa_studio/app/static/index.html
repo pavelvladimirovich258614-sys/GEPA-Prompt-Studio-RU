@@ -35,6 +35,9 @@
         <a href="#chains" data-nav-link="chains" data-testid="nav-chains">Цепочки</a>
       </nav>
       <div class="header-actions">
+        <div class="model-indicator is-empty" id="active-model-badge" data-testid="active-model-badge" role="status" aria-live="polite" title="Активная модель для генерации промпта">
+          <span class="model-indicator-label">Модель не выбрана</span>
+        </div>
         <div class="theme-switch" role="group" aria-label="Тема оформления">
           <button type="button" data-theme-value="system" data-testid="theme-btn-system" aria-pressed="true">Как в системе</button>
           <button type="button" data-theme-value="light" data-testid="theme-btn-light" aria-pressed="false">Дневная</button>
@@ -60,49 +63,71 @@
       <div class="error-box">Для работы студии нужен включённый JavaScript: интерфейс общается с сервером приложения.</div>
     </noscript>
 
-    <!-- ================= Раздел 1: Новый промпт (мастер на одном экране) ================= -->
-    <section id="section-new" class="app-section" aria-labelledby="title-new">
+    <!-- ================= Раздел 1: Новый промпт (model-first, две колонки) ================= -->
+    <section id="section-new" class="app-section" aria-labelledby="title-new" data-help-id="new">
       <h2 id="title-new" title="Новая задача">Новый промпт</h2>
-      <p class="section-lead">Опишите задачу обычными словами — мастер сам задаст уточняющие вопросы и соберёт готовый промпт на этом же экране. Ничего не отправляется в интернет без вашего действия.</p>
+      <p class="section-lead">Опишите задачу своими словами — модель сама превратит сырьё в готовый промпт.</p>
 
-      <ol class="wizard-steps" aria-label="Шаги создания промпта">
-        <li><strong>1. Опишите задачу</strong><span>Что должен делать промпт</span></li>
-        <li><strong>2. Уточнения</strong><span>Если нужны детали</span></li>
-        <li><strong>3. Готовый промпт</strong><span>Копировать, улучшить, сохранить</span></li>
-      </ol>
-
-      <div class="card" id="new-prompt-card" data-testid="new-prompt-card">
-        <div class="field">
-          <label for="request-text">Что должен делать промпт?</label>
-          <textarea id="request-text" data-testid="request-text" class="input" rows="5"
-            placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и короткими абзацами. Опишите цель, аудиторию, формат и ограничения обычными словами."></textarea>
-          <p class="field-hint">Пишите обычными словами. Ctrl+Enter — разобрать задачу.</p>
-        </div>
-
-        <div class="row-gap">
-          <button id="btn-submit-task" data-testid="analyze-btn" class="btn btn-primary" type="button" title="Отправить на анализ">Разобрать задачу</button>
-          <span class="muted small">Безопасно: разбор идёт локально, без вызовов моделей.</span>
-        </div>
-        <div id="new-error" class="error-box" role="alert" hidden></div>
-
-        <details class="advanced-block" id="new-advanced" data-testid="advanced-details">
-          <summary>Дополнительно</summary>
+      <div class="prompt-workspace">
+        <div class="prompt-pane panel" id="new-prompt-card" data-testid="new-prompt-card" data-help-id="new-input">
+          <h3 class="section-title">Ваша задача или черновик</h3>
           <div class="field">
-            <label for="analysis-kind">Вид анализа</label>
-            <select id="analysis-kind" data-testid="analysis-kind" class="input">
-              <option value="rule" selected>Правило-анализатор (офлайн, без моделей)</option>
-            </select>
-            <p class="field-hint">Обычно менять не нужно: локальный анализатор отделяет факты от предположений.</p>
+            <label for="request-text" id="request-text-label">Что должен делать промпт?</label>
+            <textarea id="request-text" data-testid="task-input" class="input" rows="6"
+              placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и короткими абзацами. Опишите задачу своими словами или вставьте любой черновик — остальное модель додумает сама."></textarea>
+            <p class="field-hint">Пишите обычными словами. Ctrl+Enter — создать промпт.</p>
           </div>
-          <div class="examples">
-            <p class="examples-title" id="examples-title">Или начните с примера:</p>
+
+          <div class="examples examples-visible">
+            <p class="examples-title" id="examples-title">Примеры:</p>
             <div id="examples-list" class="chips" aria-labelledby="examples-title"></div>
           </div>
-        </details>
-      </div>
 
-      <div id="task-state" aria-live="polite"></div>
-      <div id="prompt-result-slot" aria-live="polite"></div>
+          <div class="field active-model-bar" id="prompt-gen-model-field" data-help-id="new-model">
+            <label for="prompt-gen-model">Модель, которая пишет промпт</label>
+            <select id="prompt-gen-model" data-testid="prompt-model-select" class="input"></select>
+            <p class="field-hint" id="prompt-gen-model-hint">Модель сама напишет и улучшит промпт. Запрос уходит провайдеру — с вашего ключа списывается оплата за токены; при объявленной цене выше нуля потребуется подтвердить план, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.</p>
+            <p class="field-hint" id="prompt-model-meta" data-testid="prompt-model-meta"></p>
+          </div>
+
+          <div class="row-gap">
+            <button id="btn-submit-task" data-testid="generate-ai-btn" class="btn btn-primary btn-large" type="button" title="Отправить на анализ">Создать промпт</button>
+            <span class="muted small" id="generate-ai-note">Один клик — и модель напишет готовый промпт.</span>
+          </div>
+          <div id="new-error" class="error-box" role="alert" hidden></div>
+
+          <details class="advanced-block" id="new-advanced" data-testid="advanced-details" data-help-id="new-advanced">
+            <summary>Дополнительно</summary>
+            <div class="field">
+              <label for="generator-kind">Режим генерации</label>
+              <select id="generator-kind" class="input">
+                <option value="provider" selected>ИИ-модель — напишет и улучшит промпт (по умолчанию)</option>
+                <option value="template">Без ИИ: простой шаблон офлайн (бесплатно, без модели)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="analysis-kind">Способ предварительного разбора (только для офлайн-шаблона)</label>
+              <select id="analysis-kind" data-testid="analysis-kind" class="input">
+                <option value="rule" selected>Правило-анализатор (офлайн, без моделей)</option>
+              </select>
+              <p class="field-hint">В режиме ИИ-модели разбор не ограничивает генерацию: модель сама разберёт сырьё.</p>
+            </div>
+            <div class="field-check" hidden>
+              <input type="checkbox" id="allow-not-ready">
+              <label for="allow-not-ready">Разрешить генерацию для неготовой задачи</label>
+            </div>
+            <p id="new-task-hash" class="mono small muted" data-testid="task-hash" hidden></p>
+          </details>
+        </div>
+
+        <div class="prompt-result-slot" id="prompt-result-slot" aria-live="polite">
+          <div class="prompt-empty-state panel" id="prompt-empty-state" data-help-id="new-empty">
+            <h3 class="section-title">Здесь появится готовый промпт</h3>
+            <p class="muted">Опишите задачу слева и нажмите «Создать промпт» — выбранная модель напишет результат без анкеты и обязательных вопросов.</p>
+          </div>
+        </div>
+      </div>
+      <div id="task-state" aria-live="polite" hidden></div>
     </section>
 
     <!-- ================= Раздел 2: Промпт и эксперимент ================= -->
@@ -127,23 +152,7 @@
       <div class="card">
         <h3>Исходный (seed) промпт</h3>
         <p class="muted small">Seed-промпт — отправная точка эксперимента. Он создаётся по подтверждённым фактам задачи; предположения анализатора помечаются отдельно.</p>
-        <div class="field">
-          <label for="generator-kind">Способ генерации</label>
-          <select id="generator-kind" class="input">
-            <option value="template" selected>Шаблонный — офлайн, детерминированный, без моделей</option>
-            <option value="provider">Модельный — один запрос к выбранному подключению (провайдеру)</option>
-          </select>
-        </div>
-        <div class="field" id="prompt-gen-model-field" hidden>
-          <label for="prompt-gen-model">Подключение и модель для модельной генерации</label>
-          <select id="prompt-gen-model" class="input"></select>
-          <p class="field-hint" id="prompt-gen-model-hint">Модельная генерация — один платный запрос к выбранному провайдеру: при объявленной цене выше нуля потребуется подтвердить план запроса, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.</p>
-        </div>
-        <div class="field-check">
-          <input type="checkbox" id="allow-not-ready">
-          <label for="allow-not-ready">Разрешить генерацию для неготовой задачи</label>
-        </div>
-        <p class="field-hint">Это явное решение пользователя: результат будет помечен предупреждениями, данных может не хватать. По умолчанию генерация требует готовой задачи.</p>
+        <p class="field-hint">Модель и режим генерации выбираются на экране «Новый промпт»; здесь можно повторно сгенерировать промпт для выбранной задачи.</p>
         <div class="row-gap">
           <button id="btn-generate" class="btn btn-primary" type="button">Сгенерировать промпт</button>
         </div>
@@ -489,6 +498,8 @@
     </div>
   </footer>
 
+  <script src="./vendor/floating-ui.min.js"></script>
+  <script src="./help-ui.js"></script>
   <script src="./theme.js" defer></script>
   <script src="./app.js"></script>
 </body>

@@ -14,9 +14,12 @@ Honesty / naming rules:
   failure (provider error, non-JSON, wrong shape) raises GenerationError.
   Budgets are enforced by the provider itself; no provider is ever
   constructed inside this module (no hidden cloud calls).
-- By default generate() REFUSES a not-ready task (PromptNotReadyError).
-  The explicit bypass allow_not_ready=True is a documented user decision;
-  the result is then marked ready=False with Russian warnings.
+- The offline methods ("template", "demo") REFUSE a not-ready task
+  (PromptNotReadyError) unless allow_not_ready=True; the result is then
+  marked ready=False with Russian warnings.
+- The model method ("provider") works from the raw user text and does NOT
+  require a fully interrogated TaskSpec: it returns an honest ready flag
+  plus warnings instead of refusing.
 """
 
 from __future__ import annotations
@@ -156,25 +159,41 @@ class PromptGenerator:
         classification: Optional[TaskClassification],
         *,
         allow_not_ready: bool = False,
+        base_prompt_text: Optional[str] = None,
+        improve: bool = False,
+        improve_note: Optional[str] = None,
     ) -> GeneratedPrompt:
         """Generate the seed prompt for a prepared task.
 
-        Raises PromptNotReadyError when the task is not ready (unless
-        allow_not_ready=True). Model generation failures raise
-        GenerationError with a Russian, sanitized message.
+        Readiness gate: a not-ready task is refused with PromptNotReadyError
+        ONLY for the offline methods ("template"/"demo") unless
+        allow_not_ready=True. The model method ("provider") does NOT require
+        an interrogated, fully filled TaskSpec: it works from the raw user
+        text and reports the honest ready flag plus warnings instead.
+
+        ``base_prompt_text`` / ``improve`` / ``improve_note`` are optional
+        improvement context for the model method: the current prompt is sent
+        as the base and the model is asked to make it stronger; the caller
+        stores the result as a NEW version (nothing is overwritten here).
         """
         problems = readiness_problems(spec, classification)
         ready = not problems
-        if not ready and not allow_not_ready:
+        method = self._method
+        is_provider = method == "provider" or method.startswith("provider:")
+        if not is_provider and not ready and not allow_not_ready:
             raise PromptNotReadyError(
                 "Задача не готова к генерации промпта: " + "; ".join(problems) + "."
             )
 
-        method = self._method
         if method in ("template", "demo"):
             return self._generate_from_templates(spec, classification, method, ready, problems)
-        if method == "provider" or method.startswith("provider:"):
-            return self._generate_with_provider(spec, classification, ready, problems)
+        if is_provider:
+            return self._generate_with_provider(
+                spec, classification, ready, problems,
+                base_prompt_text=base_prompt_text,
+                improve=improve,
+                improve_note=improve_note,
+            )
         raise ValueError(
             f"Неизвестный метод генерации: {method!r}. "
             "Доступны: 'template', 'demo', 'provider' или 'provider:<метка>'."
@@ -229,6 +248,10 @@ class PromptGenerator:
         classification: Optional[TaskClassification],
         ready: bool,
         problems: tuple[str, ...],
+        *,
+        base_prompt_text: Optional[str] = None,
+        improve: bool = False,
+        improve_note: Optional[str] = None,
     ) -> GeneratedPrompt:
         if self._provider is None:
             raise GenerationError(
@@ -241,7 +264,12 @@ class PromptGenerator:
             else _provider_label(self._provider)
         )
         kinds = self._artifact_kinds(classification)
-        message = self._build_provider_request(spec, classification, kinds, ready, problems)
+        message = self._build_provider_request(
+            spec, classification, kinds, ready, problems,
+            base_prompt_text=base_prompt_text,
+            improve=improve,
+            improve_note=improve_note,
+        )
         messages = [{"role": "user", "content": message}]
         try:
             # Exactly one chat call; budgets/limits belong to the provider.
@@ -279,18 +307,48 @@ class PromptGenerator:
         kinds: tuple[str, ...],
         ready: bool,
         problems: tuple[str, ...],
+        *,
+        base_prompt_text: Optional[str] = None,
+        improve: bool = False,
+        improve_note: Optional[str] = None,
     ) -> str:
-        """One-shot Russian request with a strict JSON answer schema."""
+        """One-shot Russian request with a strict JSON answer schema.
+
+        Model-first semantics: even a short/incomplete raw request must yield
+        a complete, concrete, ready-to-use prompt. The model decides the
+        audience/tone/format/length itself, asks the user NO questions, and
+        keeps every assumption it made in the separate ``assumptions`` field
+        instead of inventing missing facts as settled.
+        """
         kind_titles = ", ".join(f"{k} ({tpl.artifact_title_ru(k)})" for k in kinds)
         lines = [
-            "Ты — генератор исходных (seed) промптов для русскоязычной студии промптов.",
-            "Сгенерируй исходный промпт для задачи ниже.",
+            "Ты — опытный промпт-инженер. По сырому тексту пользователя ты пишешь "
+            "один готовый, конкретный и сильный промпт, который можно сразу "
+            "скопировать и использовать без доработки.",
+            "",
+            "Правила:",
+            "1. Не задавай пользователю вопросов и не проси уточнений: если данных "
+            "мало, прими разумные решения сам (аудитория, тон, формат, длина, "
+            "структура) и опирайся на них в тексте промпта.",
+            "2. Это должен быть цельный текст промпта: роль/задача, что именно "
+            "сделать, для кого, требования к результату и формату, ограничения, "
+            "критерии качества. Никакой шаблонной воды, общих фраз и рассуждений "
+            "о том, что такое промпт.",
+            "3. Факты из сырья пользователя сохраняй буквально. Не выдумывай "
+            "конкретные цифры, имена, источники и события, которых нет во входе, "
+            "как свершившиеся; всё, что ты домыслил от себя, кратко перечисли "
+            "в поле 'assumptions'.",
+            "4. Промпт должен давать сильный результат с первого раза: конкретные "
+            "шаги или разделы, явные требования и объём, а не отговорки.",
+            "5. Язык промпта — язык задачи (по умолчанию русский).",
+            "",
             "Верни СТРОГО JSON-объект без markdown-обёртки, по схеме:",
             '{"prompt_text": "строка", "parts": '
             '[{"artifact_kind": "строка", "title": "строка", "text": "строка"}], '
-            '"warnings": ["строка"]}',
-            "Требования: только JSON; тексты на русском; в parts — по одному элементу "
-            "на каждый запрошенный вид артефакта; prompt_text — склейка всех частей.",
+            '"warnings": ["строка"], "assumptions": ["строка"]}',
+            "Требования к JSON: только JSON; в parts — по одному элементу на каждый "
+            "запрошенный вид артефакта; prompt_text — склейка всех частей; "
+            "assumptions — список кратких допущений модели (может быть пустым).",
             "",
             f"Запрошенные виды артефактов: {kind_titles}",
             f"Исходный запрос пользователя: {spec.raw_request}",
@@ -318,7 +376,30 @@ class PromptGenerator:
             lines.append(f"Отклонено пользователем (не выдумывать): {declined}")
         if not ready:
             lines.append("ВНИМАНИЕ: задача не готова: " + "; ".join(problems) + ". "
-                         "Отрази это в warnings, данные не выдумывай.")
+                         "Всё равно напиши полноценный готовый промпт по сырому тексту, "
+                         "недостающее реши сам и перечисли допущения в assumptions; "
+                         "данные не выдумывай.")
+        base_text = (base_prompt_text or "").strip()
+        if improve or base_text:
+            lines.append("")
+            if base_text:
+                lines.extend([
+                    "Улучши текущий промпт ниже: возьми его за основу, сохрани его "
+                    "требования и сделай заметно сильнее — точнее, конкретнее и "
+                    "полнее, без шаблонной воды.",
+                    "Текущий промпт:",
+                    "<<<",
+                    base_text,
+                    ">>>",
+                ])
+            else:
+                lines.append(
+                    "Улучши промпт по сырому запросу: сделай его заметно сильнее, "
+                    "точнее и конкретнее."
+                )
+            note = (improve_note or "").strip()
+            if note:
+                lines.append("Пожелание пользователя к улучшению: " + note)
         return "\n".join(lines)
 
     def _parse_provider_answer(self, answer: str) -> dict:
@@ -346,6 +427,11 @@ class PromptGenerator:
             w for w in payload.get("warnings", [])
             if isinstance(w, str) and w.strip()
         ]
+        raw_assumptions = payload.get("assumptions")
+        if isinstance(raw_assumptions, list):
+            for item in raw_assumptions:
+                if isinstance(item, str) and item.strip():
+                    warnings.append("Допущение модели: " + item.strip())
         raw_parts = payload.get("parts")
         parts: list[GeneratedPart] = []
         if isinstance(raw_parts, list):

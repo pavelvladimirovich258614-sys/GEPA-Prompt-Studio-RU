@@ -534,18 +534,29 @@ def create_app(
     }
 
     def _serve_static(filename: str):
-        # Simple names only: no separators, no traversal.
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", filename) or ".." in filename:
+        # Simple names and the local vendor/ subfolder only: no other
+        # separators, no traversal. Local vendored libraries (e.g. Floating UI)
+        # must be servable without CDN.
+        if (not re.fullmatch(r"(?:vendor/)?[A-Za-z0-9._-]{1,120}", filename)
+                or ".." in filename):
             raise HTTPException(status_code=404, detail="Файл не найден.")
-        path = STATIC_DIR / filename
+        path = (STATIC_DIR / filename).resolve()
+        static_root = STATIC_DIR.resolve()
+        if path != static_root and static_root not in path.parents:
+            raise HTTPException(status_code=404, detail="Файл не найден.")
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Файл не найден.")
         media = _STATIC_MEDIA.get(path.suffix.lstrip(".").lower(), "application/octet-stream")
         return FileResponse(path, media_type=media)
 
-    @app.get("/static/{filename}", include_in_schema=False)
-    def static_prefixed(filename: str):
-        return _serve_static(filename)
+    @app.get("/static/{file_path:path}", include_in_schema=False)
+    def static_prefixed(file_path: str):
+        return _serve_static(file_path)
+
+    @app.get("/vendor/{filename}", include_in_schema=False)
+    def vendor_prefixed(filename: str):
+        # Local vendored libraries referenced as ./vendor/... from index.html.
+        return _serve_static("vendor/" + filename)
 
     @app.get("/{filename}", include_in_schema=False)
     def static_root_level(filename: str):
@@ -688,13 +699,27 @@ def create_app(
         return payload
 
     class PromptBody(BaseModel):
-        generator: str = "template"
+        # Model-first default (skill gepa-prompt-ai-flow): the model writes the
+        # prompt from the raw user text; the offline template is an explicit
+        # opt-in ("generator": "template"), never a silent fallback.
+        generator: str = "provider"
+        # Offline-only bypass: the readiness gate applies ONLY to the
+        # explicit template generator (kept for backward compatibility).
         allow_not_ready: bool = False
         # Provider (model) generation: concrete (connection_id, model_id)
         # pair + the launch-plan confirmation (declared price above zero).
+        # Empty selection -> the server auto-selects the role
+        # prompt_generator_model / primary model of the first available
+        # connection with a saved key.
         selection: Optional[dict[str, Any]] = None
         confirm_paid: bool = False
         confirm_hash: Optional[str] = None
+        # Improve flow (additive): the current prompt text as the base + an
+        # optional wish. The result is stored as a NEW version (source=model);
+        # previous versions are never overwritten.
+        improve: bool = False
+        base_prompt_text: Optional[str] = None
+        improve_note: Optional[str] = None
 
     @app.post("/api/tasks/{task_id}/prompt")
     def api_task_prompt(task_id: str, body: PromptBody, request: Request):
@@ -709,13 +734,19 @@ def create_app(
             raise HTTPException(status_code=400, detail=(
                 "Неизвестный генератор: доступны template и provider."
             ))
-        if not state.ready and not body.allow_not_ready:
+        # Readiness gate applies ONLY to the explicit offline template: the
+        # model works from the raw user text and copes with incomplete input.
+        if body.generator == "template" and not state.ready and not body.allow_not_ready:
             raise HTTPException(status_code=400, detail=(
                 "Задача не готова к генерации промпта. "
                 + (state.status_note or "Ответьте на обязательные вопросы.")
             ))
         version_source = "template"
         version_note = "Сгенерирован шаблонным генератором"
+        improving = bool(
+            body.generator == "provider"
+            and (body.improve or (body.base_prompt_text or "").strip())
+        )
         if body.generator == "provider":
             from . import bindings
             from gepa_studio.prompt_gen import (
@@ -728,9 +759,14 @@ def create_app(
                 raise HTTPException(status_code=400, detail=_live_gate_closed_detail())
             selection = body.selection
             if not isinstance(selection, dict) or not selection:
-                raise HTTPException(status_code=400, detail=(
-                    "Выберите подключение и модель для генерации промпта моделью."
-                ))
+                selection = _auto_select_prompt_model(ctx)
+                if selection is None:
+                    return JSONResponse(status_code=400, content={
+                        "detail": (
+                            "Выберите подключённую модель для генерации промпта."
+                        ),
+                        "code": "NO_MODEL_SELECTED",
+                    })
             try:
                 bindings.validate_selection(ctx, selection)
                 snapshot = bindings.plan_snapshot(
@@ -740,7 +776,15 @@ def create_app(
                 )
             except bindings.BindingError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
-            _refuse_unknown_price(snapshot)
+            unknown_price = _unknown_price_items(snapshot)
+            if unknown_price:
+                first_unknown = unknown_price[0]
+                return JSONResponse(status_code=400, content={
+                    "detail": _unknown_price_detail(unknown_price),
+                    "code": "UNKNOWN_MODEL_PRICE",
+                    "model_id": first_unknown.get("model_id"),
+                    "connection_id": first_unknown.get("connection_id"),
+                })
             if _snapshot_needs_confirmation(snapshot):
                 if not body.confirm_paid:
                     return JSONResponse(status_code=403, content={
@@ -772,12 +816,21 @@ def create_app(
                 )
             except bindings.BindingError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
+            # Improvement base: the explicit prompt text, else the last seed
+            # prompt of this task (never invented; nothing is overwritten).
+            base_prompt_text = (body.base_prompt_text or "").strip()
+            if not base_prompt_text and improving:
+                last_seed = ctx.seed_prompts.get(task_id) or {}
+                base_prompt_text = str(last_seed.get("prompt_text") or "").strip()
             try:
                 prompt = PromptGenerator(
                     provider=provider, method="provider",
                 ).generate(
                     state.spec, state.classification,
-                    allow_not_ready=body.allow_not_ready,
+                    allow_not_ready=True,
+                    base_prompt_text=base_prompt_text or None,
+                    improve=improving,
+                    improve_note=body.improve_note,
                 )
             except PromptNotReadyError as exc:
                 raise HTTPException(status_code=400, detail=(
@@ -801,19 +854,30 @@ def create_app(
             prompt_payload["task_id"] = task_id
             prompt_payload["model_id"] = selection.get("model_id")
             prompt_payload["connection_id"] = selection.get("connection_id")
+            prompt_payload["source"] = "model"
+            prompt_payload["version_source"] = "model"
             version_source = "model"
             version_note = (
                 "Сгенерирован моделью " + str(selection.get("model_id") or "")
             )
         else:
             prompt_payload = _generate_template_prompt(state, body.allow_not_ready)
+            prompt_payload["source"] = "template"
+            prompt_payload["version_source"] = "template"
         # A generated prompt becomes an immutable version
         # (source=template|model); runs reference versions instead of text.
+        # Append-only: an improvement adds a NEW version, previous ones stay.
+        parent_version_id = None
+        if improving:
+            existing_versions = ctx.history.list_prompt_versions(task_id)
+            if existing_versions:
+                parent_version_id = existing_versions[-1]["version_id"]
         _version = ctx.history.save_prompt_version(
             task_id,
             prompt_payload.get("prompt_text", ""),
             source=version_source,
             note=version_note,
+            parent_version_id=parent_version_id,
             task_signature=requirements_signature(state.spec),
         )
         prompt_payload = dict(prompt_payload)
@@ -2883,6 +2947,25 @@ def _snapshot_needs_confirmation(snapshot: dict) -> bool:
     return False
 
 
+def _unknown_price_items(snapshot: dict) -> list[dict]:
+    """Real roles of a plan whose tariff is NOT declared (unknown != free)."""
+    return [
+        item for item in snapshot.get("roles", [])
+        if not item.get("demo") and item.get("price_state") != "declared"
+    ]
+
+
+def _unknown_price_detail(unknown: list[dict]) -> str:
+    names = ", ".join(
+        f"{item.get('role')} ({item.get('model_id')})" for item in unknown
+    )
+    return (
+        "Запуск заблокирован: цена модели неизвестна и не считается "
+        f"бесплатной (роли: {names}). Укажите объявленную цену в подключении "
+        "или выберите модель с известным тарифом."
+    )
+
+
 def _refuse_unknown_price(snapshot: dict) -> None:
     """Block the launch when a real model has no declared tariff.
 
@@ -2890,20 +2973,95 @@ def _refuse_unknown_price(snapshot: dict) -> None:
     confirming here would promise a run that would be stopped at the first
     call anyway.
     """
-    unknown = [
-        item for item in snapshot.get("roles", [])
-        if not item.get("demo") and item.get("price_state") != "declared"
-    ]
+    unknown = _unknown_price_items(snapshot)
     if not unknown:
         return
-    names = ", ".join(
-        f"{item.get('role')} ({item.get('model_id')})" for item in unknown
-    )
-    raise HTTPException(status_code=400, detail=(
-        "Запуск заблокирован: цена модели неизвестна и не считается "
-        f"бесплатной (роли: {names}). Укажите объявленную цену в подключении "
-        "или выберите модель с известным тарифом."
-    ))
+    raise HTTPException(status_code=400, detail=_unknown_price_detail(unknown))
+
+
+def _auto_select_prompt_model(ctx: AppContext) -> Optional[dict]:
+    """Auto-select the model for provider prompt generation.
+
+    Order (honest, no guessing):
+    1. a model holding the role prompt_generator_model in an enabled
+       connection that has a saved key and a supported adapter (primary
+       first, then stable by connection/model id);
+    2. the primary (or default) enabled model of the first available
+       connection with a saved key and a supported adapter;
+    3. in demo mode only — the virtual demo task connection.
+
+    Returns {"connection_id", "model_id"} or None when nothing is usable
+    (the caller answers 400 NO_MODEL_SELECTED). No secrets are read out.
+    """
+    registry = getattr(ctx, "model_registry", None)
+    if registry is None:  # pragma: no cover - the app always has a registry
+        return None
+    try:
+        infos = sorted(ctx.connections.list(), key=lambda info: info.id)
+    except Exception:  # pragma: no cover - a broken store must not crash
+        logger.exception("prompt model auto-select: connections list failed")
+        infos = []
+    usable_ids: list[str] = []
+    for info in infos:
+        if not info.enabled or not info.has_api_key:
+            continue
+        try:
+            cfg = ctx.connections.get(info.id)
+        except KeyError:  # pragma: no cover - list/get race
+            continue
+        if not _adapter_supported_for_connection(cfg):
+            continue
+        usable_ids.append(info.id)
+    usable = set(usable_ids)
+
+    # 1) explicit role prompt_generator_model inside a usable connection.
+    role_models = [
+        entry for entry in registry.models_for_role(ModelRole.PROMPT_GENERATOR)
+        if entry.connection_id in usable and entry.enabled
+    ]
+    if role_models:
+        role_models.sort(key=lambda e: (
+            0 if e.is_primary else 1, e.connection_id, e.model_id,
+        ))
+        chosen = role_models[0]
+        return {
+            "connection_id": chosen.connection_id,
+            "model_id": chosen.model_id,
+        }
+
+    # 2) primary/default enabled model of the first available connection.
+    for connection_id in usable_ids:
+        try:
+            cfg = ctx.connections.get(connection_id)
+        except KeyError:  # pragma: no cover
+            continue
+        entry = registry.primary_of(connection_id)
+        if entry is not None and entry.enabled:
+            return {"connection_id": connection_id, "model_id": entry.model_id}
+        default_model = (getattr(cfg, "default_model", "") or "").strip()
+        if default_model:
+            try:
+                entry = registry.get(connection_id, default_model)
+            except KeyError:
+                entry = None
+            if entry is not None and entry.enabled:
+                return {"connection_id": connection_id, "model_id": entry.model_id}
+        enabled_models = sorted(
+            (e for e in registry.enabled_models(connection_id)),
+            key=lambda e: e.model_id,
+        )
+        if enabled_models:
+            return {
+                "connection_id": connection_id,
+                "model_id": enabled_models[0].model_id,
+            }
+
+    # 3) demo mode: the virtual demo task connection (free, mock provider).
+    if getattr(ctx, "demo_mode", False):
+        demo_connection_id = DEMO_ROLE_CONNECTIONS.get("task")
+        if demo_connection_id:
+            return {"connection_id": demo_connection_id, "model_id": DEMO_MODEL_ID}
+    return None
 
 
 def _plan_run(ctx: AppContext, selectors: dict[str, Optional[str]]) -> dict:
