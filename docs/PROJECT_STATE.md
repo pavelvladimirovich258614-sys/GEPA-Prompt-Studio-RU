@@ -1,6 +1,6 @@
 # PROJECT_STATE.md — контрольная точка
 
-**Закрытие сессии:** 2026-12-25 (UTC ~15:35; локально 2026-12-25). Документ закрытия — этот docs-коммит; runtime-код на проде уже развёрнут, повторный деплой не требовался.
+**Закрытие сессии:** 2026-12-25 (UTC ~14:37; локально 2026-12-25 15:37 CET). Документ закрытия — этот docs-коммит; runtime-код на проде уже развёрнут, повторный деплой не требовался.
 **Ветка:** `main`
 **Кодовый релиз на проде (хотфикс chunked-ответов):** `27954fa3fc6f9618e2e2d80d80ad3977cc7ae8f8` (== серверный `git rev-parse HEAD` == `cat ~/gepa-studio/current_release`); предыдущие этапы: `891964664137082766676635715a58ffeab90def` (model-first промпт/темы/подсказки), `2df0722b95d7c6a5f68c0a8557da1a08be5dd411` (docs-точка прошлой сессии).
 **Текущий HEAD репозитория:** проверять `git rev-parse HEAD` — после push это docs-коммит закрытия поверх `27954fa3...` (`git rev-parse HEAD == git rev-parse origin/main`). Тег контрольной точки: `checkpoint-2026-12-25-mistral-chunked-content-fix`.
@@ -43,7 +43,7 @@
 - `node --check` app.js/theme.js/help-ui.js/vendor Floating UI — OK; grep `localStorage|sessionStorage` по static — 0; внешних запросов в E2E — 0; ключ в DOM — нет; pageerror — 0.
 - Ревью предыдущего этапа: RA (`thr_dbk5agxvyw`) 0 BLOCKER, RC (`thr_d9ndjby9ja`) 0 BLOCKER + независимый 17/17, RB (`thr_2mxmbwtyym`) тред завис после 19 скриншотов — остановлен, визуальный обзор выполнен координатором (0 BLOCKER). Для этого хотфикса дополнительный ревьюер не требовался (точечная правка, покрыта 11 новыми тестами).
 
-### Живая генерация на проде (2026-12-25 ~15:33 UTC, один контролируемый вызов)
+### Живая генерация на проде (2026-12-25 ~14:33 UTC / 15:33 CET, один контролируемый вызов)
 
 Выполнен через `~/gepa-studio/venv/bin/python` по HTTP к работающему `127.0.0.1:8765` (пароль владельца читался из `~/gepa-studio/initial-password.txt`, в вывод не печатался):
 - `POST /api/auth/login` → **200**; `POST /api/tasks` → **200** (task `fb1cc7c7b953`); `POST /api/tasks/{id}/prompt` с `selection={"connection_id":"7c8bba819a52","model_id":"zai-glm-5-3-flash"}` → **403** с планом (цена подключения `0.15/0.6` за 1M, `price_state=declared`); повтор с `confirm_paid=True` + `confirm_hash` → **200**.
@@ -51,12 +51,13 @@
 - Статус `availability` модели в `/api/models` остался `unknown` — код не переводит модель в TESTED автоматически по факту генерации (менять логику статусов не стали; зафиксирован факт).
 - Стоимость: 1 платный вызов по цене подключения `$0.15/$0.6` за 1M токенов; ожидаемо ~$0.001–0.005, лимит задачи $0.05 не превышен.
 
-### Прод-данные и сервер (проверено 2026-12-25 15:32 UTC)
+### Прод-данные и сервер (проверено 2026-12-25 14:32–14:37 UTC / 15:32–15:37 CET)
 
 - `HEAD == origin/main == current_release == 27954fa3fc6f9618e2e2d80d80ad3977cc7ae8f8`; служба active, PID `1707223`, старт `Fri 2026-12-25 15:32:57 CET`.
 - Подключение `7c8bba819a52` (Mistral, ключ в SecretStore — `secrets.json` содержит только id `7c8bba819a52`) на месте; `default_model`/primary = `zai-glm-5-3-flash` (ctx 1048576, 4 текстовые роли), `codestral-2508` без primary/ролей; цена подключения `0.15/0.6` (владелец указал), цена модели в `/api/models` `None`, резолвится тариф подключения для default-модели по правилу `resolve_model_tariff`.
 - Бэкапы: `/home/botdeploy/gepa-studio-backups/gepa-data-20261225T143257Z-deploy-27954fa3.tar.gz` (перед хотфикс-деплоем), ранее `gepa-data-20261225T132429Z-deploy-89196466.tar.gz`, `gepa-data-20261224T161443Z-pre-cleanup.tar.gz`. Ничего не удалялось.
 - HTTP: `https://gepa-studio.cc.cd/login` → 200, `/api/state` без входа → 401, `/api/models` без входа → 401; `/vendor/floating-ui.min.js` и `/help-ui.js` с авторизацией → 200, без cookie → 302 на `/login`.
+- Финальная проверка после docs-коммита (14:37 UTC): `gepa-studio.service` active, PID 1707223, `HEAD==current_release==27954fa3...`; `/login`→200, `/api/state` и `/api/models` без входа→401; `/api/health` без входа→401 (авторизация требуется).
 - Hermes не изменён: `psycholog-bot` system active, `support-bot` user active, `hermes-proxy` system failed (предсуществующее состояние).
 
 ### Открытые вопросы / Следующий шаг — приёмка владельца
