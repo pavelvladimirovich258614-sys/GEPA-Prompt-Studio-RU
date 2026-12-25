@@ -504,6 +504,26 @@ class HistoryStore:
             ).fetchall()
         return [self._version_from_row(row) for row in rows]
 
+    def delete_prompt_version(self, version_id: str) -> bool:
+        """Hard-delete one prompt version inside a single transaction.
+
+        Returns True when a row was removed, False for an unknown id.
+        The table has no foreign keys; runs/chains store version ids as
+        JSON references and keep working after the row is gone (readers
+        treat a missing version as «версия удалена»). Version numbers of
+        remaining rows are never renumbered; the next saved version gets
+        MAX(version_number)+1.
+        """
+        if not isinstance(version_id, str) or not version_id.strip():
+            return False
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM prompt_versions WHERE version_id = ?",
+                (version_id,),
+            )
+            self._conn.commit()
+            return cursor.rowcount > 0
+
     @staticmethod
     def _version_from_row(row: sqlite3.Row) -> dict:
         return {

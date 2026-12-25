@@ -36,7 +36,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -720,6 +720,11 @@ def create_app(
         improve: bool = False
         base_prompt_text: Optional[str] = None
         improve_note: Optional[str] = None
+        # Quality mode of model generation: "pro" (default) = PICCO + Self-
+        # Discover draft + Critique & Refine on the same provider instance
+        # (2 model calls); "fast" = 1 call. Ignored for the offline template.
+        # Invalid values are rejected by validation (422).
+        quality: Literal["pro", "fast"] = "pro"
 
     @app.post("/api/tasks/{task_id}/prompt")
     def api_task_prompt(task_id: str, body: PromptBody, request: Request):
@@ -747,6 +752,11 @@ def create_app(
             body.generator == "provider"
             and (body.improve or (body.base_prompt_text or "").strip())
         )
+        # Honest planned number of model calls: pro without improvement runs
+        # two passes (draft + self-critique); fast and improve run ONE pass.
+        passes_planned = 2 if (
+            body.generator == "provider" and not improving and body.quality == "pro"
+        ) else 1
         if body.generator == "provider":
             from . import bindings
             from gepa_studio.prompt_gen import (
@@ -769,10 +779,16 @@ def create_app(
                     })
             try:
                 bindings.validate_selection(ctx, selection)
+                # The planned call count is part of the plan/hash: fast and
+                # pro (and improve) confirm hashes are different, the same
+                # request repeats the same hash.
                 snapshot = bindings.plan_snapshot(
                     ctx, mode="PROMPT",
                     selection_by_role={"prompt_generator": selection},
-                    budget={},
+                    budget={
+                        "max_calls": passes_planned,
+                        "passes": passes_planned,
+                    },
                 )
             except bindings.BindingError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
@@ -809,7 +825,9 @@ def create_app(
                     return JSONResponse(status_code=409, content={
                         "detail": str(exc), "planned": snapshot,
                     })
-            tracker = CostTracker(budget=BudgetConfig(max_calls=1))
+            # Budget bound to the confirmed plan: exactly `passes_planned`
+            # calls are allowed and the next call is refused by preflight.
+            tracker = CostTracker(budget=BudgetConfig(max_calls=passes_planned))
             try:
                 provider = bindings.resolve_provider(
                     ctx, selection, tracker=tracker, role="prompt_generator",
@@ -824,7 +842,7 @@ def create_app(
                 base_prompt_text = str(last_seed.get("prompt_text") or "").strip()
             try:
                 prompt = PromptGenerator(
-                    provider=provider, method="provider",
+                    provider=provider, method="provider", quality=body.quality,
                 ).generate(
                     state.spec, state.classification,
                     allow_not_ready=True,
@@ -857,13 +875,27 @@ def create_app(
             prompt_payload["source"] = "model"
             prompt_payload["version_source"] = "model"
             version_source = "model"
-            version_note = (
-                "Сгенерирован моделью " + str(selection.get("model_id") or "")
-            )
+            passes_executed = int(getattr(prompt, "passes_executed", 1))
+            prompt_payload["quality"] = body.quality
+            prompt_payload["passes_executed"] = passes_executed
+            if prompt.critique_summary:
+                prompt_payload["critique_summary"] = prompt.critique_summary
+            model_label = str(selection.get("model_id") or "")
+            if passes_executed == 2:
+                version_note = (
+                    "Сгенерировано моделью " + model_label + ", черновик + самокритика"
+                )
+            else:
+                version_note = (
+                    "Сгенерировано моделью " + model_label + " (1 проход)"
+                )
         else:
             prompt_payload = _generate_template_prompt(state, body.allow_not_ready)
             prompt_payload["source"] = "template"
             prompt_payload["version_source"] = "template"
+            # The offline template makes no model calls; quality is ignored.
+            prompt_payload["quality"] = body.quality
+            prompt_payload["passes_executed"] = 0
         # A generated prompt becomes an immutable version
         # (source=template|model); runs reference versions instead of text.
         # Append-only: an improvement adds a NEW version, previous ones stay.
@@ -883,6 +915,7 @@ def create_app(
         prompt_payload = dict(prompt_payload)
         prompt_payload["version_id"] = _version["version_id"]
         prompt_payload["version_number"] = _version["version_number"]
+        prompt_payload["version_note"] = version_note
         ctx.seed_prompts[task_id] = prompt_payload
         payload = state_to_dict(state)
         payload["from_history"] = False

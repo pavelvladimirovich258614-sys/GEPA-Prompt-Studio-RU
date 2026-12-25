@@ -1799,59 +1799,19 @@ def scenario_4(browser, app_url: str, mock_url: str, screenshots_dir: Path) -> N
             problems.append(f"chat_calls не вырос после смены модели ({calls_before}→{stats_after['chat_calls']})")
         if not any(UNIQUE_PHRASE in m for m in stats_after["last_user_messages"][-4:]):
             problems.append("в последнем сообщении mock нет текста задачи («вишнёвый раф»)")
-        # Чипсы примеров: клик подставляет текст в поле, поле можно править.
-        chip = locator_first(page, [
+        # Чипсы «Примеры» намеренно удалены из UI: их не должно быть видно
+        # ни на экране, ни в скрытом «Дополнительно».
+        example_chip = locator_first(page, [
             '[data-testid="example-chip"]',
             "#examples-list button",
             "#examples-list .chip",
             ".examples .chip",
-            ".chips .chip",
-            ".examples button",
+            ".examples-title",
         ], visible=True)
-        chip_note = ""
-        if chip is None:
-            # Возможно, чипсы в свёрнутом «Дополнительно» — раскроем и проверим.
-            hidden_chip = locator_first(page, [
-                '[data-testid="example-chip"]',
-                "#examples-list button",
-                "#examples-list .chip",
-                ".examples .chip",
-                ".chips .chip",
-            ], visible=False)
-            if hidden_chip is not None:
-                chip_note = "чипсы примеров скрыты (не видны под полем — должны быть на виду)"
-                page.evaluate(
-                    "() => { const d = document.querySelector('#new-advanced'); if (d) d.open = true; }"
-                )
-                page.wait_for_timeout(250)
-                chip = locator_first(page, [
-                    '[data-testid="example-chip"]',
-                    "#examples-list button",
-                    "#examples-list .chip",
-                    ".examples .chip",
-                    ".chips .chip",
-                    ".examples button",
-                ], visible=True)
-        if chip is None:
-            problems.append("не найдены чипсы примеров задачи")
-        elif chip_note:
-            problems.append(chip_note)
-        else:
-            try:
-                chip.click()
-                page.wait_for_timeout(300)
-                inp = locator_first(page, SEL["task_input"], visible=True)
-                value_after = inp.input_value() if inp is not None else ""
-                if len(value_after.strip()) < 10:
-                    problems.append("клик по чипсу примера не подставил текст в поле")
-                else:
-                    edited = value_after + " Правка пользователя"
-                    inp.fill(edited)
-                    page.wait_for_timeout(150)
-                    if inp.input_value() != edited:
-                        problems.append("поле сырья не поддаётся правке после подстановки примера")
-            except Exception as exc:  # noqa: BLE001
-                problems.append(f"ошибка проверки чипсов: {type(exc).__name__}: {exc}")
+        if example_chip is not None:
+            problems.append("чипсы/блок «Примеры» всё ещё видны на экране «Новый промпт»")
+        if "Примеры:" in body_snippet(page):
+            problems.append("на экране остался текст «Примеры:»")
         set_theme(page, "dark")
         page.wait_for_timeout(200)
         shot(page, screenshots_dir, "ai-ux-model-1280-dark.png")
@@ -1859,7 +1819,7 @@ def scenario_4(browser, app_url: str, mock_url: str, screenshots_dir: Path) -> N
             sid, name, problems,
             f"бейдж виден на {len(tabs)} вкладках; выбран primary {MODEL_PRICED}; "
             f"смена → {MODEL_ZAI} (selection={sel_ids[-2:] if sel_ids else '—'}); "
-            f"chat_calls {calls_before}→{stats_after['chat_calls']}; чипсы подставляют текст",
+            f"chat_calls {calls_before}→{stats_after['chat_calls']}; чипсов примеров нет",
         )
     except Exception as exc:  # noqa: BLE001
         record(sid, name, "FAIL", f"{type(exc).__name__}: {str(exc)[:400]}")

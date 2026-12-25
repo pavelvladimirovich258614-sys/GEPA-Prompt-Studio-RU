@@ -335,6 +335,7 @@ class TestProviderPromptGeneration:
         task_id = make_ready_task(client)
         body = {
             "generator": "provider",
+            "quality": "fast",  # тест про подтверждение оплаты, не про 2 прохода
             "selection": {"connection_id": conn_id, "model_id": "gpt-4o-mini"},
             "allow_not_ready": False,
         }

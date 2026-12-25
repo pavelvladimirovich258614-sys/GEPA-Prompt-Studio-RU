@@ -23,32 +23,51 @@
     не делает его «основной» по позиции).
 
 ``POST <любой путь, оканчивающийся на /chat/completions>``:
-    Детерминированный ответ под реальные парсеры приложения:
-      * генератор исходных промптов (``PromptGenerator`` method="provider") —
-        СТРОГИЙ JSON ``{"prompt_text", "parts", "warnings", "assumptions"}``:
-          - для обычной генерации — содержательный промпт с уникальной фразой
-            из запроса пользователя, блоками Цель/Роль/Шаги/Формат и маркером
-            ``MOCK_LLM_TAILORED_PROMPT``;
-          - для УЛУЧШЕНИЯ (в messages уже есть текст предыдущего промпта с
-            маркером ``MOCK_LLM_TAILORED_PROMPT``/``MOCK_LLM_IMPROVED_V2`` либо
-            запрос явно просит улучшить) — другой, улучшенный вариант с
-            маркером ``MOCK_LLM_IMPROVED_V2`` (E2E отличает v2 от v1);
+    Детерминированный ответ под реальные парсеры приложения. Режим
+    генерации промпта определяется ПО СОДЕРЖИМОМУ сообщений (а не глобальным
+    счётчиком — это безопасно при параллельных сценариях):
+
+      * ЧЕРНОВИК (проход 1) — в messages ещё нет ``MOCK_DRAFT_SEED``:
+        строгий JSON ``{"prompt_text", "parts", "warnings", "assumptions"}``
+        с блоками Цель/Роль/Шаги/Формат, фразой из запроса и маркерами
+        ``MOCK_LLM_TAILORED_PROMPT`` + ``MOCK_DRAFT_SEED``;
+      * САМОКРИТИКА (проход 2) — в messages УЖЕ есть ``MOCK_DRAFT_SEED``
+        (модели передали черновик первого прохода): возвращается финальный
+        JSON с маркерами ``MOCK_LLM_TAILORED_PROMPT`` + ``MOCK_CRITIQUE_FINAL``
+        (БЕЗ подстроки ``MOCK_DRAFT_SEED`` — E2E однозначно отличает проходы);
+      * УЛУЧШЕНИЕ (ACE, ``improve=True``) — в messages есть явные признаки
+        улучшения («Пожелание пользователя к улучшению:», «Улучши текущий
+        промпт», «Текущий промпт:», «Предыдущий промпт:» и т.п.): возвращается
+        JSON с маркерами ``MOCK_LLM_IMPROVED_V2`` + ``MOCK_ACE_IMPROVED``,
+        сохранёнными уникальными токенами базового промпта (``chat_id``,
+        числовые ID) и эхом пожелания пользователя (``improve_note``);
+      * ``FAIL_ONCE_TEST`` в messages — опциональный сбой: ПЕРВЫЙ вызов с этим
+        маркером получает HTTP 500 (ошибка провайдера), повторный — обычный
+        ответ. Состояние сбоя сбрасывается ``POST /__mock/reset``;
       * анализатор задачи (``ProviderTaskAnalyzer``) — строгий JSON по схеме;
       * рефлексия GEPA (``InstructionProposalSignature``) — улучшенная
         инструкция в обрамлении ```...```;
       * всё остальное — короткий детерминированный текст.
-    Задержка ответа по умолчанию 150 мс (``--delay-ms``, для UI 150–250 мс),
-    чтобы в интерфейсе было видно состояние загрузки.
+    Для модели ``zai-glm-5-3-flash`` на seed/improve-запросах content отдаётся
+    СПИСКОМ чанков (thinking + text) — регрессия на chunked-ответы Mistral GLM;
+    для остальных моделей — строкой. Задержка ответа по умолчанию 150 мс
+    (``--delay-ms``, для UI 150–250 мс), чтобы было видно состояние загрузки.
 
 ``GET /health``:
     ``{"ok": true, "service": "mock-openai", "stats": {...}}`` — для ожидания
     готовности в тестах.
 
 ``GET /__mock/stats``:
-    ``{"chat_calls": N, "last_user_messages": [...]}`` — счётчик ВСЕХ вызовов
-    /chat/completions и последние user messages (доказательство для E2E, что
-    промпт реально генерировала «модель», а не офлайн-шаблон). Отладочный
-    локальный endpoint, без авторизации и без секретов.
+    ``{"chat_calls": N, "total_calls": N, "last_user_messages": [...],
+    "calls_log": [{"model": ..., "messages": [...]}, ...]}`` — счётчик ВСЕХ
+    вызовов /chat/completions, последние user messages и журнал последних
+    вызовов (до 30, с усечением длинных сообщений). Отладочный локальный
+    endpoint, без авторизации и без секретов.
+
+``POST /__mock/reset``:
+    Обнуляет счётчики, ``last_user_messages``, ``calls_log`` и состояние
+    fail-once (``FAIL_ONCE_TEST``) без перезапуска mock-сервера. Возвращает
+    ``{"ok": true, "reset": true, "stats": {...}}``.
 
 Авторизация (mock):
     Ожидается ``Authorization: Bearer <key>`` (или ``x-api-key``).
@@ -87,10 +106,19 @@ REJECTED_KEYS = frozenset({"wrong-key"})
 #: Маркеры модельного промпта: E2E отличает v1 от улучшенного v2.
 MOCK_TAILORED_MARKER = "MOCK_LLM_TAILORED_PROMPT"
 MOCK_IMPROVED_MARKER = "MOCK_LLM_IMPROVED_V2"
+#: Маркеры двухпроходной генерации (черновик -> самокритика) и ACE-улучшения.
+MOCK_DRAFT_SEED_MARKER = "MOCK_DRAFT_SEED"
+MOCK_CRITIQUE_FINAL_MARKER = "MOCK_CRITIQUE_FINAL"
+MOCK_ACE_IMPROVED_MARKER = "MOCK_ACE_IMPROVED"
+#: Маркер опционального сбоя: первый вызов -> HTTP 500, повторный -> норма.
+FAIL_ONCE_MARKER = "FAIL_ONCE_TEST"
 
 #: Сколько последних user messages храним для /__mock/stats и их лимит длины.
 _MAX_LAST_USER_MESSAGES = 12
 _MAX_USER_MESSAGE_CHARS = 4000
+#: Журнал последних вызовов /chat/completions (calls_log) для E2E.
+_MAX_CALLS_LOG = 30
+_MAX_CALL_LOG_MESSAGE_CHARS = 8000
 
 #: Задержка ответа на /chat/completions (мс), задаётся из main().
 _CHAT_DELAY_SECONDS = DEFAULT_DELAY_MS / 1000.0
@@ -104,12 +132,29 @@ _STATS: dict[str, Any] = {
     "rejected_auth": 0,
     # Последние user messages (строки) — список заменяется целиком под локом.
     "last_user_messages": [],
+    # Последние вызовы /chat/completions: [{"model": ..., "messages": [...]}].
+    "calls_log": [],
 }
+
+#: Маркеры, для которых сбой FAIL_ONCE_TEST уже произошёл (сбрасывается reset).
+_FAIL_ONCE_SEEN: set[str] = set()
 
 
 def _bump(counter: str) -> None:
     with _STATS_LOCK:
         _STATS[counter] = int(_STATS.get(counter, 0)) + 1
+
+
+def _reset_stats() -> None:
+    """Обнулить все счётчики, журналы и состояние FAIL_ONCE_TEST."""
+    with _STATS_LOCK:
+        _STATS["models_requests"] = 0
+        _STATS["chat_requests"] = 0
+        _STATS["chat_calls"] = 0
+        _STATS["rejected_auth"] = 0
+        _STATS["last_user_messages"] = []
+        _STATS["calls_log"] = []
+        _FAIL_ONCE_SEEN.clear()
 
 
 def _health_stats() -> dict[str, int]:
@@ -127,7 +172,9 @@ def _mock_stats() -> dict[str, Any]:
     with _STATS_LOCK:
         return {
             "chat_calls": int(_STATS.get("chat_calls", 0)),
+            "total_calls": int(_STATS.get("chat_calls", 0)),
             "last_user_messages": list(_STATS.get("last_user_messages") or []),
+            "calls_log": [dict(item) for item in (_STATS.get("calls_log") or [])],
         }
 
 
@@ -237,9 +284,56 @@ def _user_messages(body: dict[str, Any]) -> list[str]:
     return result
 
 
+def _truncate_text(value: Any, limit: int) -> str:
+    text = str(value if value is not None else "")
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _messages_for_log(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Messages запроса для calls_log (структура сохраняется, текст усечён)."""
+    raw = body.get("messages")
+    if not isinstance(raw, list):
+        return []
+    logged: list[dict[str, Any]] = []
+    for message in raw:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            safe_content: Any = _truncate_text(content, _MAX_CALL_LOG_MESSAGE_CHARS)
+        elif isinstance(content, list):
+            parts: list[Any] = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(_truncate_text(part, _MAX_CALL_LOG_MESSAGE_CHARS))
+                elif isinstance(part, dict):
+                    entry = dict(part)
+                    if isinstance(entry.get("text"), str):
+                        entry["text"] = _truncate_text(
+                            entry["text"], _MAX_CALL_LOG_MESSAGE_CHARS
+                        )
+                    parts.append(entry)
+                else:
+                    parts.append(part)
+            safe_content = parts
+        else:
+            safe_content = content
+        logged.append({
+            "role": message.get("role"),
+            "content": safe_content,
+        })
+    return logged
+
+
 def _record_chat_call(body: dict[str, Any]) -> None:
-    """Учесть вызов /chat/completions: счётчик + последние user messages."""
+    """Учесть вызов /chat/completions: счётчики, user messages и calls_log."""
     messages = _user_messages(body)
+    call_entry = {
+        "model": str(body.get("model") or ""),
+        "messages": _messages_for_log(body),
+    }
     with _STATS_LOCK:
         _STATS["chat_requests"] = int(_STATS.get("chat_requests", 0)) + 1
         _STATS["chat_calls"] = int(_STATS.get("chat_calls", 0)) + 1
@@ -247,6 +341,9 @@ def _record_chat_call(body: dict[str, Any]) -> None:
             bucket = list(_STATS.get("last_user_messages") or [])
             bucket.extend(messages)
             _STATS["last_user_messages"] = bucket[-_MAX_LAST_USER_MESSAGES:]
+        log = list(_STATS.get("calls_log") or [])
+        log.append(call_entry)
+        _STATS["calls_log"] = log[-_MAX_CALLS_LOG:]
 
 
 # ---------------------------------------------------------------------------
@@ -345,44 +442,77 @@ def _extract_goal(prompt: str) -> str:
     return _clean_goal(prompt)
 
 
-def _is_improve_request(prompt: str) -> bool:
-    """Запрос на УЛУЧШЕНИЕ промпта (v2) vs первичная генерация (v1).
+#: Явные признаки ACE-улучшения в сообщении (мета-промпт improve / improve_note).
+_IMPROVE_MARKERS = (
+    "пожелание пользователя к улучшению",
+    "улучши текущий промпт",
+    "улучши этот промпт",
+    "улучши промпт",
+    "доработай промпт",
+    "текущий промпт:",
+    "предыдущий промпт:",
+    "базовый промпт:",
+    "improve the following prompt",
+    "current prompt:",
+)
 
-    Признаки: в messages уже есть текст предыдущего промпта (маркеры v1/v2)
-    или в начале запроса явно просят улучшить/доработать промпт.
+#: Токены-детали, которые ACE/самокритика обязаны сохранить без изменений.
+_DETAIL_ID_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9]*_ids?\b")
+_DETAIL_NUM_RE = re.compile(r"\b\d{4,}\b")
+_IMPROVE_NOTE_RE = re.compile(
+    r"Пожелание пользователя к улучшению\s*:\s*([^\n]+)", re.IGNORECASE
+)
+
+
+def _detect_generation_mode(prompt: str) -> str:
+    """Режим ответа по СОДЕРЖИМОМУ сообщений: improve | critique | draft.
+
+    Порядок важен: явные признаки ACE-улучшения сильнее всего (улучшение
+    быстрого черновика содержит и improve-секцию, и ``MOCK_DRAFT_SEED``);
+    затем идёт самокритика (в сообщении уже есть черновик с
+    ``MOCK_DRAFT_SEED``); иначе — первичный черновик.
     """
-    if MOCK_IMPROVED_MARKER in prompt or MOCK_TAILORED_MARKER in prompt:
-        return True
     lower = prompt.lower()
-    # Явные маркеры секции улучшения из мета-промпта (не путать с фразой
-    # «без доработки» в обычном запросе генерации).
-    if any(marker in lower for marker in (
-        "улучши текущий промпт",
-        "текущий промпт:",
-        "предыдущий промпт:",
-        "базовый промпт:",
-        "improve the following prompt",
-        "current prompt:",
-    )):
-        return True
+    if MOCK_ACE_IMPROVED_MARKER in prompt:
+        return "improve"
+    if any(marker in lower for marker in _IMPROVE_MARKERS):
+        return "improve"
+    if MOCK_DRAFT_SEED_MARKER in prompt:
+        return "critique"
+    if MOCK_IMPROVED_MARKER in prompt:
+        return "improve"
     head = prompt[:220].lower().lstrip()
     if head.startswith(("улучш", "доработай", "improve", "enhance", "make it better")):
-        return "prompt_text" in lower or "промпт" in head
-    return False
+        if "prompt_text" in lower or "промпт" in head:
+            return "improve"
+    return "draft"
+
+
+def _is_improve_request(prompt: str) -> bool:
+    """Запрос на ACE-УЛУЧШЕНИЕ промпта (v2) vs черновик/самокритика."""
+    return _detect_generation_mode(prompt) == "improve"
 
 
 def _is_seed_prompt_request(prompt: str) -> bool:
-    """Похож ли запрос на генерацию/улучшение исходного промпта (JSON-схема)."""
-    if MOCK_TAILORED_MARKER in prompt or MOCK_IMPROVED_MARKER in prompt:
-        return True
+    """Похож ли запрос на генерацию/улучшение исходного промпта (JSON-схема).
+
+    Важно: одного наличия маркеров ``MOCK_*`` недостаточно — сам готовый
+    промпт (результат генерации) может уходить в шаг цепочки как обычный
+    текст задачи. Признак запроса к генератору — JSON-схема с ``prompt_text``
+    или явная мета-инструкция генератора.
+    """
     lower = prompt.lower()
     if "prompt_text" in lower:
         return True
-    return (
+    if (
         "генератор исходных" in lower
         or "seed-промпт" in lower
         or "seed промпт" in lower
-    )
+    ):
+        return True
+    if "верни строго json" in lower or "строгий json" in lower:
+        return "промпт" in lower or "prompt" in lower
+    return False
 
 
 def _kind_pairs(prompt: str) -> list[tuple[str, str]]:
@@ -399,9 +529,14 @@ def _kind_pairs(prompt: str) -> list[tuple[str, str]]:
 
 
 def _seed_v1_text(goal: str, kind: str, title: str) -> str:
-    """Содержательный модельный промпт v1 (не шаблонная болванка)."""
+    """Содержательный модельный промпт v1 (черновик первого прохода).
+
+    Маркер ``MOCK_DRAFT_SEED`` РЯДОМ с существующими маркерами v1: по его
+    наличию в сообщении второго прохода mock понимает, что ему дали черновик
+    для самокритики, а E2E отличает проход 1 от прохода 2.
+    """
     return (
-        f"{MOCK_TAILORED_MARKER} · v1 (mock-модель, {kind})\n"
+        f"{MOCK_TAILORED_MARKER} · {MOCK_DRAFT_SEED_MARKER} · v1 (mock-модель, {kind})\n"
         f"Цель: {goal}\n"
         "Роль: Ты — опытный специалист по теме запроса; отвечай на русском языке, "
         "конкретно и по делу.\n"
@@ -413,6 +548,113 @@ def _seed_v1_text(goal: str, kind: str, title: str) -> str:
         "Формат: структурированный текст с заголовками и короткими абзацами.\n"
         f"Артефакт: {title}."
     )
+
+
+def _preserved_details(text: str) -> list[str]:
+    """Уникальные токены-детали (chat_id, числовые ID) из текста, без маркеров."""
+    details: list[str] = []
+    for pattern in (_DETAIL_ID_RE, _DETAIL_NUM_RE):
+        for match in pattern.finditer(text or ""):
+            token = match.group(0)
+            if token.startswith("MOCK_"):
+                continue
+            if token not in details:
+                details.append(token)
+            if len(details) >= 8:
+                return details
+    return details
+
+
+def _extract_base_prompt(prompt: str) -> str:
+    """Текущий (базовый) промпт из improve-сообщения (между <<< >>> или после метки)."""
+    match = re.search(
+        r"Текущий промпт:\s*\n?<<<\s*\n?(.*?)\n?>>>",
+        prompt,
+        re.DOTALL,
+    )
+    if match:
+        return match.group(1).strip()
+    match = re.search(
+        r"(?:Предыдущий|Текущий|Базовый) промпт:\s*\n?(.*?)(?=\n\s*Пожелание пользователя к улучшению|\Z)",
+        prompt,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
+def _extract_improve_note(prompt: str) -> str:
+    """Пожелание пользователя к улучшению (improve_note) из сообщения."""
+    match = _IMPROVE_NOTE_RE.search(prompt or "")
+    if not match:
+        return ""
+    return " ".join(match.group(1).split()).strip()[:400]
+
+
+def _seed_critique_text(goal: str, kind: str, title: str, prompt: str) -> str:
+    """Финальный промпт после самокритики (проход 2).
+
+    Сохраняет контекст задачи и детали черновика (chat_id и т.п.), НО НЕ
+    содержит подстроки ``MOCK_DRAFT_SEED`` — E2E однозначно отличает
+    результат второго прохода от первого.
+    """
+    details = _preserved_details(prompt)
+    lines = [
+        f"{MOCK_TAILORED_MARKER} · {MOCK_CRITIQUE_FINAL_MARKER} · финальная версия "
+        f"после самокритики (mock-модель, {kind})",
+        f"Цель: {goal}",
+        "Роль: Ты — опытный специалист и критичный редактор; отвечай на русском языке, "
+        "точно и по делу.",
+        "Шаги:",
+        f"1. Сформулируй ключевой запрос одной фразой: {goal}.",
+        "2. Собери только подтверждённые факты из запроса; допущения вынеси отдельным списком.",
+        "3. Учти краевые случаи и проверь, что порядок шагов не создаёт противоречий.",
+        "4. Отредактируй тон и убери воду; проверь, что каждое утверждение опирается на данные.",
+        "Формат: заголовок, короткие абзацы, при необходимости маркированный список.",
+    ]
+    if details:
+        lines.append("Сохранённые детали: " + ", ".join(details) + ".")
+    lines.append(
+        "Критерии проверки: соответствие цели, полнота сырья, отсутствие выдуманных фактов, "
+        "ясный и проверяемый формат."
+    )
+    lines.append(f"Артефакт: {title}.")
+    return "\n".join(lines)
+
+
+def _seed_ace_text(
+    goal: str,
+    kind: str,
+    title: str,
+    base_prompt: str,
+    note: str,
+) -> str:
+    """ACE-улучшение: точечные дельты с сохранением деталей и учётом improve_note."""
+    base = base_prompt or ""
+    details = _preserved_details(base) or _preserved_details(goal)
+    lines = [
+        f"{MOCK_IMPROVED_MARKER} · {MOCK_ACE_IMPROVED_MARKER} · v2 "
+        f"(ACE-улучшение mock-моделью, {kind})",
+        f"{MOCK_TAILORED_MARKER} · v1 → точечно улучшено (ACE)",
+        f"Цель: {goal}",
+        "Роль: Ты — опытный специалист и критичный редактор; отвечай на русском языке, "
+        "точно и по делу.",
+        "Шаги:",
+        f"1. Сформулируй ключевой запрос одной фразой: {goal}.",
+        "2. Сохрани без изменений конкретные детали исходного промпта: инструменты, "
+        "поля, идентификаторы, пагинацию/дедупликацию, порядок шагов и ограничения.",
+        "3. Внеси точечные усиления по пожеланию пользователя, не переписывая промпт с нуля.",
+        "4. Проверь, что каждое утверждение опирается на данные, и убери воду.",
+        "Формат: заголовок, короткие абзацы, при необходимости маркированный список.",
+    ]
+    if details:
+        lines.append("Сохранённые детали: " + ", ".join(details) + ".")
+    if note:
+        lines.append("Улучшено по пожеланию пользователя: " + note + ".")
+    lines.append(f"Артефакт: {title}.")
+    return "\n".join(lines)
+
 
 
 def _seed_v2_text(goal: str, kind: str, title: str) -> str:
@@ -435,17 +677,25 @@ def _seed_v2_text(goal: str, kind: str, title: str) -> str:
 
 
 def _seed_prompt_answer(prompt: str) -> str:
-    """Ответ под PromptGenerator(method="provider") — строгий JSON."""
+    """Ответ под PromptGenerator(method="provider") — строгий JSON.
+
+    Режим выбирается по содержимому сообщений: черновик первого прохода,
+    самокритика второго прохода (в сообщении уже есть ``MOCK_DRAFT_SEED``)
+    или ACE-улучшение (явные признаки improve / ``improve_note``).
+    """
     goal = _extract_goal(prompt)
-    improve = _is_improve_request(prompt)
+    mode = _detect_generation_mode(prompt)
+    base_prompt = _extract_base_prompt(prompt) if mode == "improve" else ""
+    note = _extract_improve_note(prompt) if mode == "improve" else ""
     pairs = _kind_pairs(prompt)
     parts: list[dict[str, str]] = []
     for kind, title in pairs:
-        text = (
-            _seed_v2_text(goal, kind, title)
-            if improve
-            else _seed_v1_text(goal, kind, title)
-        )
+        if mode == "improve":
+            text = _seed_ace_text(goal, kind, title, base_prompt, note)
+        elif mode == "critique":
+            text = _seed_critique_text(goal, kind, title, prompt)
+        else:
+            text = _seed_v1_text(goal, kind, title)
         parts.append({
             "artifact_kind": kind,
             "title": title,
@@ -610,6 +860,17 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self._path()
+        if path == "/__mock/reset":
+            # Сброс счётчиков/логов/fail-once без перезапуска mock-сервера.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 0:
+                    self.rfile.read(length)
+            except Exception:
+                pass
+            _reset_stats()
+            self._send_json(200, {"ok": True, "reset": True, "stats": _mock_stats()})
+            return
         if not path.endswith("/chat/completions"):
             self._error(404, "Not found (mock openai).", "not_found", "not_found")
             return
@@ -632,11 +893,29 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
 
         _record_chat_call(body)
 
+        prompt = _joined_prompt(body)
+
+        # Опциональный сбой: первый вызов с маркером FAIL_ONCE_TEST получает
+        # HTTP 500 (ошибка провайдера), повторный (например, resume шага
+        # цепочки или retry) — обычный ответ до POST /__mock/reset.
+        if FAIL_ONCE_MARKER in prompt:
+            with _STATS_LOCK:
+                already_failed = FAIL_ONCE_MARKER in _FAIL_ONCE_SEEN
+                if not already_failed:
+                    _FAIL_ONCE_SEEN.add(FAIL_ONCE_MARKER)
+            if not already_failed:
+                self._error(
+                    500,
+                    "Временная ошибка провайдера (mock FAIL_ONCE_TEST).",
+                    "server_error",
+                    "mock_fail_once",
+                )
+                return
+
         delay = max(0.0, min(2.0, _CHAT_DELAY_SECONDS))
         if delay:
             time.sleep(delay)
 
-        prompt = _joined_prompt(body)
         content: Any = _chat_answer_content(prompt)
         model = str(body.get("model") or "")
         # Регрессия живого Mistral GLM: content может быть СПИСКОМ чанков

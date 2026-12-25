@@ -1252,7 +1252,7 @@ async function scenario7(browser) {
           const genBtn = page.locator('[data-testid="generate-ai-btn"], #btn-submit-task').first();
           assert(await genBtn.count() && await genBtn.isVisible(), 'главная кнопка «Создать промпт» не видна');
           const chip = page.locator('[data-testid="example-chip"], #examples-list button').first();
-          assert(await chip.count() && await chip.isVisible(), 'чипсы примеров не видны под полем');
+          assert(!(await chip.count()) || !(await chip.isVisible()), 'чипсы примеров должны быть удалены с экрана «Новый промпт»');
         }
         await shot(page, 'master-prompt-empty-' + pass.theme + '-' + pass.width + '.png');
 

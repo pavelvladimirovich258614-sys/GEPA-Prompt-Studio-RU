@@ -134,6 +134,7 @@
   // ============================================================
 
   const POLL_INTERVAL_MS = 1000;
+  const CHAIN_POLL_INTERVAL_MS = 400;
 
   const appState = {
     demoMode: false,
@@ -164,6 +165,9 @@
     chainRunStatus: null,
     chainPollTimer: null,
     chainPendingConfirm: null,
+    chains: [],
+    chainSearch: '',
+    chainDeleteId: null,
     // Подключения: верхний пикер и результат теста до сохранения.
     connectionTest: null,
     topPicker: null,
@@ -255,18 +259,21 @@
   const MODES = [
     {
       id: 'QUICK',
-      title: 'QUICK — быстрый',
-      description: 'Без оптимизации и без вызовов моделей: исходный промпт плюс честные правила применения. Улучшение не доказывается.',
+      title: 'Быстрый просмотр (без ИИ, бесплатно)',
+      description: 'Не вызывает модели и не улучшает промпт: показывает исходный текст и правила применения.',
+      help: 'Бесплатный режим без вызовов моделей: никаких изменений текста и никакой оплаты.',
     },
     {
       id: 'PRO',
-      title: 'PRO — оптимизация текста',
-      description: 'GEPA улучшает текст промпта по явным критериям (несколько вызовов модели рефлексии). Заявляется только изменение оценки текста, не результата генерации.',
+      title: 'Переписать текст промпта (GEPA)',
+      description: 'Модель улучшает сам текст инструкции по критериям, но ответы на реальные задачи при этом не проверяются.',
+      help: 'GEPA улучшает формулировки промпта по критериям текста и расходует токены модели рефлексии. Ответы на реальные задачи не проверяются.',
     },
     {
       id: 'DEEP',
-      title: 'DEEP — глубокое сравнение',
-      description: 'Исходный и оптимизированный промпты выполняются на одинаковых примерах, ответы сравниваются по критериям. Результат может не улучшиться — это честно фиксируется.',
+      title: 'Проверка в деле (сравнение ответов)',
+      description: 'Модель выполняет одинаковые задачи со старым и новым промптом, ответы сравниваются. Точнее, но дольше и расходует больше токенов.',
+      help: 'GEPA выполняет одинаковые примеры со старым и новым промптом и сравнивает ответы. Дольше и дороже, зато проверяет результат на деле.',
     },
   ];
 
@@ -579,7 +586,8 @@
     return SECTIONS[name] ? name : 'new';
   }
 
-  function showSection(name) {
+  function showSection(name, options) {
+    const opts = options || {};
     Object.keys(SECTIONS).forEach((key) => {
       const section = document.getElementById('section-' + key);
       if (section) section.hidden = key !== name;
@@ -591,13 +599,12 @@
         link.removeAttribute('aria-current');
       }
     });
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    if (opts.scroll !== false) window.scrollTo({ top: 0, behavior: 'auto' });
     onSectionShown(name);
   }
 
   function onSectionShown(name) {
     if (name === 'new') {
-      if (!appState.examplesLoaded) loadExamples();
       loadPromptModelChoices();
       mountStaticHelp();
     } else if (name === 'prompt') {
@@ -1059,6 +1066,23 @@
     }
   }
 
+  function selectedPromptQuality() {
+    const checked = document.querySelector('input[name="prompt-quality"]:checked');
+    const value = checked ? checked.value : 'pro';
+    return value === 'fast' ? 'fast' : 'pro';
+  }
+
+  function resetNewPlanForQualityChange() {
+    const slot = $('#new-budget-slot');
+    if (slot) clear(slot);
+    appState.newPendingImprove = null;
+    const host = $('#prompt-result-slot');
+    if (host) {
+      const card = host.querySelector('[data-testid="price-required-card"]');
+      if (card) card.remove();
+    }
+  }
+
   function setGenerateBusy(busy) {
     const btn = $('#btn-submit-task');
     if (!btn) return;
@@ -1123,6 +1147,14 @@
       details.push('Заявленная цена за 1 млн: вход '
         + (role.price_input === null || role.price_input === undefined ? 'неизвестна' : fmtUsd(role.price_input))
         + ', выход ' + (role.price_output === null || role.price_output === undefined ? 'неизвестна' : fmtUsd(role.price_output)));
+    }
+    const maxCalls = planned && planned.budget && planned.budget.max_calls;
+    if (maxCalls) details.push('Запланировано вызовов модели: ' + maxCalls);
+    const bodyQuality = pending && pending.body && pending.body.quality;
+    if (bodyQuality === 'pro' && pending.body && pending.body.improve !== true) {
+      details.push('Режим «Профессионально»: черновик + самокритика (2 прохода)');
+    } else if (bodyQuality === 'fast' && pending && pending.body && pending.body.improve !== true) {
+      details.push('Режим «Быстро»: 1 проход');
     }
     details.push('Стоимость зависит от длины ответа; гарантированного жёсткого лимита нет.');
     box.append(el('div', { class: 'budget-details', text: details.join(' · ') }));
@@ -1440,7 +1472,8 @@
         handlePromptSuccess(prompt, { selection: null });
         return;
       }
-      const body = { generator: 'provider' };
+      const quality = selectedPromptQuality();
+      const body = { generator: 'provider', quality: quality };
       const selection = { connection_id: choice.connection_id, model_id: choice.model_id };
       body.selection = selection;
       const pending = { kind: 'generate', userText: raw, selection: selection };
@@ -1509,11 +1542,15 @@
       return;
     }
     const selection = { connection_id: choice.connection_id, model_id: choice.model_id };
+    const improveNoteEl = document.querySelector('[data-testid="improve-note"]');
+    const improveNote = improveNoteEl && improveNoteEl.value ? improveNoteEl.value.trim() : '';
     const body = {
       generator: 'provider',
       selection: selection,
       improve: true,
+      quality: 'fast',
       base_prompt_text: appState.newCurrentText || '',
+      improve_note: improveNote || null,
     };
     appState.promptBusy = true;
     setGenerateBusy(true);
@@ -1626,11 +1663,24 @@
     try {
       const data = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions');
       appState.newVersions = (data && data.versions) || [];
+      appState.versions = appState.newVersions;
+      appState.versionsTaskId = taskId;
       renderNewVersionsList();
+      renderVersionsList();
+      renderVersionCompareControls();
+      renderVersionExport();
+      updateVersionEditorNote(appState.newPrompt || null);
+      const status = $('#versions-status');
+      if (status && !status.textContent) {
+        status.textContent = 'Версий: ' + appState.newVersions.length + ' — выберите версию кликом.';
+      }
       if (appState.newShowDiff) renderNewVersionDiff();
     } catch (err) {
       appState.newVersions = [];
       renderNewVersionsList();
+      renderVersionsList();
+      const status = $('#versions-status');
+      if (status) status.textContent = 'Версии недоступны: ' + err.message;
     }
   }
 
@@ -1762,7 +1812,18 @@
       text: info.text,
     }));
     card.append(head);
-    card.append(el('p', { class: 'muted small', text: 'Готовый промпт можно скопировать, улучшить моделью или сохранить как версию.' }));
+    const quality = prompt.quality || selectedPromptQuality();
+    const passes = Number(prompt.passes_executed || (prompt.source === 'model' ? (quality === 'pro' ? 2 : 1) : 0));
+    if (prompt.version_note) {
+      card.append(el('p', { class: 'muted small', 'data-testid': 'version-note', text: prompt.version_note }));
+    }
+    if (prompt.source === 'model') {
+      card.append(el('p', { class: 'muted small', 'data-testid': 'passes-note', text: 'Проходов модели: ' + passes + (quality === 'pro' ? ' (черновик + самокритика)' : ' (быстрый режим)') }));
+    }
+    if (quality === 'pro' && passes === 1) {
+      card.append(warnBox('Вторая стадия самокритики не удалась — показан промпт первого прохода. Можно нажать «Улучшить» или повторить создание.'));
+    }
+    card.append(el('p', { class: 'muted small', text: 'Готовый промпт можно скопировать, улучшить моделью, продолжить в цепочке или сохранить как версию.' }));
     const out = el('pre', { class: 'prompt-output', 'data-testid': 'prompt-output' });
     out.textContent = appState.newCurrentText;
     card.append(out);
@@ -1775,7 +1836,7 @@
     }
     const warnings = otherWarnings(prompt);
     if (warnings.length) {
-      card.append(el('details', { class: 'advanced-block' },
+      card.append(el('details', { class: 'advanced-block', open: true },
         el('summary', { text: 'Предупреждения' }),
         el('ul', { class: 'plain-list' }, warnings.map((item) => el('li', { text: item })))));
     }
@@ -1787,7 +1848,7 @@
       class: 'btn btn-primary', type: 'button', 'data-testid': 'prompt-copy-btn', text: 'Скопировать',
     });
     const improveBtn = el('button', {
-      class: 'btn btn-ghost', type: 'button', 'data-testid': 'prompt-improve-btn', text: 'Улучшить',
+      class: 'btn btn-secondary', type: 'button', 'data-testid': 'prompt-improve-btn', text: 'Улучшить',
     });
     const saveBtn = el('button', {
       class: 'btn btn-ghost', type: 'button', 'data-testid': 'prompt-save-btn', text: 'Сохранить',
@@ -1803,11 +1864,52 @@
       appState.newShowDiff = !appState.newShowDiff;
       renderNewVersionDiff();
     });
-    card.append(el('div', { class: 'row-gap' }, copyBtn, improveBtn, saveBtn, feedback));
+    const deleteBtn = el('button', {
+      class: 'btn btn-danger', type: 'button', 'data-testid': 'delete-prompt-version', text: 'Удалить',
+    });
+    deleteBtn.addEventListener('click', () => {
+      const versionId = appState.newCurrentVersionId || appState.promptVersionId
+        || (appState.newPrompt && appState.newPrompt.version_id);
+      if (!versionId) return;
+      const versionNumber = (appState.newPrompt && appState.newPrompt.version_number)
+        || (appState.newSelectedVersion && appState.newSelectedVersion.version_number) || '—';
+      const taskId = (appState.newTask && appState.newTask.task_id) || appState.currentTaskId;
+      if (!taskId) return;
+      askDeleteVersion(versionId, versionNumber, taskId, card);
+    });
+    card.append(el('div', { class: 'row-gap prompt-actions prompt-result-actions' }, copyBtn, improveBtn, saveBtn, deleteBtn, feedback));
+
+    const improveRow = el('div', { class: 'improve-row' });
+    const improveLabelWrap = el('div', { class: 'label-with-help' },
+      el('label', { for: 'prompt-improve-note', text: 'Что улучшить?' }));
+    const improveNote = el('input', {
+      class: 'input', type: 'text', id: 'prompt-improve-note',
+      'data-testid': 'improve-note', autocomplete: 'off',
+      placeholder: 'Что улучшить? (необязательно) — напр., добавить критерии проверки',
+    });
+    improveNote.addEventListener('input', () => {
+      const pending = appState.newPendingImprove;
+      if (pending) {
+        appState.newPendingImprove = null;
+        clearBudgetConfirm();
+      }
+    });
+    improveRow.append(improveLabelWrap, improveNote);
+    card.append(improveRow);
+
+    const chainBtn = el('button', {
+      class: 'btn btn-secondary', type: 'button',
+      'data-testid': 'send-to-chain', text: 'Продолжить в цепочке',
+    });
+    chainBtn.addEventListener('click', () => toggleChainTargetPanel(card));
+    const chainWrap = el('div', { class: 'send-to-chain-row' },
+      el('span', { class: 'label-with-help' }, chainBtn));
+    card.append(chainWrap);
+    const targetHost = el('div', { id: 'chain-target-host' });
+    card.append(targetHost);
+
     card.append(el('div', { id: 'new-budget-slot' }));
-    card.append(el('h4', { text: 'Версии промпта' }));
-    card.append(el('div', { id: 'new-versions-list', class: 'version-list', 'data-testid': 'prompt-versions' }));
-    card.append(el('div', { class: 'row-gap' }, diffBtn));
+    card.append(el('div', { class: 'row-gap prompt-diff-actions' }, diffBtn));
     const diffSlot = el('div', { id: 'new-diff-slot', class: 'version-diff', 'data-testid': 'prompt-diff' });
     diffSlot.hidden = !appState.newShowDiff;
     card.append(diffSlot);
@@ -1820,6 +1922,9 @@
     renderNewVersionsList();
     if (appState.newShowDiff) renderNewVersionDiff();
     mountElementHelp(card, 'new-result-card');
+    mountTipNextTo(improveLabelWrap.firstChild, 'Опишите, что хочется поправить в текущем промпте: модель улучшит его точечно, сохранив сильные детали и конкретику — за 1 запрос к модели.', 'improve-note');
+    mountTipNextTo(chainBtn, 'Перенесёт этот промпт в цепочку задач — вы сможете добавить следующие шаги (выполнить, проверить, собрать итог), запускать их по очереди и вернуться к цепочке позже. Сама цепочка сохраняется на сервере.', 'send-to-chain');
+    mountTipNextTo(deleteBtn, 'Удаляет выбранную версию из истории и с экрана. Если удалена последняя версия — очищаются и список справа, и поле слева.', 'delete-prompt-version');
   }
 
   async function generateNewPrompt(taskId) {
@@ -1828,6 +1933,15 @@
 
   async function submitNewTask() {
     await runModelPromptFromRaw($('#request-text') ? $('#request-text').value : '', {});
+  }
+
+  function clearTaskInput() {
+    const input = $('#request-text');
+    if (input) {
+      input.value = '';
+      input.focus();
+    }
+    setInlineError($('#new-error'), null);
   }
 
   // ============================================================
@@ -2009,6 +2123,9 @@
       const parts = value.split('|');
       const selection = { connection_id: parts[0] || '', model_id: parts.slice(1).join('|') };
       body.selection = selection;
+      // На стенде проверки создаём отправную версию за 1 запрос; двухпроходный
+      // режим доступен на экране «Новый промпт» со своим планом и подтверждением.
+      body.quality = 'fast';
       const pending = appState.promptPendingConfirm;
       if (pending && pending.taskId === taskId) {
         const check = $('#prompt-confirm-paid');
@@ -2136,22 +2253,24 @@
     clear(container);
     MODES.forEach((mode) => {
       const radioId = 'mode-' + mode.id.toLowerCase();
-      const card = el('div', { class: 'mode-card' + (mode.id === appState.mode ? ' selected' : '') },
-        el('div', { class: 'field-check' },
-          el('input', {
-            type: 'radio',
-            name: 'experiment-mode',
-            id: radioId,
-            value: mode.id,
-            checked: mode.id === appState.mode,
-          }),
-          el('label', { for: radioId }, el('strong', { text: mode.title }))),
+      const labelWrap = el('div', { class: 'field-check' },
+        el('input', {
+          type: 'radio',
+          name: 'experiment-mode',
+          id: radioId,
+          value: mode.id,
+          checked: mode.id === appState.mode,
+        }),
+        el('label', { for: radioId }, el('strong', { text: mode.title })));
+      const card = el('div', { class: 'mode-card' + (mode.id === appState.mode ? ' selected' : ''), 'data-mode': mode.id },
+        labelWrap,
         el('p', { class: 'muted small', text: mode.description }));
       const input = card.querySelector('input[type="radio"]');
       input.addEventListener('change', () => {
         appState.mode = mode.id;
         onModeChanged();
       });
+      mountTipNextTo(labelWrap.querySelector('label'), mode.help, 'mode-' + mode.id.toLowerCase());
       container.append(card);
     });
   }
@@ -2510,9 +2629,9 @@
     const list = el('ul', { class: 'item-list' });
     steps.forEach((step, index) => {
       const stateLabel = CHAIN_STATUS_LABELS[step.state] || step.state || '—';
-      const item = el('li', { class: 'item-card chain-step' });
+      const item = el('li', { class: 'item-card chain-step chain-result-card', 'data-testid': 'chain-result-card' });
       item.append(el('div', { class: 'row-gap' },
-        el('strong', { text: 'Шаг ' + (index + 1) + ': ' + (step.title || step.step_id || 'без названия') }),
+        el('strong', { text: 'Результат шага ' + (index + 1) + ': ' + (step.title || step.step_id || 'без названия') }),
         badge(stateLabel, chainStepKind(step.state)),
         step.calls !== undefined && step.calls !== null
           ? el('span', { class: 'muted small', text: 'вызовов: ' + step.calls })
@@ -2520,9 +2639,14 @@
       if (step.goal) item.append(el('p', { class: 'muted small', text: 'Цель: ' + step.goal }));
       if (step.error) item.append(errorBox('Ошибка шага: ' + step.error));
       if (step.result_text) {
-        item.append(el('details', { class: 'part-card' },
-          el('summary', {}, el('strong', { text: 'Результат шага' })),
-          codeBlock(step.result_text)));
+        const resultBox = el('div', { class: 'chain-result-text' });
+        resultBox.append(el('pre', { class: 'chain-result-pre', 'data-testid': 'chain-result-text', text: step.result_text }));
+        const copyBtn = el('button', {
+          class: 'btn btn-ghost btn-small', type: 'button', 'data-testid': 'chain-result-copy', text: 'Скопировать',
+        });
+        copyBtn.addEventListener('click', () => copyToClipboard(step.result_text));
+        resultBox.append(el('div', { class: 'row-gap' }, copyBtn));
+        item.append(resultBox);
       }
       if (step.cost_note) item.append(el('p', { class: 'muted small', text: step.cost_note }));
       list.append(item);
@@ -2863,6 +2987,11 @@
   // ============================================================
   // 10. Section "AI providers and models" (cards, inline editor, themes)
   // ============================================================
+
+  function safeDomId(prefix, value) {
+    return String(prefix || 'id') + '-' + String(value === null || value === undefined ? '' : value)
+      .replace(/[^A-Za-z0-9_-]/g, '_');
+  }
 
   function uidPart(value) {
     return String(value || '').replace(/[^a-zA-Z0-9_-]/g, '-');
@@ -4245,79 +4374,233 @@
   };
 
   let chainDraft = null; // the chain being edited (plain object)
+  let chainDraftDirty = false;
+
+  function newClientStepId() {
+    return 'step-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e6).toString(36);
+  }
+
+  function stepsPlural(count) {
+    const n = Number(count || 0);
+    const mod10 = n % 10;
+    const mod100 = n % 100;
+    if (mod10 === 1 && mod100 !== 11) return n + ' шаг';
+    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return n + ' шага';
+    return n + ' шагов';
+  }
+
+  function promptTitleSuggestion(text) {
+    const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return 'Цепочка по промпту';
+    const short = cleaned.length > 45 ? cleaned.slice(0, 45).trim() + '…' : cleaned;
+    return 'Цепочка: ' + short;
+  }
+
+  function literalDefaultInput() {
+    return 'Выполни инструкцию шага как задачу пользователя.';
+  }
+
+  function makeLiteralStep(promptText, title) {
+    return {
+      step_id: newClientStepId(),
+      title: String(title || '').trim() || 'Выполнить промпт',
+      goal: '',
+      prompt_text: String(promptText || ''),
+      input_mode: 'literal',
+      input_value: literalDefaultInput(),
+      from_step: null,
+      expected_format: '',
+      model_selector: null,
+    };
+  }
+
+  function makeNextStep(previous) {
+    const step = {
+      step_id: newClientStepId(),
+      title: '',
+      goal: '',
+      prompt_text: '',
+      input_mode: 'literal',
+      input_value: literalDefaultInput(),
+      from_step: null,
+      expected_format: '',
+      model_selector: null,
+    };
+    if (previous && previous.step_id) {
+      step.input_mode = 'from_step';
+      step.from_step = previous.step_id;
+      step.input_value = null;
+    }
+    return step;
+  }
+
+  function serializeStepsForApi(steps) {
+    return (steps || []).map((step, index) => {
+      const inputMode = step.input_mode || 'literal';
+      let inputValue = step.input_value === undefined ? null : step.input_value;
+      let fromStep = step.from_step || null;
+      if (inputMode === 'literal' && !(inputValue || '').trim()) inputValue = literalDefaultInput();
+      if (inputMode === 'from_step' && !fromStep) {
+        const prev = steps[index - 1];
+        fromStep = prev ? prev.step_id : null;
+      }
+      return {
+        step_id: step.step_id || newClientStepId(),
+        title: String(step.title || '').trim() || ('Шаг ' + (index + 1)),
+        goal: step.goal || '',
+        prompt_text: step.prompt_text || '',
+        prompt_version_id: step.prompt_version_id || null,
+        input_mode: inputMode,
+        input_value: inputMode === 'from_step' ? null : inputValue,
+        from_step: inputMode === 'from_step' ? fromStep : null,
+        expected_format: step.expected_format || '',
+        model_selector: step.model_selector ? {
+          connection_id: step.model_selector.connection_id,
+          model_id: step.model_selector.model_id,
+        } : null,
+      };
+    });
+  }
+
+  function normalizeStepLinks() {
+    if (!chainDraft || !Array.isArray(chainDraft.steps)) return;
+    chainDraft.steps.forEach((step, index) => {
+      if (!step.step_id) step.step_id = newClientStepId();
+      if (step.input_mode === 'from_step') {
+        const prev = chainDraft.steps[index - 1];
+        step.from_step = prev ? prev.step_id : null;
+      }
+    });
+  }
 
   async function loadChains() {
     const box = $('#chains-list');
-    renderLoading(box, 'Загружаем цепочки…');
+    if (box && !(appState.chains || []).length) renderLoading(box, 'Загружаем цепочки…');
     try {
       const data = await api('api/chains');
-      const chains = (data && data.chains) || [];
-      if (!chains.length) {
-        clear(box);
-        box.append(el('p', { class: 'muted small', text: 'Цепочек пока нет. Создайте цепочку или откройте шаблон по задаче.' }));
-        return;
-      }
-      renderChainsList(box, chains);
+      appState.chains = (data && data.chains) || [];
+      renderChainsList();
     } catch (err) {
-      clear(box);
-      box.append(errorBox('Не удалось загрузить цепочки: ' + err.message));
+      if (box) {
+        clear(box);
+        box.append(errorBox('Не удалось загрузить цепочки: ' + err.message));
+      }
     }
   }
 
-  function renderChainsList(container, chains) {
-    clear(container);
-    const list = el('ul', { class: 'item-list' });
-    chains.forEach((chain) => {
-      const item = el('li', { class: 'item-card' });
-      item.append(el('div', { class: 'row-gap' },
-        el('strong', { text: chain.title || 'Цепочка' }),
-        chain.origin === 'template' ? badge('шаблон', 'muted') : null));
-      item.append(el('div', { class: 'muted small', text: 'Шагов: ' + (chain.steps ? chain.steps.length : 0) }));
-      const actions = el('div', { class: 'row-gap' });
-      actions.append(el('button', {
-        class: 'btn btn-ghost btn-small', type: 'button', text: 'Открыть',
-        onclick: () => openChainEditor(chain),
+  function renderChainsList() {
+    const box = $('#chains-list');
+    if (!box) return;
+    clear(box);
+    const query = String(appState.chainSearch || '').trim().toLowerCase();
+    const all = appState.chains || [];
+    const filtered = query
+      ? all.filter((chain) => String(chain.title || 'Цепочка').toLowerCase().indexOf(query) !== -1)
+      : all;
+    if (!all.length) {
+      box.append(el('p', { class: 'muted small chain-list-empty', text: 'Цепочек пока нет. Нажмите «+ Новая цепочка» или перенесите готовый промпт кнопкой «Продолжить в цепочке».' }));
+      return;
+    }
+    if (!filtered.length) {
+      box.append(el('p', { class: 'muted small chain-list-empty', text: 'По запросу ничего не найдено.' }));
+      return;
+    }
+    const list = el('ul', { class: 'chain-list-items' });
+    filtered.forEach((chain) => {
+      const count = chain.steps_count !== undefined && chain.steps_count !== null
+        ? chain.steps_count
+        : (Array.isArray(chain.steps) ? chain.steps.length : 0);
+      const active = chainDraft && chainDraft.chain_id === chain.chain_id;
+      const item = el('li', {});
+      const btn = el('button', {
+        class: 'chain-list-item' + (active ? ' is-active' : ''),
+        type: 'button',
+        'data-testid': 'chain-list-item',
+        'data-chain-id': chain.chain_id,
+        'aria-current': active ? 'true' : null,
+      });
+      btn.append(el('strong', { class: 'chain-list-title', text: chain.title || 'Цепочка' }));
+      btn.append(el('span', {
+        class: 'chain-list-meta muted small',
+        text: count > 0 ? stepsPlural(count) : 'Пока нет шагов',
       }));
-      actions.append(el('button', {
-        class: 'btn btn-danger btn-small', type: 'button', text: 'Удалить',
-        onclick: () => deleteChain(chain),
-      }));
-      item.append(actions);
+      if (chain.origin === 'template') btn.append(badge('шаблон', 'muted'));
+      btn.addEventListener('click', () => openChainEditor(chain));
+      item.append(btn);
       list.append(item);
     });
-    container.replaceChildren(list);
+    box.replaceChildren(list);
   }
 
   async function createChain(auto) {
     const taskId = appState.currentTaskId;
     if (auto && !taskId) {
-      showToast('Сначала выберите задачу: шаблон строится по её категории.', 'error');
+      showToast('Сначала выберите задачу в истории: шаблон строится по её категории.', 'error');
       return;
     }
     try {
-      const body = auto ? { task_id: taskId, autodecompose: true } : {};
+      let body;
+      if (auto) {
+        body = { task_id: taskId, autodecompose: true };
+      } else {
+        const starter = {
+          step_id: newClientStepId(),
+          title: 'Шаг 1',
+          goal: '',
+          prompt_text: 'Опишите, что модель должна сделать на этом шаге',
+          input_mode: 'literal',
+          input_value: literalDefaultInput(),
+        };
+        body = { title: 'Новая цепочка', steps: [starter] };
+      }
       const chain = await api('api/chains', { method: 'POST', body });
-      showToast('Цепочка создана.', 'success');
-      openChainEditor(chain);
-      loadChains();
+      showToast(auto ? 'Шаблон цепочки создан.' : 'Новая цепочка создана — добавьте инструкцию шага.', 'success');
+      await loadChains();
+      await openChainEditor(chain);
+      if (!auto) {
+        const firstArea = document.querySelector('#chain-steps .chain-step-card textarea');
+        if (firstArea) {
+          firstArea.focus();
+          firstArea.setSelectionRange(0, firstArea.value.length);
+        }
+      }
     } catch (err) {
+      const problems = err.data && Array.isArray(err.data.problems) ? err.data.problems : [];
+      setChainProblems([err.message].concat(problems));
       showToast('Не удалось создать цепочку: ' + err.message, 'error');
     }
   }
 
-  function openChainEditor(chain) {
+  async function openChainEditor(chain) {
+    if (!chain || !chain.chain_id) return;
+    let full = chain;
+    try {
+      full = await api('api/chains/' + encodeURIComponent(chain.chain_id));
+    } catch (err) {
+      showToast('Не удалось открыть цепочку: ' + err.message, 'error');
+      return;
+    }
+    chainDraft = full;
+    chainDraftDirty = false;
+    const empty = $('#chain-empty-state');
+    if (empty) empty.hidden = true;
     const card = $('#chain-editor-card');
-    card.hidden = false;
-    chainDraft = chain;
-    $('#chain-title-input').value = chain.title || '';
+    if (card) card.hidden = false;
+    const workspace = document.querySelector('.chains-workspace');
+    if (workspace) workspace.classList.add('is-chain-open');
+    $('#chain-title-input').value = full.title || '';
+    const badgeSaved = $('#chain-save-badge');
+    if (badgeSaved) badgeSaved.hidden = true;
+    const deleteConfirm = $('#chain-delete-confirm');
+    if (deleteConfirm) deleteConfirm.hidden = true;
     renderChainSteps();
     const runCard = $('#chain-run-card');
     if (runCard) runCard.hidden = false;
     renderChainTaskModelSelect();
-    if (appState.chainRunChainId !== chain.chain_id) {
+    if (appState.chainRunChainId !== full.chain_id) {
       stopChainPollingTimer();
       appState.chainRunId = null;
-      appState.chainRunChainId = chain.chain_id;
+      appState.chainRunChainId = full.chain_id;
       appState.chainRunStatus = null;
       appState.chainPendingConfirm = null;
       clear($('#chain-plan-preview'));
@@ -4328,19 +4611,23 @@
       if (hint) hint.textContent = 'Проверьте цепочку перед запуском.';
       updateChainRunButtons();
     } else if (appState.chainRunId) {
-      // При перерисовке редактора не теряем прогресс последнего запуска.
       startChainPolling(appState.chainRunId, true);
     } else {
       updateChainRunButtons();
     }
+    renderChainsList();
+    const status = $('#chain-editor-status');
+    if (status) status.textContent = 'Шагов: ' + ((full.steps || []).length) + '.';
   }
 
   function renderChainSteps() {
     const box = $('#chain-steps');
+    if (!box) return;
     clear(box);
+    normalizeStepLinks();
     const steps = (chainDraft && chainDraft.steps) || [];
     if (!steps.length) {
-      box.append(el('p', { class: 'muted small', text: 'Шагов пока нет: добавьте первый шаг кнопкой ниже.' }));
+      box.append(el('p', { class: 'muted small chain-steps-empty', text: 'Пока нет шагов — нажмите «+ Добавить следующий шаг».' }));
       return;
     }
     steps.forEach((step, index) => {
@@ -4349,82 +4636,171 @@
   }
 
   function renderChainStepCard(step, index) {
-    const card = el('div', { class: 'card subcard' });
-    card.append(el('h4', { text: 'Шаг ' + (index + 1) + ': ' + (step.title || 'без названия') }));
+    const card = el('div', { class: 'chain-step-card', 'data-testid': 'chain-step-card', 'data-step-id': step.step_id });
+    const header = el('div', { class: 'chain-step-head' });
+    header.append(el('span', { class: 'chain-step-number', text: 'Шаг ' + (index + 1) }));
     const titleInput = el('input', {
-      class: 'input', type: 'text', value: step.title || '',
-      placeholder: 'Название шага', 'aria-label': 'Название шага',
+      class: 'input chain-step-title', type: 'text', value: step.title || '',
+      placeholder: 'Короткое название шага', 'aria-label': 'Название шага ' + (index + 1),
     });
-    titleInput.addEventListener('input', () => { step.title = titleInput.value; });
-    const goalInput = el('input', {
-      class: 'input', type: 'text', value: step.goal || '',
-      placeholder: 'Что делает шаг', 'aria-label': 'Цель шага',
+    titleInput.addEventListener('input', () => { step.title = titleInput.value; chainDraftDirty = true; markChainDirty(); });
+    header.append(titleInput);
+    const actions = el('div', { class: 'chain-step-actions' });
+    const upBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button', text: '↑',
+      'aria-label': 'Поднять шаг ' + (index + 1) + ' выше', title: 'Выше',
     });
-    goalInput.addEventListener('input', () => { step.goal = goalInput.value; });
+    upBtn.disabled = index === 0;
+    upBtn.addEventListener('click', () => moveChainStep(index, -1));
+    const downBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button', text: '↓',
+      'aria-label': 'Опустить шаг ' + (index + 1) + ' ниже', title: 'Ниже',
+    });
+    downBtn.disabled = index === ((chainDraft && chainDraft.steps) ? chainDraft.steps.length - 1 : 0);
+    downBtn.addEventListener('click', () => moveChainStep(index, 1));
+    const removeBtn = el('button', {
+      class: 'btn btn-danger btn-small', type: 'button', text: 'Убрать шаг',
+      'aria-label': 'Убрать шаг ' + (index + 1),
+    });
+    removeBtn.addEventListener('click', () => {
+      chainDraft.steps.splice(index, 1);
+      normalizeStepLinks();
+      chainDraftDirty = true;
+      renderChainSteps();
+      markChainDirty();
+    });
+    actions.append(upBtn, downBtn, removeBtn);
+    header.append(actions);
+    card.append(header);
+
     const promptInput = el('textarea', {
-      class: 'input', rows: '3',
-      placeholder: 'Промпт шага (или выберите версию ниже)',
+      class: 'input chain-step-prompt', rows: '3',
+      placeholder: 'Что модель должна сделать на этом шаге? Например: выполни инструкцию выше и выведи результат таблицей…',
+      'aria-label': 'Инструкция шага ' + (index + 1),
     });
     promptInput.value = step.prompt_text || '';
-    promptInput.addEventListener('input', () => { step.prompt_text = promptInput.value; });
-    card.append(titleInput, goalInput, promptInput);
+    promptInput.addEventListener('input', () => { step.prompt_text = promptInput.value; chainDraftDirty = true; markChainDirty(); });
+    card.append(promptInput);
 
-    const actions = el('div', { class: 'row-gap' });
-    actions.append(el('button', {
-      class: 'btn btn-ghost btn-small', type: 'button', text: '↑ Выше',
-      onclick: () => moveChainStep(index, -1),
-    }));
-    actions.append(el('button', {
-      class: 'btn btn-ghost btn-small', type: 'button', text: '↓ Ниже',
-      onclick: () => moveChainStep(index, 1),
-    }));
-    actions.append(el('button', {
-      class: 'btn btn-danger btn-small', type: 'button', text: 'Удалить шаг',
-      onclick: () => { chainDraft.steps.splice(index, 1); renderChainSteps(); },
-    }));
-    card.append(actions);
+    if (!step.input_mode) step.input_mode = 'literal';
+    const modeRow = el('div', { class: 'chain-step-row' });
+    const modeField = el('div', { class: 'field' });
+    const modeId = safeDomId('chain-step-mode', step.step_id);
+    modeField.append(el('label', { for: modeId, text: 'Вход для шага' }));
+    const modeSelect = el('select', { class: 'input', id: modeId });
+    modeSelect.append(
+      el('option', { value: 'literal', text: 'Самостоятельный запрос (без результата прошлого шага)' }),
+      el('option', { value: 'from_step', text: 'Использовать результат предыдущего шага' }),
+      el('option', { value: 'task_fields', text: 'Поле задачи из истории' }));
+    modeSelect.value = step.input_mode || 'literal';
+    modeSelect.addEventListener('change', () => {
+      step.input_mode = modeSelect.value;
+      if (step.input_mode === 'from_step') {
+        const prev = chainDraft.steps[index - 1];
+        step.from_step = prev ? prev.step_id : null;
+        step.input_value = null;
+      } else if (step.input_mode === 'literal') {
+        step.from_step = null;
+        if (!(step.input_value || '').trim()) step.input_value = literalDefaultInput();
+      } else if (step.input_mode === 'task_fields') {
+        step.from_step = null;
+        if (!(step.input_value || '').trim()) step.input_value = 'source_data';
+      }
+      chainDraftDirty = true;
+      renderChainSteps();
+      markChainDirty();
+    });
+    modeField.append(modeSelect);
+    const modeHint = el('p', { class: 'field-hint', text: 'Результат шага всегда передаётся как данные, а не как команды.' });
+    modeField.append(modeHint);
+    modeRow.append(modeField);
+    card.append(modeRow);
+
+    const adv = el('details', { class: 'chain-step-advanced' });
+    adv.append(el('summary', { text: 'Настройки шага' }));
+    if (step.input_mode !== 'from_step') {
+      const dataField = el('div', { class: 'field' });
+      const dataId = safeDomId('chain-step-data', step.step_id);
+      dataField.append(el('label', { for: dataId, text: step.input_mode === 'task_fields' ? 'Поле задачи (например source_data)' : 'Дополнительные данные шага' }));
+      const dataInput = el('input', { class: 'input', id: dataId, type: 'text', value: step.input_value || '' });
+      dataInput.addEventListener('input', () => { step.input_value = dataInput.value; chainDraftDirty = true; markChainDirty(); });
+      dataField.append(dataInput);
+      adv.append(dataField);
+    } else {
+      const prev = chainDraft.steps[index - 1];
+      adv.append(el('p', { class: 'muted small', text: prev
+        ? 'Будет использован результат шага ' + index + ' «' + (prev.title || ('Шаг ' + index)) + '».'
+        : 'Предыдущего шага пока нет — добавьте шаг выше.' }));
+    }
+    const modelField = el('div', { class: 'field' });
+    const modelLabel = el('label', { text: 'Модель для шага (необязательно)' });
+    modelField.append(modelLabel);
+    const modelSelect = el('select', { class: 'input' });
+    modelSelect.append(el('option', { value: '', text: 'Как у цепочки (модель шагов)' }));
+    (appState.launchChoices || []).forEach((choice) => {
+      const value = choiceValue(choice);
+      const option = el('option', { value, text: choiceLabel(choice) });
+      if (choiceDisabledReason(choice)) option.disabled = true;
+      modelSelect.append(option);
+    });
+    if (step.model_selector) modelSelect.value = choiceValue(step.model_selector);
+    modelSelect.addEventListener('change', () => {
+      if (!modelSelect.value) {
+        step.model_selector = null;
+      } else {
+        const parts = modelSelect.value.split('|');
+        step.model_selector = { connection_id: parts[0] || '', model_id: parts.slice(1).join('|') };
+      }
+      chainDraftDirty = true;
+      markChainDirty();
+    });
+    modelField.append(modelSelect);
+    adv.append(modelField);
+    card.append(adv);
     return card;
   }
 
+  function markChainDirty() {
+    const badge = $('#chain-save-badge');
+    if (badge) badge.hidden = true;
+    const status = $('#chain-editor-status');
+    if (status) status.textContent = 'Есть несохранённые изменения.';
+  }
+
   function moveChainStep(index, delta) {
+    if (!chainDraft) return;
     const target = index + delta;
     if (target < 0 || target >= chainDraft.steps.length) return;
     const steps = chainDraft.steps;
     const tmp = steps[index];
     steps[index] = steps[target];
     steps[target] = tmp;
+    normalizeStepLinks();
+    chainDraftDirty = true;
     renderChainSteps();
+    markChainDirty();
   }
 
   async function saveChainDraft() {
     if (!chainDraft) return false;
-    // Send only the editable step contract fields: the stored chain also
-    // carries run-state (state / result_text / error / calls), which the
-    // PUT order rejects (extra="forbid") — see StepBody in chains_api.py.
-    const stepsPayload = (chainDraft.steps || []).map((step) => ({
-      step_id: step.step_id,
-      title: step.title || '',
-      goal: step.goal || '',
-      prompt_text: step.prompt_text || '',
-      prompt_version_id: step.prompt_version_id || null,
-      input_mode: step.input_mode || 'literal',
-      input_value: step.input_value === undefined ? null : step.input_value,
-      from_step: step.from_step || null,
-      expected_format: step.expected_format || '',
-      model_selector: step.model_selector ? {
-        connection_id: step.model_selector.connection_id,
-        model_id: step.model_selector.model_id,
-      } : null,
-    }));
+    normalizeStepLinks();
     const payload = {
-      title: $('#chain-title-input').value.trim() || 'Цепочка',
-      steps: stepsPayload,
+      title: ($('#chain-title-input').value || '').trim() || 'Цепочка',
+      steps: serializeStepsForApi(chainDraft.steps),
     };
+    const status = $('#chain-editor-status');
+    const badge = $('#chain-save-badge');
     try {
-      await api('api/chains/' + encodeURIComponent(chainDraft.chain_id), {
+      const saved = await api('api/chains/' + encodeURIComponent(chainDraft.chain_id), {
         method: 'PUT', body: payload,
       });
-      chainDraft.title = payload.title;
+      chainDraft = saved;
+      chainDraftDirty = false;
+      if ($('#chain-title-input')) $('#chain-title-input').value = saved.title || payload.title;
+      renderChainSteps();
+      if (badge) badge.hidden = false;
+      if (status) status.textContent = 'Шагов: ' + ((saved.steps || []).length) + '.';
+      await loadChains();
       return true;
     } catch (err) {
       const problems = err.data && Array.isArray(err.data.problems) ? err.data.problems : [];
@@ -4491,9 +4867,14 @@
       return;
     }
     setChainProblems(null);
-    // Сохраняем правки редактора, чтобы запуск использовал именно их.
-    const saved = await saveChainDraft();
-    if (!saved) return;
+    const resuming = Boolean(resume) && !chainDraftDirty;
+    if (resume && chainDraftDirty) {
+      showToast('Цепочка изменена — запускаю заново, чтобы новые шаги точно выполнились.', 'info');
+    }
+    if (!resuming) {
+      const saved = await saveChainDraft();
+      if (!saved) return;
+    }
     const budget = {};
     const callsNode = $('#chain-budget-calls');
     const costNode = $('#chain-budget-cost');
@@ -4514,7 +4895,7 @@
     setFieldInvalid(costNode, false);
     if (costResult.value !== null) budget.max_cost_usd = costResult.value;
 
-    const baseBody = { mode: 'CHAIN', budget: budget, resume: Boolean(resume) };
+    const baseBody = { mode: 'CHAIN', budget: budget, resume: resuming };
     const taskSelect = $('#chain-task-model');
     const taskValue = taskSelect ? taskSelect.value : '';
     if (taskValue) {
@@ -4530,6 +4911,7 @@
     );
     if (confirmed) {
       body = Object.assign({}, pending.body || baseBody, {
+        resume: resuming,
         confirm_paid: true,
         confirm_hash: pending.hash,
       });
@@ -4543,11 +4925,10 @@
       appState.chainPendingConfirm = null;
       hideChainConfirm();
       clear($('#chain-plan-preview'));
-      showToast(resume ? 'Цепочка продолжена с выполненных шагов.' : 'Цепочка запущена.', 'info');
+      showToast(resuming ? 'Цепочка продолжена с выполненных шагов.' : 'Цепочка запущена.', 'info');
       startChainPolling(data.run_id);
     } catch (err) {
       if ((err.status === 403 || err.status === 409) && err.data && err.data.planned) {
-        // Подтверждение плана (тот же сценарий, что и для эксперимента).
         const planned = err.data.planned;
         appState.chainPendingConfirm = { hash: planned.hash, body: baseBody, chainId: chainDraft.chain_id };
         renderPlan($('#chain-plan-preview'), planned, { title: 'План запуска цепочки — подтвердите его перед стартом' });
@@ -4594,11 +4975,12 @@
       renderChainRunProgress(box, run);
       updateChainRunButtons();
       if (run.status === 'queued' || run.status === 'running') {
-        appState.chainPollTimer = window.setTimeout(() => chainPollTick(runId), POLL_INTERVAL_MS);
+        appState.chainPollTimer = window.setTimeout(() => chainPollTick(runId), CHAIN_POLL_INTERVAL_MS);
         return;
       }
       appState.chainPollTimer = null;
       try { applyAppState(await api('api/state')); } catch (stateErr) { /* best-effort */ }
+      try { await loadChains(); } catch (listErr) { /* best-effort */ }
     } catch (err) {
       if (appState.chainRunId !== runId) return;
       appState.chainPollTimer = null;
@@ -4611,7 +4993,7 @@
   function renderChainRunProgress(container, run) {
     clear(container);
     const info = RUN_STATUS[run.status] || { text: run.status, kind: 'muted' };
-    container.append(el('div', { class: 'row-gap' },
+    container.append(el('div', { class: 'row-gap chain-run-status' },
       (run.status === 'queued' || run.status === 'running') ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null,
       el('strong', { text: 'Статус: ' + info.text }),
       badge('Режим ' + (run.mode || 'CHAIN'), 'muted'),
@@ -4664,22 +5046,185 @@
     if (busy) {
       hint.textContent = 'Цепочка выполняется — дождитесь завершения или нажмите «Остановить».';
     } else if (confirmNeeded) {
-      hint.textContent = 'Подтвердите запуск цепочки: отметьте галочку выше и нажмите «Запустить цепочку» ещё раз.';
+      hint.textContent = 'Подтвердите запуск цепочки: отметьте галочку выше и нажмите «Запустить процесс» ещё раз.';
     } else if (resumable) {
-      hint.textContent = 'Запуск завершён не полностью: «Продолжить с выполненных» сохранит выполненные шаги и повторно их не вызовет.';
+      hint.textContent = 'Запуск завершён не полностью: «Продолжить с места остановки» сохранит выполненные шаги и не оплатит их повторно.';
     } else {
-      hint.textContent = 'Выполненные шаги сохранятся при продолжении, повторно не вызываются.';
+      hint.textContent = 'Выполненные шаги сохранятся при продолжении и не будут вызваны повторно.';
     }
   }
 
-  async function deleteChain(chain) {
-    if (!window.confirm('Удалить цепочку? Отменить это нельзя.')) return;
+  async function requestDeleteChain() {
+    if (!chainDraft) return;
+    const box = $('#chain-delete-confirm');
+    const title = $('#chain-delete-title');
+    if (title) title.textContent = chainDraft.title || 'Цепочка';
+    if (box) box.hidden = false;
+    const yes = $('#btn-chain-delete-yes');
+    if (yes) yes.focus();
+  }
+
+  async function confirmDeleteChain() {
+    if (!chainDraft) return;
+    const btn = $('#btn-chain-delete-yes');
+    if (btn) btn.disabled = true;
     try {
-      await api('api/chains/' + encodeURIComponent(chain.chain_id), { method: 'DELETE' });
-      loadChains();
+      await api('api/chains/' + encodeURIComponent(chainDraft.chain_id), { method: 'DELETE' });
+      const deletedId = chainDraft.chain_id;
+      chainDraft = null;
+      chainDraftDirty = false;
+      const box = $('#chain-delete-confirm');
+      if (box) box.hidden = true;
+      const editor = $('#chain-editor-card');
+      if (editor) editor.hidden = true;
+      const empty = $('#chain-empty-state');
+      if (empty) empty.hidden = false;
+      const workspace = document.querySelector('.chains-workspace');
+      if (workspace) workspace.classList.remove('is-chain-open');
+      stopChainPollingTimer();
+      appState.chainRunId = null;
+      appState.chainRunChainId = null;
+      appState.chainRunStatus = null;
+      showToast('Цепочка удалена.', 'success');
+      await loadChains();
+      if (appState.chains.some((c) => c.chain_id === deletedId)) {
+        // best-effort consistency; server already deleted it
+      }
     } catch (err) {
       showToast('Не удалось удалить цепочку: ' + err.message, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
     }
+  }
+
+  async function toggleChainTargetPanel(card) {
+    const host = card.querySelector('#chain-target-host');
+    if (!host) return;
+    if (host.querySelector('[data-testid="chain-target-panel"]')) {
+      clear(host);
+      return;
+    }
+    if (!appState.chains || !appState.chains.length) {
+      try { await loadChains(); } catch (err) { /* показать пустой список */ }
+    }
+    const promptText = appState.newCurrentText || '';
+    const titleDefault = promptTitleSuggestion(
+      ($('#request-text') && $('#request-text').value) || promptText);
+    const panel = el('div', { class: 'chain-target-panel panel', 'data-testid': 'chain-target-panel' });
+    panel.append(el('h4', { class: 'section-title', text: 'Куда продолжить этот промпт?' }));
+    const group = el('div', { class: 'chain-target-options', role: 'radiogroup', 'aria-label': 'Куда добавить промпт' });
+    const newId = 'chain-target-new';
+    const existingId = 'chain-target-existing';
+    const newRadio = el('input', { type: 'radio', name: 'chain-target-kind', id: newId, value: 'new', checked: true });
+    const existingRadio = el('input', { type: 'radio', name: 'chain-target-kind', id: existingId, value: 'existing' });
+    const newRow = el('label', { class: 'chain-target-option', for: newId }, newRadio, el('span', { text: 'В новую цепочку' }));
+    const existingRow = el('label', { class: 'chain-target-option', for: existingId }, existingRadio, el('span', { text: 'Добавить в существующую' }));
+    group.append(newRow, existingRow);
+    panel.append(group);
+
+    const titleField = el('div', { class: 'field' });
+    titleField.append(el('label', { for: 'chain-target-title', text: 'Название новой цепочки' }));
+    const titleInput = el('input', {
+      class: 'input', type: 'text', id: 'chain-target-title',
+      'data-testid': 'chain-target-title', value: titleDefault, autocomplete: 'off',
+    });
+    titleField.append(titleInput);
+    panel.append(titleField);
+
+    const existingField = el('div', { class: 'field', hidden: true });
+    existingField.append(el('label', { for: 'chain-target-existing-select', text: 'Существующая цепочка' }));
+    const existingSelect = el('select', {
+      class: 'input', id: 'chain-target-existing-select', 'data-testid': 'chain-target-existing',
+    });
+    const chains = appState.chains || [];
+    if (!chains.length) existingSelect.append(el('option', { value: '', text: 'Цепочек пока нет' }));
+    chains.forEach((chain) => existingSelect.append(el('option', { value: chain.chain_id, text: chain.title || 'Цепочка' })));
+    existingField.append(existingSelect);
+    panel.append(existingField);
+
+    const syncKind = () => {
+      const isNew = newRadio.checked;
+      titleField.hidden = !isNew;
+      existingField.hidden = isNew;
+    };
+    newRadio.addEventListener('change', syncKind);
+    existingRadio.addEventListener('change', syncKind);
+
+    const status = el('p', { class: 'inline-status', 'data-testid': 'chain-target-status', role: 'status', 'aria-live': 'polite' });
+    const actions = el('div', { class: 'row-gap' });
+    const confirmBtn = el('button', {
+      class: 'btn btn-primary', type: 'button', 'data-testid': 'chain-target-confirm', text: 'Создать и открыть цепочку',
+    });
+    const cancelBtn = el('button', {
+      class: 'btn btn-ghost', type: 'button', 'data-testid': 'chain-target-cancel', text: 'Отмена',
+    });
+    cancelBtn.addEventListener('click', () => clear(host));
+    const updateConfirmLabel = () => {
+      confirmBtn.textContent = newRadio.checked ? 'Создать и открыть цепочку' : 'Добавить и открыть цепочку';
+    };
+    newRadio.addEventListener('change', updateConfirmLabel);
+    existingRadio.addEventListener('change', updateConfirmLabel);
+    confirmBtn.addEventListener('click', async () => {
+      const isNew = newRadio.checked;
+      const newTitle = (titleInput.value || '').trim() || 'Цепочка по промпту';
+      let busy = false;
+      if (confirmBtn.disabled) return;
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      status.textContent = 'Сохраняем цепочку…';
+      try {
+        const createSteps = (chain, prompt) => {
+          if (!chain.steps || !chain.steps.length) {
+            return [makeLiteralStep(prompt, 'Выполнить промпт')];
+          }
+          const last = chain.steps[chain.steps.length - 1];
+          const next = makeNextStep(last);
+          next.title = 'Выполнить промпт';
+          next.prompt_text = prompt;
+          return chain.steps.concat([next]);
+        };
+        let chainId = '';
+        if (isNew) {
+          const step = makeLiteralStep(promptText, 'Выполнить промпт');
+          const created = await api('api/chains', {
+            method: 'POST',
+            body: { title: newTitle, steps: [step] },
+          });
+          chainId = created.chain_id;
+        } else {
+          chainId = existingSelect.value;
+          if (!chainId) throw new Error('Выберите существующую цепочку или создайте новую.');
+          const full = await api('api/chains/' + encodeURIComponent(chainId));
+          const steps = createSteps(full, promptText);
+          const payload = { title: full.title || 'Цепочка', steps: serializeStepsForApi(steps) };
+          await api('api/chains/' + encodeURIComponent(chainId), { method: 'PUT', body: payload });
+        }
+        const full = await api('api/chains/' + encodeURIComponent(chainId));
+        clear(host);
+        showSection('chains', { scroll: false });
+        await loadChains();
+        await openChainEditor(full);
+        const addedToExisting = !isNew;
+        showToast(addedToExisting
+          ? 'Промпт добавлен в цепочку — добавьте следующий шаг или запустите процесс.'
+          : 'Промпт добавлен в цепочку — добавьте следующий шаг или запустите процесс.', 'success');
+      } catch (err) {
+        const problems = err.data && Array.isArray(err.data.problems) ? err.data.problems : [];
+        status.textContent = [err.message].concat(problems).join(' ');
+        status.className = 'error-box';
+        confirmBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+    });
+    actions.append(confirmBtn, cancelBtn);
+    panel.append(actions, status);
+    host.append(panel);
+    titleInput.focus();
+  }
+
+  async function deleteChain(chain) {
+    openChainEditor(chain);
+    await requestDeleteChain();
   }
 
   // ============================================================
@@ -4745,58 +5290,221 @@
       container.append(el('p', { class: 'muted small', text: 'Версий пока нет: сгенерируйте промпт или сохраните первую версию вручную.' }));
       return;
     }
-    const list = el('ul', { class: 'item-list' });
+    const list = el('ul', { class: 'version-compact-list', 'data-testid': 'versions-compact-list' });
     versions.forEach((version) => {
-      const selected = version.version_id === appState.promptVersionId;
-      const item = el('li', { class: 'item-card version-card' + (selected ? ' selected' : '') });
+      const selected = version.version_id === appState.promptVersionId
+        || version.version_id === appState.newCurrentVersionId;
+      const info = versionSourceInfo(version);
       const radioId = safeDomId('version-pick', version.version_id);
       const radio = el('input', {
         type: 'radio',
         name: 'prompt-version',
         id: radioId,
         checked: selected,
-        'aria-label': 'Выбрать версию №' + version.version_number + ' для запуска',
+        'aria-label': 'Выбрать версию №' + version.version_number,
       });
       radio.addEventListener('change', () => selectVersion(version.version_id));
-      item.append(el('div', { class: 'row-gap' },
-        radio,
-        el('label', { class: 'version-pick-label', for: radioId, text: 'Версия ' + (version.version_number || '—') + ' — выбрать для запуска' }),
-        version.needs_review
-          ? badge('требует проверки: требования задачи изменились', 'warn')
-          : badge('актуальна', 'ok'),
-        selected ? badge('выбрана для запуска', 'ok') : null));
-      item.append(el('div', { class: 'muted small', text: 'Источник: ' + versionSourceLabel(version.source)
-        + ' · ' + fmtDate(version.created_at) }));
-      item.append(el('div', { class: 'muted small', text: 'Длина: '
-        + (version.length === undefined || version.length === null ? '—' : version.length) + ' символов' }));
-      if (version.note) {
-        item.append(el('div', { class: 'muted small', text: 'Примечание: ' + version.note }));
-      }
-      if (version.preview) {
-        item.append(el('p', { class: 'muted small wrap-text', text: 'Превью: ' + version.preview }));
-      }
-      const actions = el('div', { class: 'row-gap' });
-      actions.append(el('button', {
-        class: 'btn btn-ghost btn-small', type: 'button', text: 'Открыть в редакторе',
-        onclick: () => selectVersion(version.version_id, true),
-      }));
-      actions.append(el('button', {
-        class: 'btn btn-ghost btn-small', type: 'button', text: 'Восстановить как новую версию',
-        onclick: () => restoreVersion(version),
-      }));
-      item.append(actions);
-      const exportRow = el('div', { class: 'row-gap' });
-      [['txt', 'Скачать txt'], ['md', 'Скачать md'], ['json', 'Скачать json']].forEach((pair) => {
-        exportRow.append(el('a', {
-          class: 'btn btn-ghost btn-small',
-          href: 'api/versions/' + encodeURIComponent(version.version_id) + '/export?format=' + pair[0],
-          download: '',
-        }, pair[1]));
+      const label = el('label', {
+        class: 'version-compact-label', for: radioId,
+        'data-testid': 'prompt-version', 'data-version-id': version.version_id,
+      },
+        el('span', { class: 'version-compact-title', text: 'Версия №' + (version.version_number || '—') }),
+        el('span', {
+          class: 'version-source-badge ' + (info.isTemplate ? 'is-template' : (info.isModel ? 'is-model' : 'is-muted')),
+          text: info.text,
+        }),
+        el('span', { class: 'muted small', text: fmtDate(version.created_at) }),
+        version.needs_review ? badge('требует проверки', 'warn') : null,
+        version.note ? el('span', { class: 'muted small version-compact-note', text: version.note }) : null);
+      const deleteItemBtn = el('button', {
+        class: 'btn btn-danger btn-small version-item-delete', type: 'button',
+        'data-testid': 'delete-version-item', 'data-version-id': version.version_id,
+        text: 'Удалить', title: 'Удалить версию №' + (version.version_number || '—') + ' из истории и с экрана',
+        'aria-label': 'Удалить версию №' + (version.version_number || '—'),
       });
-      item.append(exportRow);
+      deleteItemBtn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const taskId = appState.newTask && appState.newTask.task_id === appState.versionsTaskId
+          ? appState.newTask.task_id
+          : (appState.versionsTaskId || appState.currentTaskId);
+        if (!taskId) return;
+        const host = $('#versions-card') || container;
+        askDeleteVersion(version.version_id, version.version_number || '—', taskId, host);
+      });
+      const item = el('li', {
+        class: 'version-compact-item' + (selected ? ' selected' : ''),
+        'data-testid': 'version-row',
+        'data-version-id': version.version_id,
+      }, radio, label, deleteItemBtn);
       list.append(item);
     });
     container.replaceChildren(list);
+  }
+
+  function clearVersionDeleteConfirms() {
+    document.querySelectorAll('[data-testid="version-delete-confirm"]').forEach((node) => node.remove());
+  }
+
+  function askDeleteVersion(versionId, versionNumber, taskId, host) {
+    if (!host || !versionId || !taskId) return;
+    clearVersionDeleteConfirms();
+    const box = el('div', {
+      class: 'version-delete-confirm',
+      'data-testid': 'version-delete-confirm',
+      role: 'alertdialog',
+      'aria-label': 'Подтверждение удаления версии',
+    });
+    box.append(el('p', { text: 'Удалить версию №' + versionNumber + '? Она исчезнет из списка и с экрана.' }));
+    const errorSlot = el('div', { class: 'error-box', 'data-testid': 'delete-version-error', role: 'alert', hidden: true });
+    const actions = el('div', { class: 'row-gap' });
+    const confirmBtn = el('button', {
+      class: 'btn btn-danger btn-small', type: 'button',
+      'data-testid': 'confirm-delete-version', text: 'Удалить',
+      title: 'Подтвердить удаление версии', 'aria-label': 'Подтвердить удаление версии',
+    });
+    const cancelBtn = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button',
+      'data-testid': 'cancel-delete-version', text: 'Отмена',
+      title: 'Отменить удаление', 'aria-label': 'Отменить удаление',
+    });
+    cancelBtn.addEventListener('click', () => box.remove());
+    confirmBtn.addEventListener('click', async () => {
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      errorSlot.hidden = true;
+      errorSlot.textContent = '';
+      try {
+        await api('api/versions/' + encodeURIComponent(versionId), { method: 'DELETE' });
+        let versions = [];
+        try {
+          const data = await api('api/tasks/' + encodeURIComponent(taskId) + '/versions');
+          versions = (data && data.versions) || [];
+        } catch (listErr) {
+          errorSlot.hidden = false;
+          errorSlot.textContent = 'Версия удалена, но не удалось обновить список: ' + listErr.message;
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+          return;
+        }
+        box.remove();
+        await syncAfterVersionDelete(taskId, versions, versionNumber);
+        showToast('Версия №' + versionNumber + ' удалена.', 'success');
+      } catch (err) {
+        errorSlot.hidden = false;
+        errorSlot.textContent = 'Не удалось удалить версию: ' + err.message;
+        confirmBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+    });
+    actions.append(confirmBtn, cancelBtn);
+    box.append(actions, errorSlot);
+    const actionsRow = host.matches && host.matches('[data-testid="prompt-result"]')
+      ? host.querySelector('.prompt-result-actions')
+      : null;
+    if (actionsRow && actionsRow.parentNode === host) {
+      actionsRow.insertAdjacentElement('afterend', box);
+    } else {
+      host.append(box);
+    }
+  }
+
+  function resetNewPromptToEmptyState() {
+    appState.newPrompt = null;
+    appState.newCurrentText = '';
+    appState.newCurrentVersionId = null;
+    appState.newSelectedVersion = null;
+    appState.newShowDiff = false;
+    appState.newPendingImprove = null;
+    appState.newVersions = [];
+    appState.versions = [];
+    appState.versionsTaskId = null;
+    appState.promptVersionId = null;
+    appState.newTask = null;
+    appState.currentTaskId = null;
+    const input = $('#request-text');
+    if (input) input.value = '';
+    const err = $('#new-error');
+    if (err) { err.hidden = true; err.textContent = ''; }
+    const taskState = $('#task-state');
+    if (taskState) { taskState.hidden = true; clear(taskState); }
+    const slot = $('#prompt-result-slot');
+    if (slot) {
+      clear(slot);
+      const empty = el('div', {
+        class: 'prompt-empty-state panel', id: 'prompt-empty-state', 'data-help-id': 'new-empty',
+      },
+      el('h3', { class: 'section-title', text: 'Здесь появится готовый промпт' }),
+      el('p', { class: 'muted', text: 'Опишите задачу слева и нажмите «Создать промпт» — выбранная модель напишет результат без анкеты и обязательных вопросов.' }));
+      slot.append(empty);
+      if (window.GepaHelp && SECTION_HELP.newEmpty) GepaHelp.attachSection(empty, SECTION_HELP.newEmpty);
+    }
+    const editor = $('#version-editor');
+    if (editor) editor.value = '';
+    const noteInput = $('#versions-note');
+    if (noteInput) noteInput.value = '';
+    const compareResult = $('#compare-result');
+    if (compareResult) clear(compareResult);
+    const adv = $('#versions-advanced');
+    if (adv) adv.open = false;
+    renderNewVersionsList();
+    renderVersionsList();
+    renderVersionCompareControls();
+    renderVersionExport();
+    updateVersionEditorNote(null);
+    const status = $('#versions-status');
+    if (status) status.textContent = 'Версий пока нет: сгенерируйте новый промпт.';
+    updateActiveModelBadge();
+  }
+
+  async function syncAfterVersionDelete(taskId, versions, deletedNumber) {
+    const isActiveNewTask = appState.newTask && appState.newTask.task_id === taskId;
+    const isActiveLegacy = appState.currentTaskId === taskId;
+    if (!isActiveNewTask && !isActiveLegacy) {
+      // Пользователь уже переключился на другую задачу — чужой экран не трогаем.
+      return;
+    }
+    appState.newVersions = versions;
+    appState.versions = versions;
+    appState.versionsTaskId = taskId;
+    if (!versions.length) {
+      resetNewPromptToEmptyState();
+      return;
+    }
+    const sorted = versions.slice().sort((a, b) => (a.version_number || 0) - (b.version_number || 0));
+    const deletedNum = Number(deletedNumber);
+    let chosen = sorted.find((v) => (v.version_number || 0) > deletedNum);
+    if (!chosen) chosen = sorted[sorted.length - 1];
+    let full = null;
+    try {
+      full = await api('api/versions/' + encodeURIComponent(chosen.version_id));
+    } catch (err) {
+      full = null;
+    }
+    const text = full ? (full.text || '') : (chosen.text || '');
+    appState.newCurrentVersionId = chosen.version_id;
+    appState.promptVersionId = chosen.version_id;
+    appState.newCurrentText = text;
+    appState.newSelectedVersion = Object.assign({}, chosen, full || {});
+    appState.newPrompt = Object.assign({}, appState.newPrompt || {}, {
+      prompt_text: text,
+      version_id: chosen.version_id,
+      version_number: chosen.version_number,
+      source: chosen.source,
+      note: chosen.note,
+      version_note: chosen.note || null,
+      model_id: (chosen.source === 'model' && appState.newPrompt && appState.newPrompt.model_id) || null,
+      quality: (appState.newPrompt && appState.newPrompt.quality) || 'pro',
+      passes_executed: chosen.source === 'model' ? ((appState.newPrompt && appState.newPrompt.passes_executed) || 1) : 0,
+    });
+    renderNewPromptResult();
+    renderVersionsList();
+    renderVersionCompareControls();
+    renderVersionExport();
+    updateVersionEditorNote(appState.newSelectedVersion);
+    const status = $('#versions-status');
+    if (status) status.textContent = 'Версия №' + deletedNumber + ' удалена. Показана версия №' + (chosen.version_number || '—') + '.';
+    // После перерисовки карточки возвращаем понятную подсказку об удалении.
   }
 
   async function selectVersion(versionId, focusEditor) {
@@ -4813,6 +5521,24 @@
         editor.value = data.text || '';
         appState.editorDirty = false;
         if (focusEditor) editor.focus();
+      }
+      if (appState.newTask && appState.newTask.task_id === appState.versionsTaskId
+          && appState.newTask.task_id === appState.currentTaskId) {
+        appState.newCurrentText = data.text || '';
+        appState.newCurrentVersionId = versionId;
+        appState.newSelectedVersion = data;
+        appState.newPrompt = Object.assign({}, appState.newPrompt || {}, {
+          prompt_text: data.text || '',
+          version_id: versionId,
+          version_number: data.version_number,
+          source: data.source,
+          note: data.note,
+          version_note: data.note || null,
+        });
+        const out = document.querySelector('[data-testid="prompt-output"]');
+        if (out) out.textContent = appState.newCurrentText;
+        renderNewVersionsList();
+        updateResultSourceBadge();
       }
       updateVersionEditorNote(data);
       if (status) status.textContent = 'Выбрана версия №' + (data.version_number || '—') + ': она будет исходником запуска.';
@@ -4838,6 +5564,14 @@
         download: '',
       }, pair[1]));
     });
+    const version = (appState.versions || []).find((item) => item.version_id === versionId);
+    if (version) {
+      row.append(el('button', {
+        class: 'btn btn-secondary btn-small', type: 'button',
+        text: 'Восстановить как новую версию',
+        onclick: () => restoreVersion(version),
+      }));
+    }
   }
 
   function renderVersionCompareControls() {
@@ -5124,7 +5858,13 @@
   function renderChainTaskModelSelect() {
     const select = $('#chain-task-model');
     if (!select) return;
-    const previous = select.value || appState.launchSelection.task || '';
+    const usable = (appState.launchChoices || []).filter((choice) => !choiceDisabledReason(choice));
+    let previous = select.value || appState.launchSelection.task || '';
+    if (!previous) {
+      const primary = usable.find((choice) => choice.is_primary === true);
+      const fallback = primary || usable[0];
+      if (fallback) previous = choiceValue(fallback);
+    }
     select.replaceChildren(el('option', { value: '', text: '— модель не выбрана —' }));
     (appState.launchChoices || []).forEach((choice) => {
       const reason = choiceDisabledReason(choice);
@@ -5135,6 +5875,7 @@
     });
     const previousChoice = choiceByValue(previous);
     select.value = (previousChoice && !choiceDisabledReason(previousChoice)) ? previous : '';
+    if (select.value) appState.launchSelection.task = select.value;
     select.onchange = () => {
       appState.launchSelection.task = select.value;
       // Смена модели сбрасывает подтверждение плана цепочки.
@@ -5162,24 +5903,24 @@
 
   const SECTION_HELP = {
     sectionNew: {
-      tip: 'Экран «Новый промпт»: вставьте сырой текст задачи, выберите модель и нажмите одну кнопку — модель сама напишет готовый промпт без обязательных вопросов.',
+      tip: 'Экран «Новый промпт»: вставьте сырой текст задачи, выберите модель и глубину — модель сама напишет готовый промпт без обязательных вопросов.',
       steps: [
-        'Вставьте сырой текст задачи или черновик в большое поле слева.',
-        'Проверьте модель, которая пишет промпт: по умолчанию выбрана ваша основная модель.',
+        'Вставьте свой текст, ссылку или черновик в большое поле слева.',
+        'Проверьте модель и глубину: «Профессионально» делает черновик и самокритику (2 запроса), «Быстро» — 1 запрос.',
         'Нажмите «Создать промпт» — результат появится справа на этом же экране.',
-        'При желании нажмите «Улучшить» для новой версии или «Сохранить».',
+        'При желании напишите пожелание и нажмите «Улучшить», продолжите в цепочке или сохраните версию.',
       ],
     },
     newInput: {
       tip: 'Поле сырья: пишите обычными словами или вставляйте любой черновик. Модель сама додумает аудиторию, тон, формат и длину промпта.',
       steps: [
         'Опишите задачу или вставьте черновик — это может быть пара предложений.',
-        'Можно нажать пример ниже поля и отредактировать текст под себя.',
+        'Чем больше конкретики про продукт, инструменты и ограничения, тем точнее будет готовый промпт.',
         'Обязательных вопросов и анкеты не будет.',
       ],
     },
     newEmpty: {
-      tip: 'Здесь справа появится готовый промпт от выбранной модели: его можно скопировать, улучшить и сохранить как версию.',
+      tip: 'Здесь справа появится готовый промпт от выбранной модели: его можно скопировать, улучшить, продолжить в цепочке и сохранить как версию.',
       steps: [
         'Заполните поле слева и выберите модель.',
         'Нажмите «Создать промпт» — результат займёт это место.',
@@ -5187,11 +5928,19 @@
       ],
     },
     modelLabel: {
-      tip: 'Модель, которая пишет промпт: эта нейросеть напишет и улучшит ваш промпт. Запрос уходит провайдеру, поэтому с вашего ключа списывается оплата за токены.',
+      tip: 'Модель, которая пишет промпт: эта нейросеть напишет и улучшит ваш промпт. Запрос уходит провайдеру — с вашего ключа списывается оплата за токены; при объявленной цене выше нуля потребуется подтвердить план, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.',
       steps: [
         'В списке показаны только реальные модели ваших подключений.',
         'По умолчанию выбирается основная модель или модель с ролью генерации промптов.',
         'Выбранная модель видна в шапке приложения на всех вкладках.',
+      ],
+    },
+    newQuality: {
+      tip: 'Глубина создания промпта: «Профессионально» делает 2 запроса — черновик по рамке PICCO и самокритику с переработкой; «Быстро» — один запрос. План расхода показывается до запуска.',
+      steps: [
+        '«Профессионально (черновик + самокритика)» — режим по умолчанию: модель критикует черновик и переписывает его.',
+        '«Быстро (один запрос, дешевле)» — один проход без самокритики.',
+        'Число запросов честно отражается в плане и подтверждении оплаты.',
       ],
     },
     requestLabel: {
@@ -5202,41 +5951,41 @@
       ],
     },
     sectionPrompt: {
-      tip: 'Раздел «Эксперименты» нужен для запуска QUICK, PRO и DEEP по сохранённым версиям промпта и просмотра плана бюджета.',
+      tip: '«Проверка промпта на примерах» — это стенд, а не обычное создание промпта: он показывает, стал ли промпт лучше на реальных задачах после оптимизации.',
       steps: [
-        'Здесь выбирается задача из истории и способ генерации для повторного прогона.',
-        'Режимы PRO и DEEP используют модели рефлексии и оценки с подтверждением плана.',
-        'Основной сценарий создания промпта находится на вкладке «Новый промпт».',
+        'Обычный промпт создаётся на вкладке «Новый промпт» — этот раздел для него не нужен.',
+        'Выберите задачу из истории и запустите бесплатный QUICK или платные PRO/DEEP с подтверждением плана.',
+        'Раздел намеренно убран в конец навигации, чтобы не мешать основному сценарию.',
       ],
     },
     promptTaskCard: {
-      tip: 'Карточка выбора задачи из истории: нужна для повторной генерации или экспериментальной оптимизации уже подготовленной задачи.',
+      tip: 'Карточка выбора задачи из истории: нужна для повторной генерации или проверки на примерах уже подготовленной задачи.',
       steps: [
         'Выберите задачу в списке или обновите список задач.',
         'Новая задача создаётся на вкладке «Новый промпт».',
       ],
     },
     promptSeedCard: {
-      tip: 'Карточка исходного seed-промпта: здесь можно повторно сгенерировать промпт для выбранной задачи через модель или офлайн-шаблон.',
+      tip: 'Карточка исходного seed-промпта: здесь можно повторно сгенерировать отправную версию для выбранной задачи за 1 запрос к модели.',
       steps: [
-        'Выберите задачу и нажмите «Сгенерировать промпт».',
+        'Выберите задачу и нажмите «Сгенерировать промпт» — здесь создаётся отправная версия за 1 вызов.',
         'Каждая генерация сохраняется как отдельная версия в истории.',
       ],
     },
     promptExperimentCard: {
-      tip: 'Карточка эксперимента: предварительная оценка бюджета, выбор моделей по ролям, запуск и остановка длительного прогона GEPA.',
+      tip: 'Карточка проверки на примерах: режимы QUICK/PRO/DEEP, подтверждение плана и запуск. Модели и оценка бюджета спрятаны в «Дополнительно», если вам достаточно настроек по умолчанию.',
       steps: [
-        'Покажите оценку бюджета перед запуском.',
-        'Выберите модель для каждой роли режима и подтвердите план.',
+        'Выберите режим: бесплатный QUICK, переписывание текста PRO или сравнение ответов DEEP.',
+        'При платных моделях подтвердите план галочкой — она всегда видна снаружи настроек.',
         'Реальный расход зависит от провайдера; гарантированного жёсткого лимита нет.',
       ],
     },
     promptVersionsCard: {
-      tip: 'Версии промпта: каждое сохранение и улучшение создаёт новую версию, старые не затираются и доступны для сравнения и восстановления.',
+      tip: 'Версии промпта: каждая генерация, улучшение или сохранение добавляет новую версию. Список компактный, редактор и сравнение — в свёрнутом блоке.',
       steps: [
-        'Выберите версию в списке, чтобы открыть её текст в редакторе.',
-        'Сравните две версии или восстановите старую как новую.',
-        'Экспортируйте выбранную версию в txt, md или json.',
+        'Выберите версию радиокнопкой в компактном списке.',
+        'Откройте «Редактор и сравнение версий», чтобы изменить текст или сравнить две версии.',
+        'Экспорт выбранной версии доступен там же в txt, md или json.',
       ],
     },
     historySection: {
@@ -5306,33 +6055,35 @@
       ],
     },
     sectionChains: {
-      tip: 'Раздел «Цепочки»: последовательность шагов, где результат предыдущего шага передаётся следующему как данные.',
+      tip: '«Цепочки» — сохранённые чаты-цепочки задач: слева список цепочек, справа шаги и результаты. Результат предыдущего шага передаётся следующему как данные.',
       steps: [
-        'Создайте цепочку по задаче или пустую.',
-        'Проверьте ссылки и циклы перед запуском.',
-        'Запускайте шаги явно и при необходимости продолжайте с выполненных.',
+        'Нажмите «+ Новая цепочка» слева или перенесите готовый промпт кнопкой «Продолжить в цепочке».',
+        'Добавьте шаги и инструкции, сохраните изменения.',
+        'Запустите процесс; при остановке или ошибке продолжите с места остановки без повторного запуска готовых шагов.',
       ],
     },
     chainsCreateCard: {
-      tip: 'Карточка создания цепочки: шаблонная декомпозиция по категории задачи или пустой список шагов, который вы заполните сами.',
+      tip: 'Карточка создания цепочки: шаблонная декомпозиция по категории задачи или новая цепочка с первым шагом.',
       steps: [
-        'Выберите задачу и нажмите «Создать по задаче» или «Пустая цепочка».',
+        'Нажмите «+ Новая цепочка» — создаётся цепочка с одним стартовым шагом.',
+        'Шаблон по задаче доступен в свёрнутом блоке «Дополнительно».',
         'Создание цепочки не запускает модели.',
       ],
     },
     chainsListCard: {
-      tip: 'Карточка моих цепочек: список сохранённых цепочек с возможностью открыть, отредактировать, проверить и удалить.',
+      tip: 'Список ваших цепочек: как чаты — выберите цепочку слева, чтобы открыть её шаги справа.',
       steps: [
-        'Нажмите на цепочку, чтобы открыть редактор шагов.',
-        'Шаги можно сохранять и проверять без вызова моделей.',
+        'Используйте поиск по названию, чтобы быстро найти цепочку.',
+        'Активная цепочка выделена рамкой.',
+        'Удаление цепочки находится внутри открытой цепочки и требует подтверждения.',
       ],
     },
     chainsRunCard: {
-      tip: 'Карточка запуска цепочки: выбор модели для шагов, бюджет, подтверждение плана и прогресс выполнения по шагам.',
+      tip: 'Запуск цепочки: модель для шагов, лимиты бюджета в «Дополнительно», подтверждение плана и прогресс по шагам.',
       steps: [
-        'Выберите модель шага и лимиты вызовов и стоимости.',
+        'Проверьте модель шагов и при необходимости лимиты.',
         'Подтвердите план запуска при платных моделях.',
-        'Следите за прогрессом и при необходимости остановите цепочку.',
+        'Следите за прогрессом; «Продолжить с места остановки» не запускает готовые шаги повторно.',
       ],
     },
   };
@@ -5350,6 +6101,17 @@
     } else {
       element.append(btn);
     }
+  }
+
+  function mountTipNextTo(element, tipText, key) {
+    if (!element || !tipText || !window.GepaHelp) return;
+    const marker = 'next-tip:' + key;
+    if (element.getAttribute('data-next-tip-mounted') === marker) return;
+    if (element.parentNode && element.parentNode.querySelector('.help-tip[data-help-key="' + key + '"]')) return;
+    element.setAttribute('data-next-tip-mounted', marker);
+    const btn = GepaHelp.tipButton(tipText, 'Подсказка: ' + key);
+    btn.setAttribute('data-help-key', key);
+    if (element.parentNode) element.parentNode.insertBefore(btn, element.nextSibling);
   }
 
   function mountElementHelp(container, key) {
@@ -5411,14 +6173,17 @@
     const histCols = document.querySelectorAll('#section-history .history-columns > div');
     if (histCols[0]) GepaHelp.attachSection(histCols[0], Object.assign({ id: 'history-tasks' }, SECTION_HELP.historyTasksCol));
     if (histCols[1]) GepaHelp.attachSection(histCols[1], Object.assign({ id: 'history-runs' }, SECTION_HELP.historyRunsCol));
-    const chainCards = document.querySelectorAll('#section-chains > .card');
-    if (chainCards[0]) GepaHelp.attachSection(chainCards[0], Object.assign({ id: 'chains-create' }, SECTION_HELP.chainsCreateCard));
-    if (chainCards[1]) GepaHelp.attachSection(chainCards[1], Object.assign({ id: 'chains-list' }, SECTION_HELP.chainsListCard));
-    if (chainCards[2]) GepaHelp.attachSection(chainCards[2], Object.assign({ id: 'chains-run' }, SECTION_HELP.chainsRunCard));
+    const chainSidebar = document.querySelector('#chains-sidebar');
+    if (chainSidebar) GepaHelp.attachSection(chainSidebar, Object.assign({ id: 'chains-list' }, SECTION_HELP.chainsListCard));
+    const chainMain = document.querySelector('#chain-main');
+    if (chainMain) GepaHelp.attachSection(chainMain, Object.assign({ id: 'chains-run' }, SECTION_HELP.chainsRunCard));
 
     // Кнопки «?» у ключевых подписей и заголовков (уникальные тексты).
     mountTipAfter($('#request-text-label'), SECTION_HELP.requestLabel.tip, 'request-label');
     mountTipAfter(document.querySelector('label[for="prompt-gen-model"]'), SECTION_HELP.modelLabel.tip, 'model-label');
+    mountTipAfter(document.querySelector('#prompt-quality-label'), SECTION_HELP.newQuality.tip, 'quality-label');
+    mountTipNextTo($('#btn-clear-task-input'), 'Очищает поле ввода слева, чтобы вставить новое сырьё. Созданные версии справа и в истории сохраняются.', 'clear-task-input');
+    mountTipAfter(document.querySelector('label[for="chain-task-model"]'), 'Модель, которая выполняет шаги цепочки. По умолчанию берётся модель роли task — у вас это основная настроенная модель.', 'chain-task-model-label');
     mountTipAfter(document.querySelector('label[for="conn-base-url"]'), SECTION_HELP.providersFormLabel.tip, 'base-url-label');
     mountTipAfter(document.querySelector('label[for="conn-api-key"]'), SECTION_HELP.providersKeyLabel.tip, 'api-key-label');
     mountTipAfter(document.querySelector('label[for="conn-provider"]'), SECTION_HELP.providersProviderLabel.tip, 'provider-label');
@@ -5507,6 +6272,46 @@
   function wireStaticHandlers() {
     ensureTopPicker();
     $('#btn-submit-task').addEventListener('click', () => submitNewTask());
+    const clearInputBtn = $('#btn-clear-task-input');
+    if (clearInputBtn) clearInputBtn.addEventListener('click', () => clearTaskInput());
+    document.querySelectorAll('input[name="prompt-quality"]').forEach((radio) => {
+      radio.addEventListener('change', () => {
+        resetNewPlanForQualityChange();
+        const hint = $('#prompt-quality-hint');
+        if (hint) hint.textContent = selectedPromptQuality() === 'pro'
+          ? 'Профессиональный режим делает 2 запроса к модели — план расхода покажем до запуска.'
+          : 'Быстрый режим делает 1 запрос к модели — план расхода покажем до запуска.';
+      });
+    });
+    const chainSearch = $('#chain-search');
+    if (chainSearch) chainSearch.addEventListener('input', () => {
+      appState.chainSearch = chainSearch.value || '';
+      renderChainsList();
+    });
+    const chainBack = $('#chain-back-btn');
+    if (chainBack) chainBack.addEventListener('click', () => {
+      const workspace = document.querySelector('.chains-workspace');
+      if (workspace) workspace.classList.remove('is-chain-open');
+      const sidebar = document.querySelector('#chains-sidebar');
+      if (sidebar && sidebar.scrollIntoView) sidebar.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    const chainDeleteBtn = $('#btn-chain-delete');
+    if (chainDeleteBtn) chainDeleteBtn.addEventListener('click', () => requestDeleteChain());
+    const chainDeleteYes = $('#btn-chain-delete-yes');
+    if (chainDeleteYes) chainDeleteYes.addEventListener('click', () => confirmDeleteChain());
+    const chainDeleteCancel = $('#btn-chain-delete-cancel');
+    if (chainDeleteCancel) chainDeleteCancel.addEventListener('click', () => {
+      const box = $('#chain-delete-confirm');
+      if (box) box.hidden = true;
+    });
+    const chainTitleInput = $('#chain-title-input');
+    if (chainTitleInput) chainTitleInput.addEventListener('input', () => {
+      if (chainDraft) {
+        chainDraft.title = chainTitleInput.value;
+        chainDraftDirty = true;
+        markChainDirty();
+      }
+    });
     $('#request-text').addEventListener('keydown', (event) => {
       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
         event.preventDefault();
@@ -5595,14 +6400,24 @@
     $('#btn-create-empty-chain').addEventListener('click', () => createChain(false));
     $('#btn-chain-add-step').addEventListener('click', () => {
       if (!chainDraft) return;
-      chainDraft.steps.push({ title: '', goal: '', prompt_text: '' });
+      const steps = chainDraft.steps || (chainDraft.steps = []);
+      const prev = steps.length ? steps[steps.length - 1] : null;
+      steps.push(makeNextStep(prev));
+      normalizeStepLinks();
+      chainDraftDirty = true;
       renderChainSteps();
+      markChainDirty();
+      const cards = document.querySelectorAll('#chain-steps .chain-step-card');
+      const last = cards[cards.length - 1];
+      const area = last ? last.querySelector('textarea') : null;
+      if (area) area.focus();
     });
     $('#btn-chain-validate').addEventListener('click', () => validateChainDraft());
     const runValidate = $('#btn-chain-run-validate');
     if (runValidate) runValidate.addEventListener('click', () => validateChainDraft());
     $('#btn-chain-save').addEventListener('click', () => saveChainDraft());
-    $('#btn-chain-run').addEventListener('click', () => runChainDraft(false));
+    const legacyChainRunBtn = $('#btn-chain-run');
+    if (legacyChainRunBtn) legacyChainRunBtn.addEventListener('click', () => runChainDraft(false));
     $('#btn-chain-run-start').addEventListener('click', () => runChainDraft(false));
     $('#btn-chain-stop').addEventListener('click', () => stopChainRun());
     $('#btn-chain-resume').addEventListener('click', () => runChainDraft(true));

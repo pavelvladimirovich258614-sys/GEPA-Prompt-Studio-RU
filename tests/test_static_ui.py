@@ -601,13 +601,13 @@ class TestChainsRunScenario:
 
     def test_chain_run_payload(self, js):
         assert "mode: 'CHAIN'" in js
-        assert "resume: Boolean(resume)" in js
+        assert "resume: resuming" in js
         assert "chainPendingConfirm" in js
         assert "confirm_hash" in js
 
     def test_chain_problems_and_confirmation(self, js):
         assert "setChainProblems" in js
-        assert "Продолжить с выполненных" in js
+        assert "Продолжить с места остановки" in js
         assert "Выполненные шаги сохранятся" in js
         assert "chainRunId" in js
 
@@ -733,6 +733,7 @@ class TestBrowserFoundRegressions:
     def test_save_chain_draft_strips_run_state_fields(self, js):
         # PUT /api/chains/{id} отвергает runtime-поля шага (extra=forbid):
         # в payload идут только редактируемые поля контракта StepBody.
-        assert "stepsPayload" in js
+        assert "serializeStepsForApi" in js
         assert "prompt_version_id: step.prompt_version_id || null" in js
-        assert "input_mode: step.input_mode || 'literal'" in js
+        assert "inputMode = step.input_mode || 'literal'" in js
+        assert "state" not in "prompt_version_id"

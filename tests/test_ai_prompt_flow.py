@@ -233,7 +233,10 @@ class TestModelFirstFlow:
         assert prompt["version_number"] >= 1
         assert str(prompt["generation_method"]).startswith("provider:")
         chat_calls = [c for c in calls if c["path"].endswith("/chat/completions")]
-        assert len(chat_calls) == 1
+        # Новый дефолт quality="pro" — честные 2 прохода (черновик + самокритика).
+        assert len(chat_calls) == 2
+        assert prompt["quality"] == "pro"
+        assert prompt["passes_executed"] == 2
         assert FAKE_KEY not in json.dumps(prompt)
 
         versions = client.get(f"/api/tasks/{task_id}/versions").json()["versions"]
@@ -306,7 +309,8 @@ class TestReadinessGate:
         task_id = make_vague_task(client)
 
         # allow_not_ready не передан — модель всё равно справляется с сырьём.
-        prompt = confirm_and_generate(client, task_id, {"generator": "provider"})
+        # quality="fast" — тест про гейт готовности, а не про 2-проходный режим.
+        prompt = confirm_and_generate(client, task_id, {"generator": "provider", "quality": "fast"})
         assert prompt["source"] == "model"
         assert prompt["version_source"] == "model"
         assert prompt["prompt_text"].strip()
@@ -367,6 +371,7 @@ class TestUnknownPriceAndConfirmation:
         task_id = make_ready_task(client)
         body = {
             "generator": "provider",
+            "quality": "fast",  # тест про цену/подтверждение, не про 2 прохода
             "selection": {"connection_id": conn_id, "model_id": "gpt-4o-mini"},
         }
         blocked = post(client, f"/api/tasks/{task_id}/prompt", body)
@@ -421,7 +426,7 @@ class TestImproveFlow:
         selection = {"connection_id": conn_id, "model_id": "gpt-4o-mini"}
 
         first = confirm_and_generate(
-            client, task_id, {"generator": "provider", "selection": selection},
+            client, task_id, {"generator": "provider", "quality": "fast", "selection": selection},
         )
         assert first["prompt_text"].startswith("Промпт v1")
         v1_id = first["version_id"]

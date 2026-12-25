@@ -29,10 +29,10 @@
       </div>
       <nav class="app-nav" aria-label="Разделы приложения">
         <a href="#new" data-nav-link="new" data-testid="nav-new">Новый промпт</a>
-        <a href="#prompt" data-nav-link="prompt" data-testid="nav-prompt">Эксперименты</a>
         <a href="#history" data-nav-link="history" data-testid="nav-history">История</a>
         <a href="#providers" data-nav-link="providers" data-testid="nav-providers">Модели и подключения</a>
         <a href="#chains" data-nav-link="chains" data-testid="nav-chains">Цепочки</a>
+        <a href="#prompt" data-nav-link="prompt" data-testid="nav-prompt">Проверка промпта</a>
       </nav>
       <div class="header-actions">
         <div class="model-indicator is-empty" id="active-model-badge" data-testid="active-model-badge" role="status" aria-live="polite" title="Активная модель для генерации промпта">
@@ -72,22 +72,29 @@
         <div class="prompt-pane panel" id="new-prompt-card" data-testid="new-prompt-card" data-help-id="new-input">
           <h3 class="section-title">Ваша задача или черновик</h3>
           <div class="field">
-            <label for="request-text" id="request-text-label">Что должен делать промпт?</label>
+            <div class="label-with-help"><label for="request-text" id="request-text-label">Что должен делать промпт?</label></div>
             <textarea id="request-text" data-testid="task-input" class="input" rows="6"
               placeholder="Например: нужен промпт, который превращает черновик в аккуратный пост для Telegram с заголовком и короткими абзацами. Опишите задачу своими словами или вставьте любой черновик — остальное модель додумает сама."></textarea>
             <p class="field-hint">Пишите обычными словами. Ctrl+Enter — создать промпт.</p>
-          </div>
-
-          <div class="examples examples-visible">
-            <p class="examples-title" id="examples-title">Примеры:</p>
-            <div id="examples-list" class="chips" aria-labelledby="examples-title"></div>
+            <div class="row-gap task-input-actions">
+              <button id="btn-clear-task-input" data-testid="clear-task-input" class="btn btn-secondary btn-small" type="button">Очистить поле</button>
+            </div>
           </div>
 
           <div class="field active-model-bar" id="prompt-gen-model-field" data-help-id="new-model">
-            <label for="prompt-gen-model">Модель, которая пишет промпт</label>
+            <div class="label-with-help"><label for="prompt-gen-model">Модель, которая пишет промпт</label></div>
             <select id="prompt-gen-model" data-testid="prompt-model-select" class="input"></select>
-            <p class="field-hint" id="prompt-gen-model-hint">Модель сама напишет и улучшит промпт. Запрос уходит провайдеру — с вашего ключа списывается оплата за токены; при объявленной цене выше нуля потребуется подтвердить план, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.</p>
+            <p class="field-hint" id="prompt-gen-model-hint">Модель пишет промпт за 1–2 вызова — стоимость показывается до запуска.</p>
             <p class="field-hint" id="prompt-model-meta" data-testid="prompt-model-meta"></p>
+          </div>
+
+          <div class="field quality-field" id="prompt-quality-field" data-testid="quality-switch" data-help-id="new-quality">
+            <div class="label-with-help"><label id="prompt-quality-label">Глубина создания промпта</label></div>
+            <div class="quality-switch" role="radiogroup" aria-labelledby="prompt-quality-label">
+              <label class="quality-option"><input type="radio" name="prompt-quality" value="pro" data-testid="quality-pro" checked><span>Профессионально (черновик + самокритика модели)</span></label>
+              <label class="quality-option"><input type="radio" name="prompt-quality" value="fast" data-testid="quality-fast"><span>Быстро (один запрос, дешевле)</span></label>
+            </div>
+            <p class="field-hint" id="prompt-quality-hint">Профессиональный режим делает 2 запроса к модели — план расхода покажем до запуска.</p>
           </div>
 
           <div class="row-gap">
@@ -120,20 +127,59 @@
           </details>
         </div>
 
-        <div class="prompt-result-slot" id="prompt-result-slot" aria-live="polite">
-          <div class="prompt-empty-state panel" id="prompt-empty-state" data-help-id="new-empty">
-            <h3 class="section-title">Здесь появится готовый промпт</h3>
-            <p class="muted">Опишите задачу слева и нажмите «Создать промпт» — выбранная модель напишет результат без анкеты и обязательных вопросов.</p>
+        <div class="prompt-result-column">
+          <div class="prompt-result-slot" id="prompt-result-slot" aria-live="polite">
+            <div class="prompt-empty-state panel" id="prompt-empty-state" data-help-id="new-empty">
+              <h3 class="section-title">Здесь появится готовый промпт</h3>
+              <p class="muted">Опишите задачу слева и нажмите «Создать промпт» — выбранная модель напишет результат без анкеты и обязательных вопросов.</p>
+            </div>
+          </div>
+          <div class="card" id="versions-card">
+            <h3>Версии промпта</h3>
+            <p class="muted small">Каждая генерация, улучшение или сохранение добавляет новую версию — старые не затираются.</p>
+            <div id="versions-status" class="inline-status" role="status" aria-live="polite"></div>
+            <div id="versions-list" aria-live="polite"></div>
+            <details class="versions-advanced" id="versions-advanced">
+              <summary>Редактор и сравнение версий</summary>
+              <div class="field">
+                <label for="versions-note">Примечание к новой версии (необязательно)</label>
+                <input id="versions-note" class="input" type="text" autocomplete="off" placeholder="Например: уточнена формулировка цели">
+              </div>
+              <div class="field">
+                <label for="version-editor">Текст выбранной версии (редактор)</label>
+                <textarea id="version-editor" class="input" rows="8" placeholder="Выберите версию выше или введите текст промпта и сохраните как новую версию"></textarea>
+                <p id="version-editor-note" class="field-hint">Правка текста в редакторе не меняет уже сохранённые версии и уже начатые запуски: сохранение создаёт новую версию.</p>
+              </div>
+              <div class="row-gap">
+                <button id="btn-save-version" class="btn btn-primary btn-small" type="button">Сохранить как новую версию</button>
+                <button id="btn-refresh-versions" class="btn btn-ghost btn-small" type="button">Обновить список версий</button>
+              </div>
+              <div id="version-export" class="row-gap"></div>
+              <h4>Сравнение версий</h4>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="compare-a">Версия A</label>
+                  <select id="compare-a" class="input"></select>
+                </div>
+                <div class="field">
+                  <label for="compare-b">Версия B</label>
+                  <select id="compare-b" class="input"></select>
+                </div>
+              </div>
+              <div class="row-gap">
+                <button id="btn-compare" class="btn btn-ghost btn-small" type="button">Сравнить версии</button>
+              </div>
+              <div id="compare-result" aria-live="polite"></div>
+            </details>
           </div>
         </div>
       </div>
-      <div id="task-state" aria-live="polite" hidden></div>
     </section>
 
     <!-- ================= Раздел 2: Промпт и эксперимент ================= -->
     <section id="section-prompt" class="app-section" aria-labelledby="title-prompt" hidden>
-      <h2 id="title-prompt">Промпт и эксперимент</h2>
-      <p class="section-lead">Выберите задачу, сгенерируйте исходный (seed) промпт, затем при желании запустите эксперимент с честной, прозрачной оценкой результата.</p>
+      <h2 id="title-prompt">Проверка промпта на примерах</h2>
+      <p class="section-lead">Не нужен для обычного создания промпта. Это стенд: сравнивает, стал ли промпт лучше на реальных задачах.</p>
 
       <div class="card">
         <h3>Задача</h3>
@@ -170,19 +216,22 @@
         <div id="modes-list" class="modes"></div>
         <div id="active-run-note" class="info-box" hidden></div>
 
-        <h4>Предварительная оценка бюджета</h4>
-        <p class="muted small">Показывается перед запуском: модели, цены, лимиты. Помните: гарантированного жёсткого лимита нет — реальный расход зависит от хода эксперимента.</p>
-        <div class="row-gap">
-          <button id="btn-preview" class="btn btn-ghost btn-small" type="button">Показать оценку бюджета</button>
-        </div>
-        <div id="budget-preview" aria-live="polite"></div>
+        <details class="experiments-advanced" id="experiments-advanced">
+          <summary>Модели и бюджет запуска (обычно менять не нужно)</summary>
+          <h4>Предварительная оценка бюджета</h4>
+          <p class="muted small">Показывается перед запуском: модели, цены, лимиты. Помните: гарантированного жёсткого лимита нет — реальный расход зависит от хода эксперимента.</p>
+          <div class="row-gap">
+            <button id="btn-preview" class="btn btn-ghost btn-small" type="button">Показать оценку бюджета</button>
+          </div>
+          <div id="budget-preview" aria-live="polite"></div>
 
-        <h4>Модели для запуска</h4>
-        <p class="muted small">Показаны только роли текущего режима. Пара «подключение + модель» выбирается точно; отключённые пары недоступны и помечены причиной.</p>
-        <div id="launch-roles" class="launch-roles" aria-live="polite"></div>
-        <div class="row-gap">
-          <button id="btn-refresh-launch-choices" class="btn btn-ghost btn-small" type="button">Обновить список моделей</button>
-        </div>
+          <h4>Модели для запуска</h4>
+          <p class="muted small">Показаны только роли текущего режима. Пара «подключение + модель» выбирается точно; отключённые пары недоступны и помечены причиной.</p>
+          <div id="launch-roles" class="launch-roles" aria-live="polite"></div>
+          <div class="row-gap">
+            <button id="btn-refresh-launch-choices" class="btn btn-ghost btn-small" type="button">Обновить список моделей</button>
+          </div>
+        </details>
 
         <div id="confirm-row" class="field-check confirm-row" hidden>
           <input type="checkbox" id="confirm-paid">
@@ -198,42 +247,6 @@
         <div id="run-result" aria-live="polite"></div>
       </div>
 
-      <div class="card" id="versions-card">
-        <h3>Версии промпта</h3>
-        <p class="muted small">Каждое сохранение — отдельная версия. Сравнение двух версий показывает различия рядом; восстановление создаёт новую версию, старые не изменяются.</p>
-        <div class="field">
-          <label for="versions-note">Примечание к новой версии (необязательно)</label>
-          <input id="versions-note" class="input" type="text" autocomplete="off" placeholder="Например: уточнена формулировка цели">
-        </div>
-        <div class="field">
-          <label for="version-editor">Текст выбранной версии (редактор)</label>
-          <textarea id="version-editor" class="input" rows="8" placeholder="Выберите версию выше или введите текст промпта и сохраните как новую версию"></textarea>
-          <p id="version-editor-note" class="field-hint">Правка текста в редакторе не меняет уже сохранённые версии и уже начатые запуски: сохранение создаёт новую версию.</p>
-        </div>
-        <div class="row-gap">
-          <button id="btn-save-version" class="btn btn-primary btn-small" type="button">Сохранить как новую версию</button>
-          <button id="btn-refresh-versions" class="btn btn-ghost btn-small" type="button">Обновить список версий</button>
-        </div>
-        <div id="versions-status" class="inline-status" role="status" aria-live="polite"></div>
-        <div id="versions-list" aria-live="polite"></div>
-        <div id="version-export" class="row-gap"></div>
-
-        <h4>Сравнение версий</h4>
-        <div class="form-grid">
-          <div class="field">
-            <label for="compare-a">Версия A</label>
-            <select id="compare-a" class="input"></select>
-          </div>
-          <div class="field">
-            <label for="compare-b">Версия B</label>
-            <select id="compare-b" class="input"></select>
-          </div>
-        </div>
-        <div class="row-gap">
-          <button id="btn-compare" class="btn btn-ghost btn-small" type="button">Сравнить версии</button>
-        </div>
-        <div id="compare-result" aria-live="polite"></div>
-      </div>
     </section>
 
     <!-- ================= Раздел 3: История ================= -->
@@ -420,72 +433,94 @@
     <!-- ================= Раздел 4: Цепочки ================= -->
     <section id="section-chains" class="app-section" aria-labelledby="title-chains" hidden>
       <h2 id="title-chains">Цепочки</h2>
-      <p class="section-lead">Последовательность шагов: результат предыдущего шага передаётся следующему как данные. Создание цепочки не запускает модели — шаги выполняются только по явному запуску.</p>
+      <p class="section-lead">Сохранённые чаты-цепочки задач: модель шаг за шагом выполняет ваши инструкции и передаёт результат следующему шагу. Создание и правка шагов бесплатны — модель вызывается только по кнопке запуска.</p>
 
-      <div class="card">
-        <h3>Создать цепочку</h3>
-        <p class="muted small">Шаблонная декомпозиция строит шаги по категории задачи (помечена как шаблон). Пустая цепочка — список шагов, который вы заполните сами.</p>
-        <div class="row-gap">
-          <button id="btn-create-chain" class="btn btn-primary btn-small" type="button">Создать по задаче</button>
-          <button id="btn-create-empty-chain" class="btn btn-ghost btn-small" type="button">Пустая цепочка</button>
-        </div>
-        <div id="chains-status" class="inline-status" role="status" aria-live="polite"></div>
-      </div>
-
-      <div class="card">
-        <h3>Мои цепочки</h3>
-        <div id="chains-list" aria-live="polite"></div>
-      </div>
-
-      <div class="card" id="chain-editor-card" hidden>
-        <h3 id="chain-editor-title">Редактор цепочки</h3>
-        <div class="field">
-          <label for="chain-title-input">Название цепочки</label>
-          <input id="chain-title-input" class="input" type="text" autocomplete="off">
-        </div>
-        <div id="chain-steps"></div>
-        <div class="row-gap">
-          <button id="btn-chain-add-step" class="btn btn-ghost btn-small" type="button">Добавить шаг</button>
-          <button id="btn-chain-validate" class="btn btn-ghost btn-small" type="button">Проверить ссылки и циклы</button>
-          <button id="btn-chain-save" class="btn btn-primary btn-small" type="button">Сохранить цепочку</button>
-          <button id="btn-chain-run" class="btn btn-primary btn-small" type="button">Запустить</button>
-        </div>
-        <div id="chain-editor-status" class="inline-status" role="status" aria-live="polite"></div>
-        <div id="chain-editor-error" class="error-box" role="alert" hidden></div>
-      </div>
-
-      <div class="card" id="chain-run-card" hidden>
-        <h3>Выполнение цепочки</h3>
-        <p class="muted small">Запуск цепочки вызывает модели только по явному нажатию. Шаги без собственной модели используют выбранную модель роли task. Автоповтор платных шагов не выполняется.</p>
-        <div class="field">
-          <label for="chain-task-model">Модель для роли task (шаги без собственной модели)</label>
-          <select id="chain-task-model" class="input"></select>
-          <p id="chain-task-model-hint" class="field-hint"></p>
-        </div>
-        <div class="form-grid">
-          <div class="field">
-            <label for="chain-budget-calls">Лимит вызовов (необязательно)</label>
-            <input id="chain-budget-calls" class="input" type="number" min="0" step="1" inputmode="numeric">
+      <div class="chains-workspace">
+        <aside class="chains-sidebar panel" id="chains-sidebar">
+          <div class="chains-sidebar-head">
+            <h3>Мои цепочки</h3>
+            <button id="btn-create-empty-chain" class="btn btn-primary btn-small" type="button">+ Новая цепочка</button>
           </div>
-          <div class="field">
-            <label for="chain-budget-cost">Лимит стоимости, $ (необязательно)</label>
-            <input id="chain-budget-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal">
+          <div class="field chain-search-field">
+            <label class="visually-hidden" for="chain-search">Поиск по названию цепочки</label>
+            <input id="chain-search" class="input" type="search" placeholder="Поиск по названию…" autocomplete="off">
+          </div>
+          <div id="chains-status" class="inline-status" role="status" aria-live="polite"></div>
+          <div id="chains-list" class="chain-list" aria-live="polite"></div>
+          <details class="chain-template-details">
+            <summary>Дополнительно: создать шаблон цепочки из задачи</summary>
+            <p class="muted small">Шаблон строит шаги по категории выбранной задачи из истории и помечается как шаблон.</p>
+            <button id="btn-create-chain" class="btn btn-secondary btn-small" type="button">Создать по задаче</button>
+          </details>
+        </aside>
+
+        <div class="chain-main panel" id="chain-main">
+          <div id="chain-empty-state" class="chain-empty-state">
+            <h3>Выберите цепочку слева</h3>
+            <p class="muted">Откройте сохранённую цепочку или нажмите «+ Новая цепочка», чтобы собрать многошаговую задачу.</p>
+          </div>
+
+          <div id="chain-editor-card" hidden>
+            <div class="chain-toolbar">
+              <button id="chain-back-btn" class="btn btn-ghost btn-small" type="button">← К списку</button>
+              <div class="field chain-title-field">
+                <label for="chain-title-input">Название цепочки</label>
+                <input id="chain-title-input" class="input" type="text" autocomplete="off">
+              </div>
+              <div class="field chain-model-field">
+                <div class="label-with-help"><label for="chain-task-model">Модель для шагов</label></div>
+                <select id="chain-task-model" class="input"></select>
+                <p id="chain-task-model-hint" class="field-hint"></p>
+              </div>
+            </div>
+            <div class="chain-toolbar-actions">
+              <button id="btn-chain-save" class="btn btn-primary btn-small" type="button">Сохранить изменения</button>
+              <button id="btn-chain-validate" class="btn btn-ghost btn-small" type="button">Проверить</button>
+              <span id="chain-save-badge" class="badge chain-save-badge" hidden>Сохранено</span>
+              <span id="chain-editor-status" class="inline-status" role="status" aria-live="polite"></span>
+              <button id="btn-chain-delete" class="btn btn-danger btn-small" type="button">Удалить цепочку</button>
+            </div>
+            <div id="chain-delete-confirm" class="chain-delete-confirm" hidden>
+              <span>Удалить цепочку «<strong id="chain-delete-title"></strong>»? Это действие нельзя отменить.</span>
+              <button id="btn-chain-delete-yes" class="btn btn-danger btn-small" type="button">Удалить</button>
+              <button id="btn-chain-delete-cancel" class="btn btn-ghost btn-small" type="button">Отмена</button>
+            </div>
+            <div id="chain-editor-error" class="error-box" role="alert" hidden></div>
+
+            <div id="chain-steps" class="chain-feed"></div>
+            <button id="btn-chain-add-step" class="btn btn-secondary chain-add-step" type="button">+ Добавить следующий шаг</button>
+
+            <div id="chain-run-card" hidden>
+              <div class="chain-run-actions">
+                <button id="btn-chain-run-start" class="btn btn-primary" type="button">Запустить процесс</button>
+                <button id="btn-chain-resume" class="btn btn-secondary" type="button" hidden>Продолжить с места остановки</button>
+                <button id="btn-chain-stop" class="btn btn-danger" type="button" disabled>Остановить</button>
+                <button id="btn-chain-run-validate" class="btn btn-ghost btn-small" type="button">Проверить ссылки и циклы</button>
+              </div>
+              <details class="chain-advanced">
+                <summary>Лимиты бюджета (необязательно)</summary>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="chain-budget-calls">Лимит вызовов</label>
+                    <input id="chain-budget-calls" class="input" type="number" min="0" step="1" inputmode="numeric">
+                  </div>
+                  <div class="field">
+                    <label for="chain-budget-cost">Лимит стоимости, $</label>
+                    <input id="chain-budget-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal">
+                  </div>
+                </div>
+              </details>
+              <p id="chain-run-hint" class="muted small">Проверьте цепочку перед запуском.</p>
+              <div id="chain-run-problems" class="error-box" role="alert" hidden></div>
+              <div id="chain-plan-preview" aria-live="polite"></div>
+              <div id="chain-confirm-row" class="field-check confirm-row" hidden>
+                <input type="checkbox" id="chain-confirm-paid">
+                <label for="chain-confirm-paid">Подтверждаю запуск цепочки: на подключениях с платными или неизвестными ценами расход средств возможен</label>
+              </div>
+              <div id="chain-run-progress" class="chain-results" aria-live="polite"></div>
+            </div>
           </div>
         </div>
-        <div class="run-actions">
-          <button id="btn-chain-run-start" class="btn btn-primary" type="button">Запустить цепочку</button>
-          <button id="btn-chain-stop" class="btn btn-danger" type="button" disabled>Остановить</button>
-          <button id="btn-chain-resume" class="btn btn-ghost" type="button" hidden>Продолжить с выполненных</button>
-          <button id="btn-chain-run-validate" class="btn btn-ghost" type="button">Проверить ссылки и циклы</button>
-        </div>
-        <p id="chain-run-hint" class="muted small">Проверьте цепочку перед запуском.</p>
-        <div id="chain-run-problems" class="error-box" role="alert" hidden></div>
-        <div id="chain-plan-preview" aria-live="polite"></div>
-        <div id="chain-confirm-row" class="field-check confirm-row" hidden>
-          <input type="checkbox" id="chain-confirm-paid">
-          <label for="chain-confirm-paid">Подтверждаю запуск цепочки: на подключениях с платными или неизвестными ценами расход средств возможен</label>
-        </div>
-        <div id="chain-run-progress" aria-live="polite"></div>
       </div>
     </section>
 

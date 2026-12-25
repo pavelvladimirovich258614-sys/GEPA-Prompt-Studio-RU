@@ -4,8 +4,11 @@ Public API:
 
 - PromptGenerator — generates the initial ("исходный (seed)") prompt for a
   prepared task: deterministic Russian templates by default ("template",
-  a real working generator), "demo" for the demo mode, or one strict-JSON
-  model call through an INJECTED provider ("provider:<label>").
+  a real working generator), "demo" for the demo mode, or strict-JSON
+  model generation through an INJECTED provider ("provider:<label>"):
+  quality="pro" (default) = PICCO + Self-Discover draft + Critique & Refine
+  on the same provider instance (2 calls); quality="fast" = 1 call;
+  improve/ACE = always 1 call.
 - GeneratedPrompt / GeneratedPart — generation results.
 - PromptNotReadyError — the task is not ready (default behavior);
   GenerationError — model generation failed.
@@ -16,6 +19,8 @@ the seed prompt is the INPUT of experiments (gepa_studio.experiments).
 """
 
 from .generator import (
+    QUALITY_MODES,
+    SECOND_PASS_FAILED_WARNING,
     GeneratedPart,
     GeneratedPrompt,
     GenerationError,
@@ -32,6 +37,8 @@ __all__ = [
     "PromptGenerator",
     "PromptNotReadyError",
     "readiness_problems",
+    "QUALITY_MODES",
+    "SECOND_PASS_FAILED_WARNING",
     "ASSUMPTION_MARKER",
     "SUPPORTED_ARTIFACT_KINDS",
 ]

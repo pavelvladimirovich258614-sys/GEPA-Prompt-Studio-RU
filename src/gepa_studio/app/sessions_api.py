@@ -307,6 +307,50 @@ def api_get_version(version_id: str, request: Request):
     return _version_response(version, current_signature, include_text=True)
 
 
+@sessions_router.delete("/api/versions/{version_id}")
+def api_delete_version(version_id: str, request: Request):
+    """Delete a prompt version (hard delete, no renumbering).
+
+    Runs and chains keep only JSON references to version ids, so their
+    history stays readable; a missing version is reported honestly by the
+    UI instead of being silently replaced by another version. While a run
+    is active, deletion is refused with 409: a running experiment may
+    still be about to read the selected version.
+    """
+    ctx = _context(request)
+    active_run = None
+    try:
+        active_run = ctx.runs.active_run()
+    except Exception:
+        active_run = None
+    if active_run:
+        raise HTTPException(status_code=409, detail=(
+            "Нельзя удалить версию, пока выполняется запуск. "
+            "Дождитесь завершения или остановите его."
+        ))
+    version = ctx.history.get_prompt_version(version_id)
+    if version is None:
+        raise HTTPException(status_code=404, detail="Версия не найдена или уже удалена.")
+    task_id = version["task_id"]
+    deleted = ctx.history.delete_prompt_version(version_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Версия не найдена или уже удалена.")
+    # Do not resurrect a deleted prompt through the in-memory seed cache:
+    # an explicit improve flow must use only what the user still sees.
+    seeds = getattr(ctx, "seed_prompts", None)
+    if isinstance(seeds, dict):
+        seed = seeds.get(task_id)
+        if isinstance(seed, dict) and seed.get("version_id") == version_id:
+            seeds.pop(task_id, None)
+    remaining = len(ctx.history.list_prompt_versions(task_id))
+    return {
+        "deleted": True,
+        "version_id": version_id,
+        "task_id": task_id,
+        "remaining": remaining,
+    }
+
+
 @sessions_router.post("/api/versions/{version_id}/restore", status_code=201)
 def api_restore_version(version_id: str, request: Request):
     """Copy an old version forward as a NEW version (source=restore).

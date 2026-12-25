@@ -289,9 +289,9 @@ PROVIDER_ANSWER = json.dumps(
 class TestProviderGeneration:
     def test_provider_generation_exactly_one_call(self):
         provider = MockProvider(response_text=PROVIDER_ANSWER)
-        generator = PromptGenerator(provider=provider, method="provider")
+        generator = PromptGenerator(provider=provider, method="provider", quality="fast")
         prompt = generator.generate(make_spec(), make_classification())
-        assert len(provider.calls) == 1  # exactly one chat call
+        assert len(provider.calls) == 1  # exactly one chat call (fast)
         assert prompt.generation_method == "provider:mock"
         assert prompt.ready is True
         assert prompt.prompt_text == "Сгенерированный моделью промпт: " + GOAL

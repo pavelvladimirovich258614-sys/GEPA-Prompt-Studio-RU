@@ -486,7 +486,7 @@ class TestSaveAndUse:
 
         task_id = make_ready_task(client)
         selection = {"connection_id": conn_id, "model_id": "openrouter/model-x"}
-        body = {"generator": "provider", "selection": selection}
+        body = {"generator": "provider", "quality": "fast", "selection": selection}
         first = post(client, f"/api/tasks/{task_id}/prompt", body)
         assert first.status_code == 403, first.text
         planned = first.json()["planned"]
