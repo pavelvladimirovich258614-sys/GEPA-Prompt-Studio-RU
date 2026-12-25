@@ -495,9 +495,17 @@ def _chat_answer_content(prompt: str) -> str:
     return "Тестовый ответ локальной модели (mock): готово."
 
 
-def _chat_payload(model: str, content: str, prompt_chars: int) -> dict[str, Any]:
+def _chat_payload(model: str, content: Any, prompt_chars: int) -> dict[str, Any]:
     prompt_tokens = max(1, prompt_chars // 4)
-    completion_tokens = max(1, len(content) // 4)
+    if isinstance(content, list):
+        text_len = sum(
+            len(str(part.get("text") or ""))
+            for part in content if isinstance(part, dict)
+            and part.get("type") == "text"
+        )
+    else:
+        text_len = len(str(content))
+    completion_tokens = max(1, text_len // 4)
     return {
         "id": "chatcmpl-mock-" + str(completion_tokens),
         "object": "chat.completion",
@@ -629,8 +637,18 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
             time.sleep(delay)
 
         prompt = _joined_prompt(body)
-        content = _chat_answer_content(prompt)
+        content: Any = _chat_answer_content(prompt)
         model = str(body.get("model") or "")
+        # Регрессия живого Mistral GLM: content может быть СПИСКОМ чанков
+        # thinking + text. Воспроизводим это в mock для zai-glm-5-3-flash,
+        # чтобы локальные E2E ловили баг без реального провайдера.
+        if model == "zai-glm-5-3-flash" and _is_seed_prompt_request(prompt):
+            content = [
+                {"type": "thinking", "thinking": [
+                    {"type": "text", "text": "MOCK_LLM_THINKING_SHOULD_NOT_LEAK"}
+                ]},
+                {"type": "text", "text": content},
+            ]
         payload = _chat_payload(model, content, len(prompt))
         self._send_json(200, payload)
 

@@ -94,6 +94,7 @@ TASK_TEXT = "Нужен пост для кофейни КапучиноСити 
 UNIQUE_PHRASE = "вишнёвый раф"
 MOCK_TAILORED_MARKER = "MOCK_LLM_TAILORED_PROMPT"
 MOCK_IMPROVED_MARKER = "MOCK_LLM_IMPROVED_V2"
+MOCK_THINKING_MARKER = "MOCK_LLM_THINKING_SHOULD_NOT_LEAK"
 MODEL_PRICED = "priced-model-1"
 MODEL_ZAI = "zai-glm-5-3-flash"
 MODEL_CODESTRAL = "codestral-2508"
@@ -493,6 +494,37 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
     else:
         v2_note = "v1 не получен — нечего улучшать"
     check("SMOKE-4", "mock: запрос улучшения возвращает v2 с MOCK_LLM_IMPROVED_V2", v2_ok, v2_note)
+
+    # ---- SMOKE-13: chunked content (thinking+text) как у Mistral GLM --------
+    chunk_ok = False
+    chunk_note = ""
+    try:
+        st, body = http_json(
+            mock_url + "/v1/chat/completions",
+            method="POST",
+            payload={"model": MODEL_ZAI, "messages": [{"role": "user", "content": seed_meta}]},
+            headers=auth, timeout=10,
+        )
+        raw_content = body["choices"][0]["message"]["content"] if st == 200 else None
+        if isinstance(raw_content, list):
+            has_thinking = any(
+                isinstance(p, dict) and p.get("type") == "thinking" for p in raw_content
+            )
+            text_chunks = [
+                p.get("text", "") for p in raw_content
+                if isinstance(p, dict) and p.get("type") == "text"
+            ]
+            joined = "".join(str(t) for t in text_chunks)
+            chunk_ok = (
+                st == 200 and has_thinking and MOCK_TAILORED_MARKER in joined
+                and UNIQUE_PHRASE in joined and MOCK_THINKING_MARKER not in joined
+            )
+            chunk_note = f"status={st}; list chunks={len(raw_content)}; thinking={has_thinking}; text_has_marker={MOCK_TAILORED_MARKER in joined}"
+        else:
+            chunk_note = f"status={st}; content_type={type(raw_content).__name__} (ожидался list)"
+    except Exception as exc:  # noqa: BLE001
+        chunk_note = f"{type(exc).__name__}: {exc}"
+    check("SMOKE-13", "mock: zai-glm-5-3-flash seed отдаёт chunked content (thinking+text)", chunk_ok, chunk_note)
 
     # ---- SMOKE-5: анализатор и рефлексия GEPA ------------------------------
     az_ok = False
@@ -1544,6 +1576,8 @@ def scenario_2(browser, app_url: str, mock_base: str, mock_url: str,
                     problems.append("в запросе/результате нет model_id zai-glm-5-3-flash")
                 if output is not None and UNIQUE_PHRASE not in text:
                     problems.append(f"в промпте нет «{UNIQUE_PHRASE}»")
+                if output is not None and MOCK_THINKING_MARKER in text:
+                    problems.append("thinking-текст модели утёк в готовый промпт")
                 # Бейдж «Цена не указана» у модели исчез.
                 badge_ok, badge_note = _price_badge_state(page, app_url, MODEL_ZAI)
                 if not badge_ok:
@@ -1752,6 +1786,8 @@ def scenario_4(browser, app_url: str, mock_url: str, screenshots_dir: Path) -> N
         output, text = wait_prompt_output(page, MOCK_TAILORED_MARKER, 35000)
         if output is None:
             problems.append(f"после смены модели промпт не появился; на экране: {body_snippet(page)}")
+        elif MOCK_THINKING_MARKER in text:
+            problems.append("thinking-текст модели утёк в готовый промпт (chunked content)")
         new_requests = PROMPT_REQUESTS[requests_before:]
         sel_ids = [_find_model_id(r.get("body")) for r in new_requests]
         if MODEL_ZAI not in sel_ids:

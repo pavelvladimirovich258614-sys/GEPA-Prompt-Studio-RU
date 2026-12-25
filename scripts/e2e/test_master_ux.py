@@ -263,6 +263,18 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
             timeout=10,
         )
 
+    def chat_text(value: Any) -> str:
+        """Нормализовать content: строка или список чанков thinking+text (GLM)."""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            return "".join(
+                str(part.get("text") or "")
+                for part in value
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        return ""
+
     chat_ok = True
     chat_notes: list[str] = []
     try:
@@ -270,7 +282,7 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
             "Ты — анализатор задач для студии промпт-инжиниринга.\n"
             "Запрос пользователя:\nНужен промпт для поста в Telegram про кофе."
         )
-        content = body["choices"][0]["message"]["content"] if st == 200 else ""
+        content = chat_text(body["choices"][0]["message"]["content"]) if st == 200 else ""
         parsed = json.loads(content)
         if parsed.get("goal") is None or "audience" not in parsed:
             chat_ok = False
@@ -280,7 +292,7 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
             "Запрошенные виды артефактов: text_prompt (Текстовый промпт)\n"
             "Исходный запрос пользователя: Пост про кофе\nЦель: пост в Telegram"
         )
-        content = body["choices"][0]["message"]["content"] if st == 200 else ""
+        content = chat_text(body["choices"][0]["message"]["content"]) if st == 200 else ""
         seed = json.loads(content)
         if not seed.get("prompt_text") or not isinstance(seed.get("parts"), list):
             chat_ok = False
@@ -289,7 +301,7 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
             "Your task is to write a new instruction for the assistant.\n"
             "```\nСтарый промпт\n```\nProvide the new instructions within ``` blocks."
         )
-        content = body["choices"][0]["message"]["content"] if st == 200 else ""
+        content = chat_text(body["choices"][0]["message"]["content"]) if st == 200 else ""
         if "```" not in content or "Старый промпт" not in content:
             chat_ok = False
             chat_notes.append("рефлексия GEPA: неожиданный формат")

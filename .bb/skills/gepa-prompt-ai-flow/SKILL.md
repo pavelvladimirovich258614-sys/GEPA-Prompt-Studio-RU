@@ -36,3 +36,13 @@ description: Создание промпта из сырого текста че
 ## 5. Инварианты
 - Никаких `localStorage`/`sessionStorage`, CDN, внешних шрифтов/скриптов; ключи не попадают в DOM/логи/ответы; `follow_redirects=False`; `raise ... from None`.
 - Все запросы E2E — только same-origin/локальный mock; реальные платные вызовы — только по явному действию владельца.
+
+## 6. Урок: chunked `message.content` (GLM через Mistral)
+- Модели семейства GLM через Mistral могут вернуть `message.content` СПИСКОМ чанков
+  `[{"type":"thinking","thinking":[...]}, {"type":"text","text":"..."}]`.
+  Адаптер (`openai_compatible._extract_message_text`) обязан нормализовать content в строку до передачи
+  потребителям и НИКОГДА не включать `thinking`/`reasoning` в ответ, логи или ошибки.
+- Mock E2E проверял только строковый формат — поэтому баг всплыл только на живом провайдере;
+  теперь `scripts/e2e/mock_openai.py` для `zai-glm-5-3-flash` отдаёт chunked-ответ, а `test_ai_ux.py`
+  проверяет и отсутствие утечки thinking. После изменения парсера ответа обязателен один живой smoke-вызов
+  по явному разрешению владельца (с контролем бюджета).

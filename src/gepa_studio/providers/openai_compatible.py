@@ -282,6 +282,47 @@ def _raw_models_from_response(response) -> list[dict]:
     return raws
 
 
+def _extract_message_text(message) -> str:
+    """Normalize assistant message.content to a plain text string.
+
+    Some OpenAI-compatible providers (notably GLM via Mistral) return
+    ``content`` as a LIST of chunks instead of a string::
+
+        [{"type": "thinking", "thinking": [{"type": "text", "text": "..."}]},
+         {"type": "text", "text": "{\"prompt_text\": ...}"}]
+
+    Only chunks whose type is ``text`` (or a typeless chunk with a string
+    ``text`` field) are concatenated. Reasoning/thinking chunks are NEVER
+    included in the returned text (and therefore never logged or shown).
+    String content is returned unchanged; None/unknown content -> "".
+    Always returns ``str``.
+    """
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    if not isinstance(content, (list, tuple)):
+        return ""
+    texts: list[str] = []
+    for part in content:
+        if isinstance(part, dict):
+            part_type = part.get("type")
+            part_text = part.get("text")
+        else:
+            part_type = getattr(part, "type", None)
+            part_text = getattr(part, "text", None)
+        if not isinstance(part_text, str):
+            continue
+        if part_type in ("thinking", "reasoning", "reasoning_content", "thought"):
+            continue
+        if part_type == "text" or part_type is None:
+            texts.append(part_text)
+    # Streaming/prose text chunks are continuations: join without separators
+    # so JSON split across chunks stays valid.
+    return "".join(texts)
+
+
 # ---------------------------------------------------------------------------
 # Auth-rewriting transports (sync + async)
 # ---------------------------------------------------------------------------
@@ -728,7 +769,7 @@ class OpenAICompatibleProvider(BaseProvider):
           aggregates, never a confirmed zero; explicit 0/0 stays CONFIRMED.
         """
         try:
-            content = response.choices[0].message.content or ""
+            content = _extract_message_text(response.choices[0].message)
         except Exception as exc:
             self._record_usage(
                 model=model, prompt_tokens=0, completion_tokens=0,

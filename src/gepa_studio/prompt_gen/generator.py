@@ -403,10 +403,27 @@ class PromptGenerator:
         return "\n".join(lines)
 
     def _parse_provider_answer(self, answer: str) -> dict:
-        """Strict validation of the model's JSON answer."""
+        """Strict validation of the model's JSON answer.
+
+        First tries the answer as-is (after stripping a surrounding code
+        fence). Only if that fails, tries the substring from the first '{'
+        to the last '}' — models sometimes add a short intro/outro.
+        The payload validation itself (dict + non-empty string prompt_text)
+        stays unchanged.
+        """
+        data = None
         try:
             data = json.loads(_strip_code_fences(answer))
         except (json.JSONDecodeError, ValueError):
+            cleaned = _strip_code_fences(answer) if isinstance(answer, str) else ""
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end > start:
+                try:
+                    data = json.loads(cleaned[start:end + 1])
+                except (json.JSONDecodeError, ValueError):
+                    data = None
+        if data is None:
             raise GenerationError(
                 "Модель вернула ответ не в формате JSON (ожидался строгий JSON-объект)"
             ) from None
