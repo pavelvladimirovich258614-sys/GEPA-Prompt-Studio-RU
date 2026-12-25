@@ -1364,7 +1364,7 @@
         host.append(el('div', { class: 'row-gap' },
           el('button', {
             class: 'btn btn-primary btn-small', type: 'button', text: 'Повторить',
-            onclick: () => improveNewPrompt(null, null, { autoConfirm: true }),
+            onclick: () => improveNewPrompt(null, null, {}),
           }),
           el('button', {
             class: 'btn btn-ghost btn-small', type: 'button', text: 'Выбрать другую модель',
@@ -1381,7 +1381,7 @@
         el('button', {
           class: 'btn btn-primary btn-small', type: 'button', text: 'Повторить',
           onclick: () => {
-            if (pending && pending.kind === 'improve') improveNewPrompt(null, null, { autoConfirm: true });
+            if (pending && pending.kind === 'improve') improveNewPrompt(null, null, {});
             else runModelPromptFromRaw((pending && pending.userText) || ($('#request-text') ? $('#request-text').value.trim() : ''), {});
           },
         }),
@@ -1915,7 +1915,6 @@
     }
     updateLaunchState();
     if (appState.currentTaskId) {
-      refreshPreview();
       loadVersions();
       hydrateTask(appState.currentTaskId);
     }
@@ -1927,6 +1926,7 @@
     try {
       const state = await api('api/tasks/' + encodeURIComponent(taskId));
       if (appState.currentTaskId !== taskId) return;
+      if (state && state.status === 'ready') refreshPreview();
       const seed = state && state.seed_prompt;
       if (seed && seed.prompt_text && !appState.generated[taskId]) {
         appState.generated[taskId] = seed;
