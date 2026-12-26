@@ -104,6 +104,7 @@ def build_provider(
     model_entry: Optional[ModelEntry] = None,
     transport=None,
     async_transport=None,
+    timeout_override: Optional[float] = None,
 ) -> OpenAICompatibleProvider:
     """Instantiate a provider from a saved connection.
 
@@ -162,10 +163,15 @@ def build_provider(
     # PATCH may clear optional connection fields (explicit null); BudgetConfig
     # rejects None for these, so fall back to documented defaults here
     # (coordination note from the stabilization block).
+    effective_timeout = (
+        float(timeout_override)
+        if timeout_override is not None
+        else (60.0 if cfg.timeout_seconds is None else cfg.timeout_seconds)
+    )
     connection_budget = BudgetConfig(
         max_cost_usd=cfg.max_cost_usd,
         max_calls=cfg.max_calls,
-        timeout_seconds=60.0 if cfg.timeout_seconds is None else cfg.timeout_seconds,
+        timeout_seconds=effective_timeout,
         max_retries=3 if cfg.max_retries is None else cfg.max_retries,
         unknown_cost_policy=policy,
         scope_connection_id=cfg.id,

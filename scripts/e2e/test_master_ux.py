@@ -76,6 +76,12 @@ EXPECTED_MODELS = (
     "glm-vision-test",
     "whisper-audio-test",
     "priced-model-1",
+    # аддитивные фикстуры фильтра чатовых моделей (2026-12-26)
+    "deepseek-v4-1-flash-1017",
+    "mistral-5-flash",
+    "mistral-5-nano",
+    "mistral-embed",
+    "mistral-ocr-4",
 )
 
 # ---------------------------------------------------------------------------
@@ -250,7 +256,7 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
     check(
         "SMOKE-2", "mock /v1/models парсится реальным normalize_model_details",
         parsed_ok,
-        parse_note or "5 моделей: контекст, цены, vision, audio, порядок",
+        parse_note or "10 моделей: контекст, цены, vision, audio, порядок",
     )
 
     # S3: /chat/completions — валидные ответы под парсеры приложения
@@ -388,10 +394,10 @@ def run_smoke(mock_url: str, mock_base: str, app_url: str) -> None:
         if TEST_KEY in text:
             problems.append("ключ найден в ответе API")
         ok = not problems
-        note = "; ".join(problems) or f"5 моделей, meta: vision/audio/цена распознаны; ключ не в ответе"
+        note = "; ".join(problems) or f"10 моделей, meta: vision/audio/цена распознаны; ключ не в ответе"
     else:
         note = f"status={st}; body={text[:200]}"
-    check("SMOKE-6", "GEPA Studio → mock: /api/connections/test находит 5 моделей", ok, note)
+    check("SMOKE-6", "GEPA Studio → mock: /api/connections/test находит 10 моделей", ok, note)
 
     # S7: ошибка неверного ключа через студию — без утечки ключа
     st, body = http_json(

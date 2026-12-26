@@ -104,6 +104,12 @@ EXPECTED_MODELS = (
     "glm-vision-test",
     "whisper-audio-test",
     "priced-model-1",
+    # аддитивные фикстуры фильтра чатовых моделей (2026-12-26)
+    "deepseek-v4-1-flash-1017",
+    "mistral-5-flash",
+    "mistral-5-nano",
+    "mistral-embed",
+    "mistral-ocr-4",
 )
 
 #: Сценарии S1–S5 требуют интегрированного model-first UI.

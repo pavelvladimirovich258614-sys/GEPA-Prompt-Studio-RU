@@ -318,7 +318,14 @@ def validate_selection(context: Any, selection: Any, *, check_gate: bool = True)
     }
 
 
-def resolve_provider(context: Any, selection: Any, *, tracker: Any, role: str = "task"):
+def resolve_provider(
+    context: Any,
+    selection: Any,
+    *,
+    tracker: Any,
+    role: str = "task",
+    timeout_override: Optional[float] = None,
+):
     """Validate a selection and build the provider (through the factory).
 
     ``selection``: {"connection_id": str, "model_id": str}. Raises
@@ -352,10 +359,14 @@ def resolve_provider(context: Any, selection: Any, *, tracker: Any, role: str = 
         async_transport = transport_factory()
 
     try:
+        build_kwargs = {}
+        if timeout_override is not None:
+            build_kwargs["timeout_override"] = timeout_override
         provider = build_provider(
             cfg, context.connections, tracker=tracker,
             model=meta["model_id"], model_entry=entry,
             transport=transport, async_transport=async_transport,
+            **build_kwargs,
         )
     except Exception as exc:
         raise BindingError(

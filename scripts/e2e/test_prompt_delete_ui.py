@@ -139,6 +139,12 @@ def main() -> int:
         context, page = base.make_context(browser, sid, width=1280, height=900, color_scheme="dark")
         base.goto_app(page, app_url)
         page.wait_for_timeout(500)
+        # Дождаться загрузки списка моделей (теперь он собирается из двух запросов).
+        base.wait_until(
+            lambda: page.evaluate(
+                "() => { const s = document.querySelector('#prompt-gen-model'); return !!(s && s.options && s.options.length && s.value); }"
+            ), 10.0,
+        )
 
         # --- 3 версии: генерация (профессиональный режим) + 2 улучшения -------
         ok(base.fill_task(page, TASK_TEXT), "поле сырья заполнено")

@@ -214,6 +214,10 @@ class AppContext:
         # Seed prompt of the LAST generation per task (this process only;
         # the authoritative copy lives in the history snapshot).
         self.seed_prompts: dict[str, dict] = {}
+        # Chat model list cache per connection (models-timeout-fix):
+        # {connection_id: {"at": monotonic, "details": [...]}}; TTL is owned
+        # by app/chat_models.py (PROMPT_CHAT_MODELS_TTL_SECONDS).
+        self.prompt_chat_models_cache: dict = {}
 
     @property
     def live_calls_enabled(self) -> bool:
@@ -698,6 +702,24 @@ def create_app(
         ctx.history.save_task_snapshot(payload)
         return payload
 
+    # ------------------------------------------------------------------
+    # Prompt model choices (models-timeout-fix)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/prompt-model-choices")
+    def api_prompt_model_choices(request: Request, refresh: bool = False):
+        """Chat models of the connected providers for the prompt selector.
+
+        POST without a mandatory body; ``?refresh=1`` ignores the per-
+        connection cache. Read-only: the ModelRegistry is never modified.
+        A failed /v1/models listing is not an error: the registry models are
+        returned with stale=true and a short Russian warning.
+        """
+        ctx: AppContext = request.app.state.context
+        from .chat_models import prompt_chat_choices
+
+        return prompt_chat_choices(ctx, refresh=bool(refresh))
+
     class PromptBody(BaseModel):
         # Model-first default (skill gepa-prompt-ai-flow): the model writes the
         # prompt from the raw user text; the offline template is an explicit
@@ -777,6 +799,18 @@ def create_app(
                         ),
                         "code": "NO_MODEL_SELECTED",
                     })
+            # Lazy registration (models-timeout-fix): a model that really is
+            # in the provider's CHAT list (e.g. picked from the refreshed
+            # selector) gets its ONE registry entry, so the normal binding
+            # validation can pass without a manual «add to catalog» step.
+            # Every error is swallowed inside the helper: the validation
+            # below keeps reporting its own honest Russian error.
+            try:
+                from .chat_models import _ensure_prompt_model_registered
+
+                _ensure_prompt_model_registered(ctx, selection)
+            except Exception:  # pragma: no cover - helper swallows internally
+                logger.info("prompt model lazy registration skipped")
             try:
                 bindings.validate_selection(ctx, selection)
                 # The planned call count is part of the plan/hash: fast and
@@ -828,9 +862,14 @@ def create_app(
             # Budget bound to the confirmed plan: exactly `passes_planned`
             # calls are allowed and the next call is refused by preflight.
             tracker = CostTracker(budget=BudgetConfig(max_calls=passes_planned))
+            # Slow reasoning models: the prompt generator role gets at least
+            # PROMPT_GENERATOR_MIN_TIMEOUT_SECONDS per request (the connection
+            # setting is the floor). Other roles and chains are unchanged.
+            timeout_override = _prompt_generator_timeout_override(ctx, selection)
             try:
                 provider = bindings.resolve_provider(
                     ctx, selection, tracker=tracker, role="prompt_generator",
+                    timeout_override=timeout_override,
                 )
             except bindings.BindingError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
@@ -854,8 +893,17 @@ def create_app(
                 raise HTTPException(status_code=400, detail=(
                     str(exc) or "Задача не готова к генерации промпта."
                 ))
-            except (BudgetExceededError, UnknownCostError) as exc:
-                raise HTTPException(status_code=400, detail=_ru_provider_live_error(exc))
+            except UnknownCostError:
+                # A sent request failed (timeout/network) and its billing is
+                # unknown: the budget guard stops the automatic retry. With a
+                # DECLARED price this is not «unknown model price» — the user
+                # gets an honest timeout/retry explanation instead.
+                return _prompt_unknown_cost_response(
+                    snapshot, selection,
+                    tracker=tracker, passes_planned=passes_planned,
+                )
+            except BudgetExceededError:
+                return _prompt_budget_exceeded_response(selection)
             except GenerationError as exc:
                 message = str(exc)
                 logger.info("provider prompt generation failed: %s", type(exc).__name__)
@@ -3003,6 +3051,170 @@ def _unknown_price_detail(unknown: list[dict]) -> str:
         f"бесплатной (роли: {names}). Укажите объявленную цену в подключении "
         "или выберите модель с известным тарифом."
     )
+
+
+#: Minimum per-request timeout (seconds) of the prompt generator role: slow
+#: reasoning models regularly need more than the connection's default 60 s.
+PROMPT_GENERATOR_MIN_TIMEOUT_SECONDS = 180.0
+
+
+PROMPT_BUDGET_EXCEEDED_DETAIL = (
+    "Генерация промпта остановлена лимитом бюджета или числа вызовов: "
+    "проверьте лимиты подключения и модели или выберите режим «Быстро» "
+    "(1 проход)."
+)
+
+
+def _prompt_generator_timeout_override(ctx: AppContext, selection: Any) -> Optional[float]:
+    """Timeout override for the prompt_generator role, or None.
+
+    max(connection.timeout_seconds, PROMPT_GENERATOR_MIN_TIMEOUT_SECONDS).
+    Demo/unknown selections (no stored connection) get no override so the
+    demo provider keeps its own budget.
+    """
+    if not isinstance(selection, dict):
+        return None
+    connection_id = selection.get("connection_id")
+    if not isinstance(connection_id, str) or not connection_id.strip():
+        return None
+    if is_demo_connection_id(connection_id):
+        return None
+    try:
+        cfg = ctx.connections.get(connection_id)
+    except Exception:
+        return None
+    try:
+        configured = float(getattr(cfg, "timeout_seconds", None) or 0.0)
+    except (TypeError, ValueError):
+        configured = 0.0
+    if configured != configured:  # NaN guard
+        configured = 0.0
+    return max(configured, PROMPT_GENERATOR_MIN_TIMEOUT_SECONDS)
+
+
+def _format_price_value(value: Any) -> str:
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _snapshot_role_item(snapshot: Any, role: str) -> dict:
+    roles = (snapshot or {}).get("roles") if isinstance(snapshot, dict) else None
+    for item in roles or []:
+        if isinstance(item, dict) and item.get("role") == role:
+            return item
+    return {}
+
+
+def _prompt_retry_pass_number(tracker: Any, passes_planned: int) -> Optional[int]:
+    """Honest pass number of the failed call: completed passes + 1.
+
+    Counts distinct logical calls that were SENT and succeeded (billable):
+    - 0 completed → the failure is inside pass 1 (a sent attempt failed and
+      the automatic retry was refused by the unknown-cost policy);
+    - 1 completed → pass 1 returned an answer (billing unknown: missing
+      usage) and the budget guard refused pass 2.
+    Returns None when the number cannot be stated honestly.
+    """
+    try:
+        records = list(getattr(tracker, "records", []) or [])
+    except Exception:  # pragma: no cover - defensive
+        return None
+    completed_ids: set[str] = set()
+    ungrouped = 0
+    for record in records:
+        if not getattr(record, "sent", False):
+            continue
+        if not getattr(record, "success", False):
+            continue
+        if not getattr(record, "billable", True):
+            continue
+        call_id = getattr(record, "logical_call_id", None)
+        if call_id is None:
+            ungrouped += 1
+        else:
+            completed_ids.add(str(call_id))
+    completed = len(completed_ids) + ungrouped
+    try:
+        planned = int(passes_planned or 0)
+    except (TypeError, ValueError):
+        planned = 0
+    if planned and completed < planned:
+        return completed + 1
+    return None
+
+
+def _prompt_unknown_cost_response(
+    snapshot: Any,
+    selection: Any,
+    *,
+    tracker: Any,
+    passes_planned: int,
+) -> JSONResponse:
+    """JSON 400 for UnknownCostError in prompt generation.
+
+    The exception text is NEVER included (it can echo provider details):
+    - price NOT declared → code UNKNOWN_MODEL_PRICE (unchanged behaviour);
+    - price declared → code PROVIDER_TIMEOUT_RETRY_BLOCKED with an honest
+      Russian timeout/retry explanation and the real declared prices.
+    """
+    model_id = selection.get("model_id") if isinstance(selection, dict) else None
+    connection_id = (
+        selection.get("connection_id") if isinstance(selection, dict) else None
+    )
+    item = _snapshot_role_item(snapshot, "prompt_generator")
+    logger.info("prompt generation blocked by unknown cost policy: declared=%s",
+                item.get("price_state") == "declared")
+    price_in = item.get("price_input")
+    price_out = item.get("price_output")
+    declared = (
+        item.get("price_state") == "declared"
+        and price_in is not None
+        and price_out is not None
+    )
+    if not declared:
+        unknown_item = item or {
+            "role": "prompt_generator",
+            "model_id": model_id,
+            "connection_id": connection_id,
+        }
+        return JSONResponse(status_code=400, content={
+            "detail": _unknown_price_detail([unknown_item]),
+            "code": "UNKNOWN_MODEL_PRICE",
+            "model_id": model_id,
+            "connection_id": connection_id,
+        })
+    pass_number = _prompt_retry_pass_number(tracker, passes_planned)
+    pass_phrase = f" на проходе {pass_number}" if pass_number else ""
+    detail = (
+        "Модель не ответила вовремя (таймаут или сбой сети)"
+        f"{pass_phrase}. Автоповтор остановлен защитой бюджета: стоимость "
+        "уже отправленного запроса неизвестна. Ваша цена "
+        f"${_format_price_value(price_in)}/${_format_price_value(price_out)} "
+        "сохранена — попробуйте ещё раз или выберите режим «Быстро» "
+        "(1 проход), он быстрее."
+    )
+    return JSONResponse(status_code=400, content={
+        "detail": detail,
+        "code": "PROVIDER_TIMEOUT_RETRY_BLOCKED",
+        "model_id": model_id,
+        "connection_id": connection_id,
+        "pass_number": pass_number,
+    })
+
+
+def _prompt_budget_exceeded_response(selection: Any) -> JSONResponse:
+    """JSON 400 for BudgetExceededError in prompt generation (no internals)."""
+    logger.info("prompt generation blocked by budget limit")
+    return JSONResponse(status_code=400, content={
+        "detail": PROMPT_BUDGET_EXCEEDED_DETAIL,
+        "code": "BUDGET_LIMIT_EXCEEDED",
+        "model_id": selection.get("model_id") if isinstance(selection, dict) else None,
+        "connection_id": (
+            selection.get("connection_id") if isinstance(selection, dict) else None
+        ),
+    })
 
 
 def _refuse_unknown_price(snapshot: dict) -> None:

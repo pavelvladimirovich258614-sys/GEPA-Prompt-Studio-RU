@@ -22,6 +22,15 @@
     Порядок в ответе: ``codestral-2508`` первым (важно для проверки, что UI
     не делает его «основной» по позиции).
 
+    Дополнительно (аддитивно, к уже перечисленным 5 моделям) — фикстуры
+    фильтра чатовых моделей:
+      * ``deepseek-v4-1-flash-1017``, ``mistral-5-flash``, ``mistral-5-nano``
+        — чатовые: ``context_window=1048576``, без цены,
+        ``capabilities={"completion_chat": true, "completion_fim": false}``;
+      * ``mistral-embed`` (``context_window=8192``) и ``mistral-ocr-4``
+        (``context_window=16384``) — нечатовые:
+        ``capabilities={"completion_chat": false, "completion_fim": false}``.
+
 ``POST <любой путь, оканчивающийся на /chat/completions>``:
     Детерминированный ответ под реальные парсеры приложения. Режим
     генерации промпта определяется ПО СОДЕРЖИМОМУ сообщений (а не глобальным
@@ -44,6 +53,12 @@
       * ``FAIL_ONCE_TEST`` в messages — опциональный сбой: ПЕРВЫЙ вызов с этим
         маркером получает HTTP 500 (ошибка провайдера), повторный — обычный
         ответ. Состояние сбоя сбрасывается ``POST /__mock/reset``;
+      * ``PROMPT_FAIL_ONCE_500`` в messages — такой же сбой «один раз, потом
+        успех» для сценария генерации промпта: ПЕРВЫЙ вызов с маркером →
+        HTTP 500 с телом ``{"error": {"message": "mock temporary failure"}}``
+        (счётчики и ``calls_log`` инкрементируются как при обычном вызове),
+        следующий вызов с тем же маркером — успешный ответ. Сбрасывается
+        ``POST /__mock/reset``; без маркера поведение не меняется;
       * анализатор задачи (``ProviderTaskAnalyzer``) — строгий JSON по схеме;
       * рефлексия GEPA (``InstructionProposalSignature``) — улучшенная
         инструкция в обрамлении ```...```;
@@ -112,6 +127,9 @@ MOCK_CRITIQUE_FINAL_MARKER = "MOCK_CRITIQUE_FINAL"
 MOCK_ACE_IMPROVED_MARKER = "MOCK_ACE_IMPROVED"
 #: Маркер опционального сбоя: первый вызов -> HTTP 500, повторный -> норма.
 FAIL_ONCE_MARKER = "FAIL_ONCE_TEST"
+#: Маркер сбоя генерации промпта «один раз, потом успех» (отдельное
+#: состояние; тело ошибки — {\"error\": {\"message\": \"mock temporary failure\"}}).
+PROMPT_FAIL_ONCE_MARKER = "PROMPT_FAIL_ONCE_500"
 
 #: Сколько последних user messages храним для /__mock/stats и их лимит длины.
 _MAX_LAST_USER_MESSAGES = 12
@@ -136,7 +154,8 @@ _STATS: dict[str, Any] = {
     "calls_log": [],
 }
 
-#: Маркеры, для которых сбой FAIL_ONCE_TEST уже произошёл (сбрасывается reset).
+#: Маркеры, для которых сбой (FAIL_ONCE_TEST / PROMPT_FAIL_ONCE_500) уже
+#: произошёл (сбрасывается reset).
 _FAIL_ONCE_SEEN: set[str] = set()
 
 
@@ -146,7 +165,7 @@ def _bump(counter: str) -> None:
 
 
 def _reset_stats() -> None:
-    """Обнулить все счётчики, журналы и состояние FAIL_ONCE_TEST."""
+    """Обнулить все счётчики, журналы и состояние fail-once маркеров."""
     with _STATS_LOCK:
         _STATS["models_requests"] = 0
         _STATS["chat_requests"] = 0
@@ -234,6 +253,53 @@ def _models_payload() -> dict[str, Any]:
                 # _extract_prices читает price_input_per_1m/price_output_per_1m.
                 "price_input_per_1m": 0.5,
                 "price_output_per_1m": 1.5,
+            },
+            # --- аддитивные фикстуры фильтра чатовых моделей (2026-12-26) ---
+            # Чатовые модели без цены: context_window читает
+            # _extract_context_window, completion_chat=true читает
+            # _extract_capabilities и is_chat_model_details.
+            {
+                "id": "deepseek-v4-1-flash-1017",
+                "object": "model",
+                "created": created,
+                "owned_by": "mock-openai",
+                "context_window": 1048576,
+                "capabilities": {"completion_chat": True, "completion_fim": False},
+            },
+            {
+                "id": "mistral-5-flash",
+                "object": "model",
+                "created": created,
+                "owned_by": "mock-openai",
+                "context_window": 1048576,
+                "capabilities": {"completion_chat": True, "completion_fim": False},
+            },
+            {
+                "id": "mistral-5-nano",
+                "object": "model",
+                "created": created,
+                "owned_by": "mock-openai",
+                "context_window": 1048576,
+                "capabilities": {"completion_chat": True, "completion_fim": False},
+            },
+            # Нечатовые модели: completion_chat=false, поэтому в
+            # detail["capabilities"] (список включённых) они не попадают,
+            # а флаг остаётся в metadata["capabilities"].
+            {
+                "id": "mistral-embed",
+                "object": "model",
+                "created": created,
+                "owned_by": "mock-openai",
+                "context_window": 8192,
+                "capabilities": {"completion_chat": False, "completion_fim": False},
+            },
+            {
+                "id": "mistral-ocr-4",
+                "object": "model",
+                "created": created,
+                "owned_by": "mock-openai",
+                "context_window": 16384,
+                "capabilities": {"completion_chat": False, "completion_fim": False},
             },
         ],
     }
@@ -912,6 +978,21 @@ class MockOpenAIHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+        # Сбой генерации промпта «один раз, потом успех»: маркер ищется в
+        # тексте ВСЕХ сообщений запроса (system/user) — в генерации промпта
+        # он приходит внутри сырья пользователя. Счётчики и calls_log уже
+        # учтены в _record_chat_call() выше (запись есть и для ответа 500).
+        if PROMPT_FAIL_ONCE_MARKER in prompt:
+            with _STATS_LOCK:
+                prompt_failed_before = PROMPT_FAIL_ONCE_MARKER in _FAIL_ONCE_SEEN
+                if not prompt_failed_before:
+                    _FAIL_ONCE_SEEN.add(PROMPT_FAIL_ONCE_MARKER)
+            if not prompt_failed_before:
+                self._send_json(500, {
+                    "error": {"message": "mock temporary failure"}
+                })
+                return
+
         delay = max(0.0, min(2.0, _CHAT_DELAY_SECONDS))
         if delay:
             time.sleep(delay)
@@ -991,7 +1072,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.quiet:
         print(
             f"[mock-openai] 127.0.0.1:{actual_port} delay={int(args.delay_ms)}ms "
-            f"models=5 (auth: any key except 'wrong-key')",
+            f"models={len(_models_payload().get('data') or [])} "
+            f"(auth: any key except 'wrong-key')",
             file=sys.stderr,
             flush=True,
         )

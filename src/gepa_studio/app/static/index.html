@@ -85,7 +85,13 @@
 
           <div class="field active-model-bar" id="prompt-gen-model-field" data-help-id="new-model">
             <div class="label-with-help"><label for="prompt-gen-model">Модель, которая пишет промпт</label></div>
-            <select id="prompt-gen-model" data-testid="prompt-model-select" class="input"></select>
+            <div class="prompt-model-row">
+              <select id="prompt-gen-model" data-testid="prompt-model-select" class="input"></select>
+              <span class="label-with-help prompt-model-refresh-wrap">
+                <button id="btn-refresh-prompt-models" data-testid="refresh-prompt-models" class="btn btn-secondary btn-small" type="button" aria-label="Обновить список моделей у провайдера">Обновить список</button>
+              </span>
+            </div>
+            <p class="field-hint" id="prompt-model-refresh-status" data-testid="prompt-model-refresh-status" role="status" aria-live="polite" hidden></p>
             <p class="field-hint" id="prompt-gen-model-hint">Модель пишет промпт за 1–2 вызова — стоимость показывается до запуска.</p>
             <p class="field-hint" id="prompt-model-meta" data-testid="prompt-model-meta"></p>
           </div>

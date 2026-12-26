@@ -173,6 +173,8 @@
     topPicker: null,
     // Мастер «Новый промпт» (один экран).
     newTask: null,
+    newTaskRawText: null,
+    priceCardPending: null,
     newPrompt: null,
     newVersions: [],
     newCurrentText: '',
@@ -971,10 +973,9 @@
     }
     if (choice.price_state === 'declared') {
       parts.push('цена: вход ' + fmtUsd(choice.price_input_per_1m) + ' / выход ' + fmtUsd(choice.price_output_per_1m) + ' за 1 млн');
-    } else {
-      parts.push('цена не указана');
+      return parts.join(' · ');
     }
-    return parts.join(' · ');
+    return parts.join(' · ') + ' · цена не задана';
   }
 
   function updatePromptModelMeta() {
@@ -990,7 +991,7 @@
       : 'Контекст: не сообщается провайдером';
     const price = choice.price_state === 'declared'
       ? 'цена за 1 млн: вход ' + fmtUsd(choice.price_input_per_1m) + ', выход ' + fmtUsd(choice.price_output_per_1m)
-      : 'Цена не указана — при первом запуске попросим указать её один раз';
+      : 'Цена не задана — укажите её один раз при выборе, она сохранится для этой модели';
     meta.textContent = ctx + ' · ' + price;
   }
 
@@ -1046,23 +1047,150 @@
     updateActiveModelBadge();
   }
 
-  async function loadPromptModelChoices(preferredValue) {
+  const PROMPT_CHOICES_CACHE_MS = 30000;
+  let promptChoicesCache = { at: 0, data: null };
+  let promptChoicesInflight = null;
+
+  function mergePromptChoices(registryChoices, providerChoices) {
+    const map = new Map();
+    (providerChoices || []).forEach((choice) => {
+      if (!choice || !choice.model_id) return;
+      map.set(promptChoiceValue(choice), Object.assign({}, choice));
+    });
+    (registryChoices || []).forEach((choice) => {
+      if (!choice || !choice.model_id) return;
+      const key = promptChoiceValue(choice);
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, Object.assign({}, choice));
+        return;
+      }
+      const registryDeclared = choice.price_state === 'declared';
+      const merged = Object.assign({}, existing, choice);
+      merged.connection_name = choice.connection_name || existing.connection_name;
+      merged.is_primary = Boolean(choice.is_primary || existing.is_primary);
+      merged.roles = (Array.isArray(choice.roles) && choice.roles.length) ? choice.roles : (existing.roles || []);
+      merged.model_enabled = choice.model_enabled !== false && existing.model_enabled !== false;
+      merged.enabled = choice.enabled !== false && existing.enabled !== false;
+      merged.demo = Boolean(choice.demo || existing.demo);
+      merged.adapter_supported = existing.adapter_supported !== false && choice.adapter_supported !== false;
+      merged.context_window = (existing.context_window !== null && existing.context_window !== undefined)
+        ? existing.context_window : choice.context_window;
+      if (registryDeclared) {
+        merged.price_state = 'declared';
+        merged.price_input_per_1m = choice.price_input_per_1m;
+        merged.price_output_per_1m = choice.price_output_per_1m;
+      } else if (existing.price_state !== 'declared') {
+        merged.price_state = 'unknown';
+        merged.price_input_per_1m = null;
+        merged.price_output_per_1m = null;
+      }
+      map.set(key, merged);
+    });
+    return Array.from(map.values());
+  }
+
+  async function fetchPromptChoices(forceRefresh) {
+    const now = Date.now();
+    if (!forceRefresh && promptChoicesCache.data && (now - promptChoicesCache.at) < PROMPT_CHOICES_CACHE_MS) {
+      return promptChoicesCache.data;
+    }
+    if (!forceRefresh && promptChoicesInflight) return promptChoicesInflight;
+    const load = (async () => {
+      const providerPath = 'api/prompt-model-choices' + (forceRefresh ? '?refresh=1' : '');
+      const results = await Promise.allSettled([
+        api(providerPath, { method: 'POST', body: {} }),
+        api('api/launch/choices'),
+      ]);
+      const providerOk = results[0].status === 'fulfilled';
+      const registryOk = results[1].status === 'fulfilled';
+      if (!providerOk && !registryOk) {
+        throw (results[1].reason || results[0].reason || new Error('Список моделей недоступен.'));
+      }
+      const providerData = providerOk ? (results[0].value || {}) : {};
+      const registryData = registryOk ? (results[1].value || {}) : {};
+      const choices = mergePromptChoices(registryData.choices || [], providerData.choices || []);
+      let warning = '';
+      if (providerOk && providerData.warning) warning = String(providerData.warning);
+      else if (!providerOk || providerData.stale) {
+        warning = 'Не удалось обновить список у провайдера — показаны сохранённые модели';
+      }
+      return { choices, warning };
+    })();
+    if (!forceRefresh) promptChoicesInflight = load;
+    try {
+      const data = await load;
+      promptChoicesCache = { at: Date.now(), data };
+      return data;
+    } finally {
+      if (promptChoicesInflight === load) promptChoicesInflight = null;
+    }
+  }
+
+  function showPromptModelsStatus(message) {
+    const status = $('#prompt-model-refresh-status');
+    if (!status) return;
+    if (!message) {
+      status.hidden = true;
+      status.textContent = '';
+      return;
+    }
+    status.hidden = false;
+    status.textContent = String(message);
+  }
+
+  async function loadPromptModelChoices(preferredValue, forceRefresh) {
     const select = $('#prompt-gen-model');
     if (select && !(appState.promptChoices || []).length) {
       clear(select);
       select.append(el('option', { value: '', text: 'Загружаем модели подключений…' }));
     }
     try {
-      const data = await api('api/launch/choices');
-      appState.promptChoices = (data && data.choices) || [];
+      const data = await fetchPromptChoices(Boolean(forceRefresh));
+      appState.promptChoices = data.choices || [];
+      showPromptModelsStatus(data.warning || '');
       populatePromptModelSelect(appState.promptChoices, preferredValue);
+      return data;
     } catch (err) {
+      if ((appState.promptChoices || []).length) {
+        showPromptModelsStatus('Не удалось обновить список: ' + err.message);
+        populatePromptModelSelect(appState.promptChoices, preferredValue);
+        return null;
+      }
       if (select) {
         clear(select);
         select.append(el('option', { value: '', text: 'Не удалось загрузить модели: ' + err.message }));
         select.disabled = true;
       }
       updateActiveModelBadge();
+      return null;
+    }
+  }
+
+  async function refreshPromptModels() {
+    const btn = $('#btn-refresh-prompt-models');
+    if (!btn || btn.disabled) return;
+    const select = $('#prompt-gen-model');
+    btn.disabled = true;
+    showPromptModelsStatus('Обновляем список моделей у провайдера…');
+    try {
+      const data = await loadPromptModelChoices(select ? select.value : '', true);
+      if (data && data.warning) {
+        showPromptModelsStatus(data.warning);
+      } else if (data) {
+        const usable = (appState.promptChoices || []).filter((choice) => !choice.demo && !choiceDisabledReason(choice));
+        showPromptModelsStatus('Список обновлён: доступно моделей — ' + usable.length);
+        window.setTimeout(() => {
+          const status = $('#prompt-model-refresh-status');
+          if (status && status.textContent.indexOf('Список обновлён') === 0) showPromptModelsStatus('');
+        }, 4500);
+      }
+      updatePromptModelMeta();
+      updateActiveModelBadge();
+    } catch (err) {
+      showPromptModelsStatus('Не удалось обновить список: ' + err.message);
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -1165,7 +1293,7 @@
     });
     confirmBtn.addEventListener('click', async () => {
       confirmBtn.disabled = true;
-      box.append(el('p', { class: 'muted small', text: 'Отправляем запрос к модели…' }));
+      box.append(el('p', { class: 'muted small', id: 'prompt-gen-status', 'data-testid': 'prompt-gen-status', text: 'Отправляем запрос к модели…' }));
       try {
         const prompt = await api('api/tasks/' + encodeURIComponent(pending.taskId) + '/prompt', {
           method: 'POST',
@@ -1202,12 +1330,81 @@
       + cost.toFixed(4) + ' (оценка, не точный чек)';
   }
 
+  function findPriceRequiredCard() {
+    return document.querySelector('#prompt-result-slot [data-testid="price-required-card"], .prompt-result [data-testid="price-required-card"]');
+  }
+
+  function setPriceCardMode(card, pending) {
+    if (!card) return;
+    const saveBtn = card.querySelector('[data-testid="save-prompt-model-price"], [data-testid="save-price-and-run"]');
+    const note = card.querySelector('[data-testid="price-card-mode-note"]');
+    const title = card.querySelector('#price-title-label');
+    const lead = card.querySelector('[data-testid="price-card-lead"]');
+    const modelId = card.getAttribute('data-model-id') || '—';
+    if (title) {
+      // «?» живёт внутри span заголовка последним узлом — сохраняем его при смене режима.
+      const tip = title.querySelector('.help-tip');
+      clear(title);
+      if (pending) {
+        title.append('Укажите цену модели ', el('code', { class: 'mono', text: modelId }), ' — и ИИ сразу начнёт работу');
+      } else {
+        title.append('Для модели ', el('code', { class: 'mono', text: modelId }), ' цена пока не задана');
+      }
+      if (tip) title.append(tip);
+    }
+    if (pending) {
+      if (lead) lead.textContent = 'Провайдер не сообщил цену автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели. Это защита бюджета: без цены платный вызов не выполняется.';
+      appState.priceCardPending = pending;
+      if (saveBtn) {
+        saveBtn.setAttribute('data-testid', 'save-price-and-run');
+        saveBtn.textContent = 'Сохранить цену и запустить';
+      }
+      if (note) note.textContent = 'После сохранения цены приложение запросит подтверждение плана — без скрытой оплаты.';
+    } else {
+      appState.priceCardPending = null;
+      if (saveBtn) {
+        saveBtn.setAttribute('data-testid', 'save-prompt-model-price');
+        saveBtn.textContent = 'Сохранить цену';
+      }
+      if (note) note.textContent = 'Цена сохранится для этой модели; цена и модель по умолчанию в подключении не изменятся. Генерация сама не запустится.';
+      if (lead) lead.textContent = 'Укажите цену за 1 млн токенов — она сохранится для этой модели, а цена и модель по умолчанию в подключении не изменятся.';
+    }
+  }
+
+  function renderPromptEmptyState() {
+    const slot = $('#prompt-result-slot');
+    if (!slot) return;
+    clear(slot);
+    const state = el('div', { class: 'prompt-empty-state panel', id: 'prompt-empty-state', 'data-help-id': 'new-empty' },
+      el('h3', { class: 'section-title', text: 'Здесь появится готовый промпт' }),
+      el('p', { class: 'muted', text: 'Опишите задачу слева и нажмите «Создать промпт» — выбранная модель напишет результат без анкеты и обязательных вопросов.' }));
+    slot.append(state);
+    if (window.GepaHelp) GepaHelp.attachSection(state, SECTION_HELP.newEmpty);
+  }
+
+  function restorePromptEmptyStateIfNeeded() {
+    const slot = $('#prompt-result-slot');
+    if (!slot) return;
+    if (!slot.children.length) renderPromptEmptyState();
+  }
+
   function renderPriceRequiredCard(errorData, pending) {
     const modelId = String((errorData && errorData.model_id) || '');
     const connectionId = String((errorData && errorData.connection_id) || '');
+    const existing = findPriceRequiredCard();
+    if (existing && modelId && existing.getAttribute('data-model-id') === modelId
+        && existing.getAttribute('data-connection-id') === connectionId) {
+      // Та же модель: не пересоздаём карточку, чтобы не потерять уже введённые цены.
+      setPriceCardMode(existing, pending || null);
+      const status = existing.querySelector('[data-testid="price-card-status"]');
+      if (status && pending) status.textContent = '';
+      return;
+    }
+    if (existing) existing.remove();
     let host = null;
     let keepExistingResult = false;
-    if (pending && pending.kind === 'improve' && $('#prompt-result-slot .prompt-result')) {
+    const hasResult = Boolean($('#prompt-result-slot .prompt-result'));
+    if (hasResult && ((pending && pending.kind === 'improve') || !pending)) {
       host = ensureBudgetSlot();
       keepExistingResult = true;
     }
@@ -1221,13 +1418,15 @@
     const card = el('div', {
       class: 'price-required-card panel',
       'data-testid': 'price-required-card',
+      'data-model-id': modelId,
+      'data-connection-id': connectionId,
     });
     const title = el('h4', { class: 'section-title price-required-title', 'data-help-title': 'price-required-title' },
-      el('span', { class: 'label-with-help', id: 'price-title-label' },
-        'Укажите цену модели ', el('code', { class: 'mono', text: modelId || '—' })),
-      ' — и ИИ сразу начнёт работу');
+      el('span', { class: 'label-with-help', id: 'price-title-label' }));
     card.append(title);
-    card.append(el('p', { class: 'muted', text: 'Провайдер не сообщил цену автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели. Это защита бюджета: без цены платный вызов не выполняется.' }));
+    card.append(el('p', { class: 'muted', 'data-testid': 'price-card-lead', text: pending ?
+      'Провайдер не сообщил цену автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели. Это защита бюджета: без цены платный вызов не выполняется.'
+      : 'Укажите цену за 1 млн токенов — она сохранится для этой модели, а цена и модель по умолчанию в подключении не изменятся.' }));
     const priceUrl = priceSourceUrl(connectionId);
     if (priceUrl) {
       const link = el('p', { class: 'small' },
@@ -1275,11 +1474,12 @@
     const actions = el('div', { class: 'price-actions' });
     const saveBtn = el('button', {
       class: 'btn btn-primary', type: 'button',
-      'data-testid': 'save-price-and-run', text: 'Сохранить цену и запустить',
+      'data-testid': pending ? 'save-price-and-run' : 'save-prompt-model-price',
+      text: pending ? 'Сохранить цену и запустить' : 'Сохранить цену',
     });
-    const cardStatus = el('p', { class: 'muted small', role: 'status', 'aria-live': 'polite' });
+    const modeNote = el('p', { class: 'field-hint', 'data-testid': 'price-card-mode-note' });
+    const cardStatus = el('p', { class: 'muted small', role: 'status', 'aria-live': 'polite', 'data-testid': 'price-card-status' });
     saveBtn.addEventListener('click', async () => {
-      clearBudgetConfirm();
       const pin = parseNumericField(inInput.value);
       const pout = parseNumericField(outInput.value);
       if (pin.error || pout.error || pin.value === null || pout.value === null) {
@@ -1293,34 +1493,87 @@
       saveBtn.disabled = true;
       cardStatus.textContent = 'Сохраняем цену…';
       try {
-        await api('api/connections/' + encodeURIComponent(connectionId)
-          + '/models/' + encodeURIComponent(modelId), {
-          method: 'PATCH',
-          body: { price_input_per_1m: pin.value, price_output_per_1m: pout.value },
-        });
-        cardStatus.textContent = 'Цена сохранена. Запрашиваем модель…';
+        await savePromptModelPrice(connectionId, modelId, pin.value, pout.value);
+        cardStatus.textContent = 'Цена сохранена.';
         const select = $('#prompt-gen-model');
-        await loadPromptModelChoices(select ? select.value : '');
-        await retryPromptAfterPrice(pending || { kind: 'generate', userText: '' }, modelId);
+        await loadPromptModelChoices(select ? select.value : '', true);
+        updatePromptModelMeta();
+        // Пока цена сохранялась, мог прийти ответ 400 на уже отправленный
+        // запрос — тогда карточка переключилась в режим продолжения.
+        const activePending = appState.priceCardPending || null;
+        const liveCard = findPriceRequiredCard();
+        if (liveCard) liveCard.remove();
+        appState.priceCardPending = null;
+        if (activePending) {
+          cardStatus.textContent = 'Цена сохранена. Запрашиваем модель…';
+          await retryPromptAfterPrice(activePending, modelId);
+        } else {
+          restorePromptEmptyStateIfNeeded();
+          updatePromptModelMeta();
+          updateActiveModelBadge();
+        }
       } catch (err) {
         cardStatus.textContent = 'Не удалось сохранить цену: ' + err.message;
         saveBtn.disabled = false;
       }
     });
     actions.append(saveBtn);
-    card.append(actions, cardStatus);
+    card.append(actions, modeNote, cardStatus);
     host.append(card);
+    setPriceCardMode(card, pending || null);
     updateEstimate();
     mountElementHelp(card, 'new-price');
   }
 
+  async function savePromptModelPrice(connectionId, modelId, priceIn, priceOut) {
+    const modelPath = 'api/connections/' + encodeURIComponent(connectionId)
+      + '/models/' + encodeURIComponent(modelId);
+    const payload = { price_input_per_1m: priceIn, price_output_per_1m: priceOut };
+    try {
+      return await api(modelPath, { method: 'PATCH', body: payload });
+    } catch (err) {
+      if (!err || err.status !== 404) throw err;
+    }
+    // Модель ещё не в реестре — ленивая регистрация через POST /models и повторный PATCH цены.
+    try {
+      await api('api/connections/' + encodeURIComponent(connectionId) + '/models', {
+        method: 'POST', body: { model_id: modelId },
+      });
+    } catch (err2) {
+      const msg = (err2 && err2.message) || '';
+      const already = err2 && (err2.status === 400 || err2.status === 409)
+        && /уже есть|уже существует|already/i.test(msg);
+      if (!already) throw err2;
+    }
+    return await api(modelPath, { method: 'PATCH', body: payload });
+  }
+
+  function maybeShowPromptPriceCard() {
+    const existing = findPriceRequiredCard();
+    if (existing) {
+      existing.remove();
+      appState.priceCardPending = null;
+    }
+    if (appState.promptBusy) return;
+    const choice = selectedPromptChoice();
+    if (!choice || choice.demo) {
+      restorePromptEmptyStateIfNeeded();
+      return;
+    }
+    if (choice.price_state === 'declared') {
+      restorePromptEmptyStateIfNeeded();
+      return;
+    }
+    renderPriceRequiredCard({ model_id: choice.model_id, connection_id: choice.connection_id }, null);
+  }
+
   async function retryPromptAfterPrice(pending, modelId) {
     if (pending && pending.kind === 'improve') {
-      await improveNewPrompt(null, null, { autoConfirm: true });
+      await improveNewPrompt(null, null, {});
       return;
     }
     const raw = (pending && pending.userText) || ($('#request-text') ? $('#request-text').value.trim() : '');
-    await runModelPromptFromRaw(raw, { autoConfirm: true });
+    await runModelPromptFromRaw(raw, {});
   }
 
   function handlePromptSuccess(prompt, meta) {
@@ -1371,9 +1624,25 @@
     }
   }
 
+  function promptChoiceIsDeclared(selection) {
+    if (!selection) return false;
+    const key = String(selection.connection_id || '') + '|' + String(selection.model_id || '');
+    const choice = (appState.promptChoices || []).find((item) => promptChoiceValue(item) === key);
+    return Boolean(choice && choice.price_state === 'declared');
+  }
+
   function handlePromptError(err, pending) {
     const data = err && err.data ? err.data : {};
     if (data.code === 'UNKNOWN_MODEL_PRICE') {
+      // Цена уже сохранена (например, пока запрос был в пути) — ответ устарел:
+      // повторяем один раз с актуальной ценой, не открывая карточку заново.
+      const kind = (pending && pending.kind) || 'generate';
+      if (kind !== 'improve' && pending && pending.selection
+          && !pending.priceRetried && promptChoiceIsDeclared(pending.selection)) {
+        const again = Object.assign({}, pending, { priceRetried: true });
+        runModelPromptFromRaw(again.userText || ($('#request-text') ? $('#request-text').value.trim() : ''), again);
+        return;
+      }
       renderPriceRequiredCard(data, pending || { kind: 'generate', userText: '' });
       return;
     }
@@ -1398,9 +1667,28 @@
     showPromptError(detail, pending);
   }
 
+  function removeBudgetConfirmBoxes() {
+    document.querySelectorAll('.budget-confirm').forEach((node) => node.remove());
+    const slot = $('#new-budget-slot');
+    if (slot) clear(slot);
+  }
+
+  function removePromptErrorCard() {
+    const cards = document.querySelectorAll('[data-testid="prompt-error-card"]');
+    if (!cards.length) return;
+    cards.forEach((node) => node.remove());
+    const errorSlot = $('#new-error');
+    if (errorSlot) setInlineError(errorSlot, null);
+    restorePromptEmptyStateIfNeeded();
+  }
+
   function showPromptError(message, pending) {
     const slot = $('#prompt-result-slot');
     if (!slot) return;
+    removeBudgetConfirmBoxes();
+    appState.priceCardPending = null;
+    const priceCard = findPriceRequiredCard();
+    if (priceCard) priceCard.remove();
     if (pending && pending.kind === 'improve' && slot.querySelector('.prompt-result')) {
       clearBudgetConfirm();
       const host = ensureBudgetSlot();
@@ -1409,6 +1697,7 @@
         host.append(el('div', { class: 'row-gap' },
           el('button', {
             class: 'btn btn-primary btn-small', type: 'button', text: 'Повторить',
+            'data-testid': 'retry-prompt-generate',
             onclick: () => improveNewPrompt(null, null, {}),
           }),
           el('button', {
@@ -1425,6 +1714,7 @@
       el('div', { class: 'row-gap' },
         el('button', {
           class: 'btn btn-primary btn-small', type: 'button', text: 'Повторить',
+          'data-testid': 'retry-prompt-generate',
           onclick: () => {
             if (pending && pending.kind === 'improve') improveNewPrompt(null, null, {});
             else runModelPromptFromRaw((pending && pending.userText) || ($('#request-text') ? $('#request-text').value.trim() : ''), {});
@@ -1457,26 +1747,51 @@
       if (parsed) choice = { connection_id: parsed.connection_id, model_id: parsed.model_id };
     }
     if (mode === 'provider' && !choice) {
+      // Список моделей мог ещё грузиться — дожидаемся его, чтобы не терять выбор.
+      await loadPromptModelChoices(select ? select.value : '');
+      choice = selectedPromptChoice();
+      if (!choice && select && select.value) {
+        const parsed = parsePromptChoiceValue(select.value);
+        if (parsed) choice = { connection_id: parsed.connection_id, model_id: parsed.model_id };
+      }
+    }
+    if (mode === 'provider' && !choice) {
       setInlineError(errSlot, 'Выберите подключённую модель или добавьте её в разделе «Модели и подключения».');
       return;
     }
     appState.promptBusy = true;
     setGenerateBusy(true);
     clearBudgetConfirm();
+    removeBudgetConfirmBoxes();
+    removePromptErrorCard();
+    const existingPriceCard = findPriceRequiredCard();
+    if (existingPriceCard) existingPriceCard.remove();
     try {
-      const state = await api('api/tasks', {
-        method: 'POST',
-        body: {
-          raw_request: raw,
-          analysis_kind: ($('#analysis-kind') && $('#analysis-kind').value) || 'rule',
-        },
-      });
-      appState.newTask = state;
-      appState.currentTaskId = state.task_id;
-      clear($('#task-state'));
-      const taskState = $('#task-state');
-      if (taskState) taskState.hidden = true;
-      updateNewTaskHash(state.task_id);
+      // Повтор для того же текста задачи переиспользует уже созданную задачу —
+      // дублей в истории не появляется, а версия добавится к ней же.
+      const reuseTask = Boolean(appState.newTask && appState.newTask.task_id
+        && appState.newTaskRawText === raw);
+      let state;
+      if (reuseTask) {
+        state = appState.newTask;
+        appState.currentTaskId = state.task_id;
+        updateNewTaskHash(state.task_id);
+      } else {
+        state = await api('api/tasks', {
+          method: 'POST',
+          body: {
+            raw_request: raw,
+            analysis_kind: ($('#analysis-kind') && $('#analysis-kind').value) || 'rule',
+          },
+        });
+        appState.newTask = state;
+        appState.newTaskRawText = raw;
+        appState.currentTaskId = state.task_id;
+        clear($('#task-state'));
+        const taskState = $('#task-state');
+        if (taskState) taskState.hidden = true;
+        updateNewTaskHash(state.task_id);
+      }
       if (mode === 'template') {
         const prompt = await api('api/tasks/' + encodeURIComponent(state.task_id) + '/prompt', {
           method: 'POST',
@@ -1500,7 +1815,10 @@
     } catch (err) {
       appState.promptBusy = false;
       const parsed = choice ? { connection_id: choice.connection_id, model_id: choice.model_id } : null;
-      handlePromptError(err, { kind: 'generate', userText: raw, selection: parsed });
+      handlePromptError(err, {
+        kind: 'generate', userText: raw, selection: parsed,
+        priceRetried: Boolean(opts.priceRetried),
+      });
     } finally {
       appState.promptBusy = false;
       setGenerateBusy(false);
@@ -1907,6 +2225,8 @@
       input.value = '';
       input.focus();
     }
+    appState.newTaskRawText = null;
+    removePromptErrorCard();
     setInlineError($('#new-error'), null);
   }
 
@@ -5927,9 +6247,17 @@
     modelLabel: {
       tip: 'Модель, которая пишет промпт: эта нейросеть напишет и улучшит ваш промпт. Запрос уходит провайдеру — с вашего ключа списывается оплата за токены; при объявленной цене выше нуля потребуется подтвердить план, неизвестная цена блокирует запрос. Ключ в браузер не возвращается.',
       steps: [
-        'В списке показаны только реальные модели ваших подключений.',
+        'В списке показаны реальные чатовые модели ваших подключений.',
         'По умолчанию выбирается основная модель или модель с ролью генерации промптов.',
         'Выбранная модель видна в шапке приложения на всех вкладках.',
+      ],
+    },
+    promptModelsRefresh: {
+      tip: 'Запросить свежий список моделей у провайдера (бесплатно, без токенов). Выбранная модель остаётся выбранной; embeddings и OCR в список не попадают.',
+      steps: [
+        'Нажмите «Обновить список» — выбор в селекторе сохранится.',
+        'Новые чатовые модели (DeepSeek, Mistral Flash/Nano) появятся в списке сразу.',
+        'В каталог модель попадёт только после того, как вы её выбрали и сохранили цену или запустили генерацию.',
       ],
     },
     newQuality: {
@@ -6115,12 +6443,14 @@
     if (!container || !window.GepaHelp) return;
     if (key === 'new-price') {
       const heading = container.querySelector('h4, h3, .section-title');
+      // «?» — в конец span заголовка (в инлайн-поток последней строки), чтобы
+      // он не отрывался от заголовка и не вклинивался в середину фразы.
       const titleLabel = container.querySelector('#price-title-label') || heading;
-      mountTipNextTo(titleLabel, 'Цена модели нужна для защиты бюджета: провайдер не сообщил её автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели.', 'price-required');
+      mountTipAfter(titleLabel, 'Цена модели нужна для защиты бюджета: провайдер не сообщил её автоматически. Укажите стоимость за 1 млн токенов один раз — она сохранится для этой модели.', 'price-required');
       const guide = GepaHelp.guideBlock([
         'Введите цену входа и выхода за 1 миллион токенов из прайса провайдера.',
         'Посмотрите ориентировочную оценку стоимости одного запроса.',
-        'Нажмите «Сохранить цену и запустить» — цена сохранится, и модель сразу напишет промпт.',
+        'Нажмите «Сохранить цену» — цена сохранится за этой моделью (генерация сама не запустится). Если карточка появилась после ошибки генерации, кнопка «Сохранить цену и запустить» попросит подтвердить план и продолжит.',
       ]);
       if (!container.querySelector('details.section-guide') && heading && heading.parentNode) {
         heading.parentNode.insertBefore(guide, heading.nextSibling);
@@ -6179,6 +6509,7 @@
     // Кнопки «?» у ключевых подписей и заголовков (уникальные тексты).
     mountTipAfter($('#request-text-label'), SECTION_HELP.requestLabel.tip, 'request-label');
     mountTipAfter(document.querySelector('label[for="prompt-gen-model"]'), SECTION_HELP.modelLabel.tip, 'model-label');
+    mountTipNextTo($('#btn-refresh-prompt-models'), SECTION_HELP.promptModelsRefresh.tip, 'refresh-prompt-models');
     mountTipAfter(document.querySelector('#prompt-quality-label'), SECTION_HELP.newQuality.tip, 'quality-label');
     mountTipNextTo($('#btn-clear-task-input'), 'Очищает поле ввода слева, чтобы вставить новое сырьё. Созданные версии справа и в истории сохраняются.', 'clear-task-input');
     mountTipAfter(document.querySelector('label[for="chain-task-model"]'), 'Модель, которая выполняет шаги цепочки. По умолчанию берётся модель роли task — у вас это основная настроенная модель.', 'chain-task-model-label');
@@ -6384,6 +6715,21 @@
         if (row) row.hidden = true;
         const plan = $('#prompt-plan-preview');
         if (plan) clear(plan);
+        removeBudgetConfirmBoxes();
+        removePromptErrorCard();
+        maybeShowPromptPriceCard();
+      });
+    }
+    const refreshPromptModelsBtn = $('#btn-refresh-prompt-models');
+    if (refreshPromptModelsBtn) {
+      refreshPromptModelsBtn.addEventListener('click', () => { refreshPromptModels(); });
+    }
+    const requestTextInput = $('#request-text');
+    if (requestTextInput) {
+      requestTextInput.addEventListener('input', () => {
+        if (document.querySelector('[data-testid="prompt-error-card"]')) {
+          removePromptErrorCard();
+        }
       });
     }
     $('#btn-reset-connection-form').addEventListener('click', resetConnectionForm);
